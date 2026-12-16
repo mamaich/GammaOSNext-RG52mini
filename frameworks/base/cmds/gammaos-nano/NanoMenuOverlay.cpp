@@ -1749,9 +1749,10 @@ void NanoMenu::overlayStartAzaharNano() {
             property_set("sys.gammaos.nano.app_launched", "0");
             property_set("sys.gammaos.nano.show_overlay", "0");
             property_set("persist.gammaos.nano.qr_prepared", "0");
-            ALOGW("azahar nano: overlay launch -> azahar-nano (DRM), %s closed",
+            ALOGW("%s: overlay launch -> the native core (DRM), %s closed",
+                  mMelondsNanoHandoff ? "melonds nano" : "azahar nano",
                   old.empty() ? "no app" : old.c_str());
-            property_set("sys.gammaos.azahar_nano.start", "1");
+            property_set(nativeCoreStartProp(), "1");
             _exit(0);
         }).detach();
     }
@@ -1945,6 +1946,14 @@ void NanoMenu::overlayLaunchGame() {
         property_get_bool("persist.gammaos.nano.azahar_nano", true)) {
         setAzaharNanoRomPath(romPath);
         property_set("persist.gammaos.nano.qr_prepared", "0");
+        mMelondsNanoHandoff = false;
+        overlayStartAzaharNano();
+    }
+    // RG52 Mini: and a DS game whose emulator is MelonDsSf to melonds-nano
+    if (standalone && isMelondsPackage(launchPkg) && access("/system/bin/melonds-nano", X_OK) == 0) {
+        setMelondsNanoRomPath(romPath);
+        property_set("persist.gammaos.nano.qr_prepared", "0");
+        mMelondsNanoHandoff = true;
         overlayStartAzaharNano();
     }
 

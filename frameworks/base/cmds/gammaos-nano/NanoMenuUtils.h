@@ -181,6 +181,19 @@ inline void setAzaharNanoRomPath(const std::string& romPath) {
     writePathFile("/data/system/nano_azahar_nano_rom.txt", romPath);
 }
 
+// melonds-nano ROM path (the native DS core from the GammaOS 1.5.1 sources, RG52 Mini:
+// gammaos/emulators/melonds-nano): read by melonds-nano --session at start.
+inline void setMelondsNanoRomPath(const std::string& romPath) {
+    writePathFile("/data/system/nano_melonds_nano_rom.txt", romPath);
+}
+
+// RG52 Mini: a DS system whose emulator is MelonDsSf (the normal-Android host of melonds-nano,
+// "nds - melonds-nano (GammaOS)" in the emulator chooser) runs in melonds-nano itself, the way
+// an Azahar family package runs in azahar-nano.
+inline bool isMelondsPackage(const std::string& pkg) {
+    return pkg == "com.gammaos.melondssf";
+}
+
 // A system launched through one of the Azahar family packages is routed to azahar-nano
 // when persist.gammaos.nano.azahar_nano is on (default on, like the DS core).
 inline bool isAzaharPackage(const std::string& pkg) {

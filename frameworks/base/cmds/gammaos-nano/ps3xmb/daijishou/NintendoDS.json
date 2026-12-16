@@ -26,6 +26,16 @@
   },
   "playerList": [
     {
+      "name": "nds - melonds-nano (GammaOS)",
+      "uniqueId": "nds.com.gammaos.melondssf",
+      "description": "melonds-nano, the DS emulator built into GammaOS (melonDS), one screen at a time on RG52 Mini. Supported extensions: nds, dsi, ids, srl, zip, 7z.",
+      "acceptedFilenameRegex": "^(.*)\\.(?:nds|dsi|ids|srl|zip|7z)$",
+      "amStartArguments": "-n com.gammaos.melondssf/.MelonDsSfActivity\n -a android.intent.action.MAIN\n -e ROM {file.path}\n",
+      "killPackageProcesses": false,
+      "killPackageProcessesWarning": true,
+      "extra": ""
+    },
+    {
       "name": "nds - MelonDS",
       "uniqueId": "nds.me.magnum.melonds",
       "description": null,

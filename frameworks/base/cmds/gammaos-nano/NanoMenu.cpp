@@ -4641,10 +4641,32 @@ if (sRingPrimedCount >= 2) {
                 if (access(rp.c_str(), R_OK) == 0) {
                     setAzaharNanoRomPath(rp);
                     ALOGW("azahar nano: prop azahar_launch_rom -> %s", rp.c_str());
+                    mMelondsNanoHandoff = false;
                     if (mOverlayMode) overlayStartAzaharNano();
                     mAzaharNanoPending = true;
                 } else {
                     ALOGW("azahar nano: azahar_launch_rom path not readable: %s", rp.c_str());
+                }
+            }
+        }
+
+        // RG52 Mini: the same test hook for melonds-nano, sys.gammaos.nano.melonds_launch_rom=<path>
+        // (a bare file name: ROMs/nds).
+        if (!mAzaharNanoPending) {
+            char lr[PROPERTY_VALUE_MAX] = {};
+            property_get("sys.gammaos.nano.melonds_launch_rom", lr, "");
+            if (lr[0]) {
+                property_set("sys.gammaos.nano.melonds_launch_rom", "");
+                std::string rp = lr;
+                if (rp[0] != '/') rp = std::string("/sdcard/ROMs/nds/") + rp;
+                if (access(rp.c_str(), R_OK) == 0 && access("/system/bin/melonds-nano", X_OK) == 0) {
+                    setMelondsNanoRomPath(rp);
+                    ALOGW("melonds nano: prop melonds_launch_rom -> %s", rp.c_str());
+                    mMelondsNanoHandoff = true;
+                    if (mOverlayMode) overlayStartAzaharNano();
+                    mAzaharNanoPending = true;
+                } else {
+                    ALOGW("melonds nano: melonds_launch_rom: no ROM %s or no melonds-nano", rp.c_str());
                 }
             }
         }
@@ -4671,7 +4693,7 @@ if (sRingPrimedCount >= 2) {
                 continue;
             }
             if (mNdsTheme && mPs3Xmb) ndsSaveReturnPath();
-            ALOGW("azahar nano: starting azahar-nano binary");
+            ALOGW("%s: starting the binary", mMelondsNanoHandoff ? "melonds nano" : "azahar nano");
             android::base::SetProperty("sys.gammaos.nano.launch_app", "");
             android::base::SetProperty("sys.gammaos.nano.launched_pkg", "");
             android::base::SetProperty("sys.gammaos.nano.launch_intent", "");
@@ -4683,7 +4705,7 @@ if (sRingPrimedCount >= 2) {
                 property_set("sys.gammaos.nano.show_overlay", "0");
             }
             property_set("sys.gammaos.nano.drop_input", "1");
-            property_set("sys.gammaos.azahar_nano.start", "1");
+            property_set(nativeCoreStartProp(), "1");
             _exit(0);
         }
 
