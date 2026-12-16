@@ -2280,9 +2280,11 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
             // wake"). Mirror the guard in nanoRaiseOverlay: return true (handled,
             // keep the panel to drastic-nano) instead of starting anything.
             if ("1".equals(android.os.SystemProperties.get(
-                    "sys.gammaos.drastic_nano.session", "0"))) {
-                Slog.i(TAG, "GammaOS Nano: drastic-nano session live, "
-                        + "skipping auto-launch (keeping panel to drastic-nano)");
+                    "sys.gammaos.drastic_nano.session", "0"))
+                    || "1".equals(android.os.SystemProperties.get(
+                            "sys.gammaos.melonds_nano.session", "0"))) {
+                Slog.i(TAG, "GammaOS Nano: native DS session live, "
+                        + "skipping auto-launch (keeping panel to the emulator)");
                 return true;
             }
             // GammaOS: read launch_app WITHOUT a default. SystemProperties.get
@@ -2802,8 +2804,10 @@ class RootWindowContainer extends WindowContainer<DisplayContent>
         // DRM-direct path the overlay is already stopped during a session, so this
         // is a visual no-op there.
         if ("1".equals(android.os.SystemProperties.get(
-                "sys.gammaos.drastic_nano.session", "0"))) {
-            Slog.i(TAG, "GammaOS Nano: drastic session live, suppressing overlay raise");
+                "sys.gammaos.drastic_nano.session", "0"))
+                || "1".equals(android.os.SystemProperties.get(
+                        "sys.gammaos.melonds_nano.session", "0"))) {
+            Slog.i(TAG, "GammaOS Nano: native DS session live, suppressing overlay raise");
             return true;
         }
         Slog.i(TAG, "GammaOS Nano: overlay-home, raising resident overlay as launcher");

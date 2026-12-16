@@ -432,6 +432,16 @@ PRODUCT_PRODUCT_PROPERTIES += \
 PRODUCT_PACKAGES += \
     AzaharSf
 
+# melonds-nano (melonDS) из исходников автора GammaOS 1.5.1 (gammaos/emulators/melonds-nano),
+# переделан под один экран RG52: оба экрана DS на одной панели (BACK - другой экран, долгий
+# BACK - один экран / два рядом), курсор касаний правым стиком и R3, HOME долгий - выход с
+# автосохранением. Из обычного Android его запускает прокладка MelonDsSf
+# (sys.gammaos.melonds_nano.start_app, melonds-nano.rc); эмулятор сам забирает панель через
+# DRM, SurfaceFlinger на это время не выводит кадры (sys.gammaos.nano.drm_active).
+PRODUCT_PACKAGES += \
+    melonds-nano \
+    MelonDsSf
+
 # Пределы низкопамятного убийцы подобраны под zram без файла подкачки -
 # заводской режим этого устройства. Замерено на TMNT (нужно около 2 ГБ
 # при 1,95 ГБ памяти), одинаковые отрезки, zram 100 % на zstd:

@@ -1,0 +1,22 @@
+// MelonDsSf: the normal-Android host for melonds-nano (RG52 Mini). Daijisho starts it for a
+// DS ROM; it passes the path to melonds-nano, starts the session through init and holds the
+// foreground until the session ends. melonds-nano takes the panel itself through DRM while
+// SurfaceFlinger holds its presents, see MelonDsSfActivity.java.
+android_app {
+    name: "MelonDsSf",
+
+    srcs: [
+        "java/**/*.java",
+    ],
+    manifest: "AndroidManifest.xml",
+
+    // platform certificate + android.uid.system (manifest): the host writes the ROM path to
+    // /data/system/nano_melonds_nano_rom.txt, the file melonds-nano reads, as nano does.
+    platform_apis: true,
+    certificate: "platform",
+    privileged: false,
+
+    optimize: {
+        enabled: false,
+    },
+}
