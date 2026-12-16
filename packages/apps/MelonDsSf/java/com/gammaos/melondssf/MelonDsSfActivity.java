@@ -135,7 +135,25 @@ public class MelonDsSfActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         // singleTask: a second launch while a game runs only brings us back to the front.
         super.onNewIntent(intent);
-        Log.i(TAG, "already hosting a session, new launch ignored");
+        if (!mSawRunning || sessionRunning()) {
+            Log.i(TAG, "already hosting a session, new launch ignored");
+            return;
+        }
+        // Our session is over but we were still here (in the background when it ended, see
+        // poll()): this launch is a new game. onResume() starts it.
+        String rom = romPath(intent);
+        if (rom == null || !writeRomPath(rom)) {
+            fail("Cannot pass the ROM to melonds-nano");
+            return;
+        }
+        Log.i(TAG, "ROM " + rom + " (a new session)");
+        setIntent(intent);
+        mText.setText("Loading...");
+        mStarted = false;
+        mSawRunning = false;
+        mFinishing = false;
+        mWaited = 0;
+        mGoneTicks = 0;
     }
 
     @Override
@@ -152,11 +170,10 @@ public class MelonDsSfActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onPause() {
-        super.onPause();
-        mHandler.removeCallbacks(mPoll);
-    }
+    // (no onPause stop of the poll: the end of the session is watched in the background too.
+    // A Home press as the game ends - the long Home that quits it - sends us to the back; with
+    // the poll stopped we stayed, and the next launch from the launcher was taken for a
+    // second launch of the old session and ignored)
 
     private boolean sessionRunning() {
         return "1".equals(SystemProperties.get(P_SESSION, "0"))
