@@ -22,6 +22,7 @@ service melonds-nano /system/bin/melonds-nano --session
 # the setprops below itself.
 on property:sys.gammaos.melonds_nano.start=1
     setprop sys.gammaos.melonds_nano.start 0
+    setprop sys.gammaos.melonds_nano.host nano
     setprop sys.gammaos.melonds_nano.session_done 0
     setprop sys.gammaos.nano.native_session 1
     stop gammaos-nano
@@ -29,6 +30,18 @@ on property:sys.gammaos.melonds_nano.start=1
     # start before session=1: after an earlier session init.svc.melonds-nano is still
     # "stopped", and setting session=1 then would queue the exit watchdog below and
     # bring the home back on top of the game. start flips it to "running" at once.
+    start melonds-nano
+    setprop sys.gammaos.melonds_nano.session 1
+
+# RG52 Mini: start from normal Android - Daijisho launches the MelonDsSf host activity, which
+# writes the ROM path and sets this. The home is not touched: melonds-nano takes the panel
+# through DRM while SurfaceFlinger holds its presents (sys.gammaos.nano.drm_active, set by
+# melonds-nano), and nothing is brought up when the session ends: MelonDsSf finishes and the
+# launcher under it comes back.
+on property:sys.gammaos.melonds_nano.start_app=1
+    setprop sys.gammaos.melonds_nano.start_app 0
+    setprop sys.gammaos.melonds_nano.host app
+    setprop sys.gammaos.melonds_nano.session_done 0
     start melonds-nano
     setprop sys.gammaos.melonds_nano.session 1
 
@@ -62,15 +75,19 @@ on property:init.svc.melonds-nano=stopped && property:sys.gammaos.melonds_nano.r
     start melonds-nano
     setprop sys.gammaos.melonds_nano.session 1
 
-on property:sys.gammaos.melonds_nano.session_done=1 && property:persist.gammaos.nano.drm_home_resume=1
+# The home comes back only after a session nano started (host=nano); after one from Android
+# (host=app) the launcher is already there under MelonDsSf.
+on property:sys.gammaos.melonds_nano.session_done=1 && property:persist.gammaos.nano.drm_home_resume=1 && property:sys.gammaos.melonds_nano.host=nano
     setprop sys.gammaos.nano.force_drm 1
+
+on property:sys.gammaos.melonds_nano.session_done=1 && property:sys.gammaos.melonds_nano.host=nano
+    setprop service.bootanim.exit 0
+    start gammaos-nano
 
 on property:sys.gammaos.melonds_nano.session_done=1
     setprop sys.gammaos.melonds_nano.session 0
     setprop sys.gammaos.nano.native_session 0
     setprop sys.gammaos.melonds_nano.session_done 0
-    setprop service.bootanim.exit 0
-    start gammaos-nano
 
 # Per-device defaults of the settings: device data, the same logic on every device
 # (melonds-nano Settings reads ro.gammaos.melonds_nano.default.<key> as the key's default
