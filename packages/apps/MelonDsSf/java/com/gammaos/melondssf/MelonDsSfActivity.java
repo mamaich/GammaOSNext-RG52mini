@@ -13,7 +13,9 @@
  * from evdev itself, so the keys Android delivers as well must not reach the launcher under us;
  * HOME is kept from the framework for such a session in PhoneWindowManager. When the session
  * ends we finish, and the launcher is back. If the system takes the activity away, onDestroy
- * stops the service through init: melonds-nano writes its autosave on that signal.
+ * asks the emulator to quit (sys.gammaos.melonds_nano.quit): it writes its autosave and ends
+ * the session as on SIGTERM. Killed outright, we leave the game running until it is quit as
+ * usual (Home held); the launcher comes back then.
  */
 package com.gammaos.melondssf;
 
@@ -52,9 +54,9 @@ public class MelonDsSfActivity extends Activity {
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Runnable mPoll = this::poll;
-    // Back belongs to melonds-nano (on RG52 the DS screens; Home: its menu and, held, save and
-    // quit); if the
-    // framework finished us on Back, the game would go on with nothing holding the foreground.
+    // Back belongs to melonds-nano (on RG52 it switches the DS screens; Home is its menu and,
+    // held, save and quit); if the framework finished us on Back, the game would go on with
+    // nothing holding the foreground.
     private final OnBackInvokedCallback mNoOpBack = () -> { };
     private TextView mText;
     private boolean mStarted;
@@ -68,7 +70,7 @@ public class MelonDsSfActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        // Shown until the emulator's layer covers it, and for an error.
+        // Shown until the emulator takes the panel, and for an error.
         mText = new TextView(this);
         mText.setText("Loading...");
         mText.setTextColor(Color.WHITE);
@@ -190,11 +192,11 @@ public class MelonDsSfActivity extends Activity {
     @Override
     protected void onDestroy() {
         mHandler.removeCallbacksAndMessages(null);
-        // Taken away mid-game (the system closed us): stop the emulator (init's SIGTERM, on
-        // which it writes its autosave) rather than leave it owning the panel over the launcher.
+        // Taken away mid-game (the system closed us): let the emulator save and quit rather
+        // than leave it owning the panel over the launcher.
         if (mStarted && !mFinishing && sessionRunning()) {
-            Log.w(TAG, "destroyed during the session, stopping melonds-nano");
-            SystemProperties.set("ctl.stop", "melonds-nano");
+            Log.w(TAG, "destroyed during the session, asking melonds-nano to quit");
+            SystemProperties.set("sys.gammaos.melonds_nano.quit", "1");
         }
         super.onDestroy();
     }

@@ -3032,6 +3032,30 @@ static int RunGame(int argc, char** argv)
         StopSignal.store(SIGTERM, std::memory_order_relaxed);
         StopRequested = true;
     });
+    // RG52 Mini: the normal-Android host (MelonDsSf, a system app that cannot signal this root
+    // process) asks for the same stop, autosave and all, with sys.gammaos.melonds_nano.quit=1
+    // when the system takes it away mid-game. Once a process, like the shutdown watch.
+    if (opt.Session)
+    {
+        static std::atomic<bool> quitWatch {false};
+        if (!quitWatch.exchange(true))
+            std::thread([]
+            {
+                pthread_setname_np(pthread_self(), "mn-quit");
+                sched_param sp {};
+                sched_setscheduler(0, SCHED_OTHER, &sp);
+                for (;;)
+                {
+                    usleep(250 * 1000);
+                    if (MelonNano::GetProp("sys.gammaos.melonds_nano.quit") != "1")
+                        continue;
+                    MelonNano::SetProp("sys.gammaos.melonds_nano.quit", "0");
+                    fprintf(stderr, "session: the host asked to quit: saving and closing the game\n");
+                    StopSignal.store(SIGTERM, std::memory_order_relaxed);
+                    StopRequested = true;
+                }
+            }).detach();
+    }
     const bool userLayout = MelonNano::Session::UserLayout();
     // However main ends from here on: the settings on disk, the performance mode put
     // back, every file the user folder got visible to apps, and a session's panels
