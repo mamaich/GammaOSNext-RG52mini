@@ -534,19 +534,19 @@ void JitShader::Compile_DPH(Instruction instr) {
 
 void JitShader::Compile_EX2(Instruction instr) {
     Compile_SwizzleSrc(instr, 1, instr.common.src1, SRC1);
-    STR(X30, SP, POST_INDEXED, -16);
+    STR(X30, SP, PRE_INDEXED, -16);
     exp2_used = true;
     BL(exp2_subroutine);
-    LDR(X30, SP, PRE_INDEXED, 16);
+    LDR(X30, SP, POST_INDEXED, 16);
     Compile_DestEnable(instr, SRC1);
 }
 
 void JitShader::Compile_LG2(Instruction instr) {
     Compile_SwizzleSrc(instr, 1, instr.common.src1, SRC1);
-    STR(X30, SP, POST_INDEXED, -16);
+    STR(X30, SP, PRE_INDEXED, -16);
     log2_used = true;
     BL(log2_subroutine);
-    LDR(X30, SP, PRE_INDEXED, 16);
+    LDR(X30, SP, POST_INDEXED, 16);
     Compile_DestEnable(instr, SRC1);
 }
 
@@ -685,6 +685,8 @@ void JitShader::Compile_END(Instruction instr) {
         u32(offsetof(ShaderUnit, address_registers)));
     STR(LOOPCOUNT_REG.toW(), STATE, u32(offsetof(ShaderUnit, address_registers[2])));
 
+    // Unwind any active CALL/nested-LOOP stack frames before restoring callee-saved registers.
+    ADD(SP, X29, 0);
     ABI_PopRegisters(*this, ABI_ALL_CALLEE_SAVED, 16);
     RET();
 }
@@ -701,14 +703,14 @@ void JitShader::Compile_BREAKC(Instruction instr) {
 void JitShader::Compile_CALL(Instruction instr) {
     // Push offset of the return and link-register
     MOV(XSCRATCH0, instr.flow_control.dest_offset + instr.flow_control.num_instructions);
-    STP(XSCRATCH0, X30, SP, POST_INDEXED, -16);
+    STP(XSCRATCH0, X30, SP, PRE_INDEXED, -16);
 
     // Call the subroutine
     BL(instruction_labels[instr.flow_control.dest_offset]);
 
     // Restore the link-register
     // Skip over the return offset that's on the stack
-    LDP(XZR, X30, SP, PRE_INDEXED, 16);
+    LDP(XZR, X30, SP, POST_INDEXED, 16);
 }
 
 void JitShader::Compile_CALLC(Instruction instr) {
@@ -913,7 +915,7 @@ void JitShader::Compile_Block(u32 end) {
 
 void JitShader::Compile_Return() {
     // Peek return offset on the stack and check if we're at that offset
-    LDR(XSCRATCH0, SP, 16);
+    LDR(XSCRATCH0, SP, 0);
     CMP(XSCRATCH0.toW(), program_counter);
 
     // If so, jump back to before CALL
@@ -995,12 +997,12 @@ void JitShader::Compile(const std::array<u32, MAX_PROGRAM_CODE_LENGTH>* program_
     // Find all `CALL` instructions and identify return locations
     FindReturnOffsets();
 
-    // The stack pointer is 8 modulo 16 at the entry of a procedure
-    // We reserve 16 bytes and assign a dummy value to the first 8 bytes, to catch any potential
-    // return checks (see Compile_Return) that happen in shader main routine.
+    // Reserve 16 bytes and write a sentinel return offset (-1) at [SP + 0] to catch any
+    // return checks (see Compile_Return) that happen in the shader main routine.
     ABI_PushRegisters(*this, ABI_ALL_CALLEE_SAVED, 16);
+    ADD(X29, SP, 0);
     MVN(XSCRATCH0, XZR);
-    STR(XSCRATCH0, SP, 8);
+    STR(XSCRATCH0, SP, 0);
 
     MOV(UNIFORMS, ABI_PARAM1);
     MOV(STATE, ABI_PARAM2);
