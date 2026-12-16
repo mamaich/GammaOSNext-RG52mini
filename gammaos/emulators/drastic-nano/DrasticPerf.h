@@ -29,14 +29,21 @@ constexpr const char* kGlobalProp   = "persist.gammaos.performance_mode";
 constexpr const char* kRestoreProp  = "persist.gammaos.drastic.perf_restore";
 constexpr const char* kOverrideProp = "persist.gammaos.drastic_nano.performance_mode";
 
+// RG52: режимы rg52-perf.sh - кроме трёх штатных ещё overclock и 3d_game, у каждого своя служба
+// setclock_<режим> (device/rg52mini/rg52-perf.rc). Прежний serviceFor запускал для них
+// setclock_max, и свойство расходилось с действующим режимом. 3d_game из меню убран, но мог
+// остаться в настройках игры - rg52-perf.sh применяет его как stock.
 inline const char* serviceFor(const char* mode) {
     if (strcmp(mode, "stock") == 0) return "setclock_stock";
     if (strcmp(mode, "powersave") == 0) return "setclock_powersave";
+    if (strcmp(mode, "3d_game") == 0) return "setclock_3d_game";
+    if (strcmp(mode, "overclock") == 0) return "setclock_overclock";
     return "setclock_max";
 }
 
 inline bool validMode(const char* m) {
-    return strcmp(m, "max") == 0 || strcmp(m, "stock") == 0 || strcmp(m, "powersave") == 0;
+    return strcmp(m, "max") == 0 || strcmp(m, "stock") == 0 || strcmp(m, "powersave") == 0
+        || strcmp(m, "3d_game") == 0 || strcmp(m, "overclock") == 0;
 }
 
 // Switch the device to `mode` for this game, remembering the global mode the first time.
