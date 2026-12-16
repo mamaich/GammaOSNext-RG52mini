@@ -1,0 +1,26 @@
+// azahar-nano: the GammaOS Nano frontend for the Azahar 3DS core, as the image installs it.
+//
+// Nothing is compiled here. The frontend (frontend/) is built with the NDK's compiler by
+// build-frontend.sh, and the core (libazahar-nano-core.so, which the frontend loads through
+// its C ABI, frontend/AzaharNanoApi.h) by build-core.sh, both into prebuilt/; in a GammaOS
+// tree gammaos/build-nano-cores.sh runs them before the image build. The product makefile
+// (device/phh/treble/gammaos-nano.mk) copies the core's libraries and the GPU drivers, and
+// the in-game menu's art from common/menu.
+cc_prebuilt_binary {
+    name: "azahar-nano",
+    srcs: ["prebuilt/azahar-nano"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+    init_rc: ["frontend/azahar-nano.rc"],
+}
+
+// The 3DS cheat database (CTRPF, 60FPS and Sharkive Action Replay codes), built by
+// frontend/tools/make_cheat_db.py; merged with the user's own cheat files when a game starts.
+prebuilt_etc {
+    name: "azahar-nano-cheats",
+    src: "frontend/assets/cheats3ds.zip",
+    filename: "cheats3ds.zip",
+    sub_dir: "azahar-nano",
+}

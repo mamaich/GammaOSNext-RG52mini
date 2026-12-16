@@ -1,0 +1,15 @@
+# Which patch the changes to each upstream file go to (tools/source-tree.sh update).
+# "<patch file> <path prefix>", the first match wins.
+0001-build.patch CMakeLists.txt
+0001-build.patch CMakeModules/
+0002-dynarmic-arm64-backend.patch externals/dynarmic/
+0003-android-library.patch src/android/
+0004-audio.patch src/audio_core/
+0005-common.patch src/common/
+0006-core.patch src/core/
+0007-video-vulkan-renderer.patch src/video_core/renderer_vulkan/
+0008-video-opengl-renderer.patch src/video_core/renderer_opengl/
+0009-video-shaders.patch src/video_core/shader/
+0009-video-shaders.patch src/video_core/host_shaders/
+0010-video-rasterizer-cache.patch src/video_core/rasterizer_cache/
+0011-video.patch src/video_core/

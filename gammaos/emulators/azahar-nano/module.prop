@@ -1,0 +1,59 @@
+# What this repository ships as a GammaOS module: a console can take a newer build of
+# these files without a system update (gammaos-modules, see common/tools/module-pack.py).
+# The system image installs this file too; its version says what the image ships, and a
+# console only uses a module that is newer. Raise the version for every released build.
+# file=<file in this repository> <path in the system image> [early]
+name=azahar-nano
+version=1.0.9
+file=prebuilt/azahar-nano system/bin/azahar-nano
+file=prebuilt/libazahar-nano-core.so system/lib64/libazahar-nano-core.so
+# The Vulkan driver the frontend loads itself by default on the Adreno 610 (GpuDriverPkg): GammaOS
+# Turnip on Mesa 27. (A module only replaces files the system image has: the Mesa 26.3 build kept
+# selectable as gammaos-turnip-adreno-610-m26 arrives with the next image, see gammaos-nano.mk.)
+file=prebuilt/gpu_drivers/gammaos-turnip-adreno-610/meta.json system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/meta.json
+file=prebuilt/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so
+# malisx2, the driver the frontend loads by default on the Mali-G52.
+file=prebuilt/gpu_drivers/malisx2-g52/meta.json system/etc/azahar-nano/gpu_drivers/malisx2-g52/meta.json
+file=prebuilt/gpu_drivers/malisx2-g52/libvulkan_malisx2.so system/etc/azahar-nano/gpu_drivers/malisx2-g52/libvulkan_malisx2.so
+# The menu art for the tall panels and the 3DS menu words (made by common/menu/3ds/make_azahar_packs.py),
+# so that new menu rows arrive translated with the programs.
+file=common/menu/packs-large/lang/ar.json system/etc/azahar-nano/menu/lang/ar.json
+file=common/menu/packs-large/lang/de.json system/etc/azahar-nano/menu/lang/de.json
+file=common/menu/packs-large/lang/es.json system/etc/azahar-nano/menu/lang/es.json
+file=common/menu/packs-large/lang/fr.json system/etc/azahar-nano/menu/lang/fr.json
+file=common/menu/packs-large/lang/it.json system/etc/azahar-nano/menu/lang/it.json
+file=common/menu/packs-large/lang/ja.json system/etc/azahar-nano/menu/lang/ja.json
+file=common/menu/packs-large/lang/ko.json system/etc/azahar-nano/menu/lang/ko.json
+file=common/menu/packs-large/lang/nl.json system/etc/azahar-nano/menu/lang/nl.json
+file=common/menu/packs-large/lang/pl.json system/etc/azahar-nano/menu/lang/pl.json
+file=common/menu/packs-large/lang/pt.json system/etc/azahar-nano/menu/lang/pt.json
+file=common/menu/packs-large/lang/ru.json system/etc/azahar-nano/menu/lang/ru.json
+file=common/menu/packs-large/lang/tr.json system/etc/azahar-nano/menu/lang/tr.json
+file=common/menu/packs-large/lang/ui_1080.ar.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.ar.pack.gz
+file=common/menu/packs-large/lang/ui_1080.ja.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.ja.pack.gz
+file=common/menu/packs-large/lang/ui_1080.ko.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.ko.pack.gz
+file=common/menu/packs-large/lang/ui_1080.pl.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.pl.pack.gz
+file=common/menu/packs-large/lang/ui_1080.ru.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.ru.pack.gz
+file=common/menu/packs-large/lang/ui_1080.zh-cn.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.zh-cn.pack.gz
+file=common/menu/packs-large/lang/ui_1080.zh-tw.pack.gz system/etc/azahar-nano/menu/lang/ui_1080.zh-tw.pack.gz
+file=common/menu/packs-large/lang/ui_480.ar.pack.gz system/etc/azahar-nano/menu/lang/ui_480.ar.pack.gz
+file=common/menu/packs-large/lang/ui_480.ja.pack.gz system/etc/azahar-nano/menu/lang/ui_480.ja.pack.gz
+file=common/menu/packs-large/lang/ui_480.ko.pack.gz system/etc/azahar-nano/menu/lang/ui_480.ko.pack.gz
+file=common/menu/packs-large/lang/ui_480.zh-cn.pack.gz system/etc/azahar-nano/menu/lang/ui_480.zh-cn.pack.gz
+file=common/menu/packs-large/lang/ui_480.zh-tw.pack.gz system/etc/azahar-nano/menu/lang/ui_480.zh-tw.pack.gz
+file=common/menu/packs-large/lang/ui_768.ar.pack.gz system/etc/azahar-nano/menu/lang/ui_768.ar.pack.gz
+file=common/menu/packs-large/lang/ui_768.ja.pack.gz system/etc/azahar-nano/menu/lang/ui_768.ja.pack.gz
+file=common/menu/packs-large/lang/ui_768.ko.pack.gz system/etc/azahar-nano/menu/lang/ui_768.ko.pack.gz
+file=common/menu/packs-large/lang/ui_768.zh-cn.pack.gz system/etc/azahar-nano/menu/lang/ui_768.zh-cn.pack.gz
+file=common/menu/packs-large/lang/ui_768.zh-tw.pack.gz system/etc/azahar-nano/menu/lang/ui_768.zh-tw.pack.gz
+file=common/menu/packs-large/lang/ui_960.ar.pack.gz system/etc/azahar-nano/menu/lang/ui_960.ar.pack.gz
+file=common/menu/packs-large/lang/ui_960.ja.pack.gz system/etc/azahar-nano/menu/lang/ui_960.ja.pack.gz
+file=common/menu/packs-large/lang/ui_960.ko.pack.gz system/etc/azahar-nano/menu/lang/ui_960.ko.pack.gz
+file=common/menu/packs-large/lang/ui_960.pl.pack.gz system/etc/azahar-nano/menu/lang/ui_960.pl.pack.gz
+file=common/menu/packs-large/lang/ui_960.ru.pack.gz system/etc/azahar-nano/menu/lang/ui_960.ru.pack.gz
+file=common/menu/packs-large/lang/ui_960.zh-cn.pack.gz system/etc/azahar-nano/menu/lang/ui_960.zh-cn.pack.gz
+file=common/menu/packs-large/lang/ui_960.zh-tw.pack.gz system/etc/azahar-nano/menu/lang/ui_960.zh-tw.pack.gz
+file=common/menu/packs-large/lang/zh-cn.json system/etc/azahar-nano/menu/lang/zh-cn.json
+file=common/menu/packs-large/lang/zh-tw.json system/etc/azahar-nano/menu/lang/zh-tw.json
+file=common/menu/packs-large/ui_1080.pack.gz system/etc/azahar-nano/menu/ui_1080.pack.gz
+file=common/menu/packs-large/ui_960.pack.gz system/etc/azahar-nano/menu/ui_960.pack.gz

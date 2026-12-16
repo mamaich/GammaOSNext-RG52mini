@@ -1,0 +1,6 @@
+[submodule "upstream/azahar"]
+	path = upstream/azahar
+	url = https://github.com/azahar-emu/azahar.git
+[submodule "common"]
+	path = common
+	url = ../nano-common.git
