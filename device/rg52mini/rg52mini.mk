@@ -442,6 +442,13 @@ PRODUCT_PACKAGES += \
     melonds-nano \
     MelonDsSf
 
+# Картинки меню в игре новых эмуляторов автора (melonds-nano, retroarch-nano, azahar-nano 1.0.9
+# и новее): в его исходники они не входят, это наши - gammaos/emulators/nano-menu-art
+# (make_packs.py: Roboto и Material Symbols, обе под Apache 2.0). Ищутся в
+# /system/etc/melonds-nano/menu (azahar-nano и retroarch-nano смотрят и туда).
+PRODUCT_COPY_FILES += \
+    $(foreach h,480 720 1080,gammaos/emulators/nano-menu-art/menu/ui_$(h).pack:$(TARGET_COPY_OUT_SYSTEM)/etc/melonds-nano/menu/ui_$(h).pack)
+
 # Пределы низкопамятного убийцы подобраны под zram без файла подкачки -
 # заводской режим этого устройства. Замерено на TMNT (нужно около 2 ГБ
 # при 1,95 ГБ памяти), одинаковые отрезки, zram 100 % на zstd:
