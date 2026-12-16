@@ -7928,6 +7928,17 @@ static int RunGame(int argc, char** argv)
             MelonNano::SetProp("persist.gammaos.melonds_nano.single_layout", layout ? "1" : "0");
             MelonNano::SetProp("persist.gammaos.melonds_nano.single_shown", shown ? "1" : "0");
         }
+        // the touch cursor over the DS bottom screen (one physical panel): shown while the right
+        // stick moves it or the stylus is down, and 2.5 s after
+        if (drm.HasCursor()) [[unlikely]]
+        {
+            float cx = 0, cy = 0;
+            bool cdown = false;
+            int64_t cact = 0;
+            input.Cursor(cx, cy, cdown, cact);
+            const bool vis = cdown || (cact && MelonNano::NowUs() - cact < 2500000);
+            drm.SetCursor(vis, cx / 255.0f, cy / 191.0f, cdown, present.ScreenFraction(drm.BottomPanel()));
+        }
         // (no fast forward in a session: this console's time must run as the other's)
         if (MelonNano::Netplay::Active() || dualOn)
         {

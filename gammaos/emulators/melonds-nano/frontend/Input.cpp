@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <thread>
 #include <stdlib.h>
 #include <sys/system_properties.h>
@@ -411,19 +412,25 @@ void InputThread::HandlePad(Node& n, uint16_t type, uint16_t code, int32_t value
             stick(n.Held, code == ABS_X ? kLeft : kUp, code == ABS_X ? kRight : kDown);
             break;
         }
-        case ABS_RX: stick(n.AxisHeld, kRsLeft, kRsRight); break;
-        case ABS_RY: stick(n.AxisHeld, kRsUp, kRsDown); break;
+        case ABS_RX: n.RsX = norm(); stick(n.AxisHeld, kRsLeft, kRsRight); break;
+        case ABS_RY: n.RsY = norm(); stick(n.AxisHeld, kRsUp, kRsDown); break;
         case ABS_Z:
             if (n.TriggersOnZ)
                 trigger(kL2);
             else if (n.StickOnZ)
+            {
+                n.RsX = norm();
                 stick(n.AxisHeld, kRsLeft, kRsRight);
+            }
             break;
         case ABS_RZ:
             if (n.TriggersOnZ)
                 trigger(kR2);
             else if (n.StickOnZ)
+            {
+                n.RsY = norm();
                 stick(n.AxisHeld, kRsUp, kRsDown);
+            }
             break;
         case ABS_BRAKE: trigger(kL2); break;
         case ABS_GAS: trigger(kR2); break;
@@ -748,6 +755,15 @@ void InputThread::Publish(int64_t eventUs)
     CheckBackHold();
 }
 
+void InputThread::Cursor(float& x, float& y, bool& down, int64_t& activeUs)
+{
+    std::lock_guard<std::mutex> lk(Mu);
+    x = CurX;
+    y = CurY;
+    down = CurDown;
+    activeUs = CurActiveUs;
+}
+
 void InputThread::CheckBackHold()
 {
     if (BackSinceUs && !BackLongFired && NowUs() - BackSinceUs >= sBackHoldUs.load(std::memory_order_relaxed))
@@ -947,6 +963,47 @@ InputSample InputThread::Sample()
                 s.Hotkeys[k] = (uint8_t)std::min(h.Presses, 255);
         }
         h.Presses = 0;
+    }
+    if (SplitKeys && !MenuOpen)
+    {
+        // the touch cursor (one physical panel): the right stick moves it, faster the further
+        // it is pushed; R3 held is the stylus down where it is
+        float rx = 0, ry = 0;
+        for (const Node& n : Nodes)
+        {
+            if (std::fabs(n.RsX) > std::fabs(rx)) rx = n.RsX;
+            if (std::fabs(n.RsY) > std::fabs(ry)) ry = n.RsY;
+        }
+        const int64_t now = NowUs();
+        const float dt = CurPrevUs ? std::min((now - CurPrevUs) / 1e6f, 0.05f) : 0.0f;
+        CurPrevUs = now;
+        auto speed = [](float v)
+        {
+            constexpr float kDead = 0.18f, kMax = 300.0f;   // DS pixels a second at full tilt
+            const float a = std::fabs(v);
+            if (a <= kDead)
+                return 0.0f;
+            const float t = (a - kDead) / (1.0f - kDead);
+            return (v < 0 ? -1.0f : 1.0f) * t * t * kMax;
+        };
+        const float vx = speed(rx), vy = speed(ry);
+        if (vx != 0.0f || vy != 0.0f)
+        {
+            CurX = std::clamp(CurX + vx * dt, 0.0f, 255.0f);
+            CurY = std::clamp(CurY + vy * dt, 0.0f, 191.0f);
+            CurActiveUs = now;
+        }
+        CurDown = (CtlAll & (1u << InputMap::CtlR3)) != 0;
+        if (CurDown)
+        {
+            CurActiveUs = now;
+            if (!touching)
+            {
+                s.Touching = true;
+                s.TouchX = (uint16_t)CurX;
+                s.TouchY = (uint16_t)CurY;
+            }
+        }
     }
     if (touching)
     {

@@ -189,6 +189,11 @@ public:
     // between one screen and both side by side. Home (and Mode, the Guide): a short press is
     // the menu, a long one exits, what Back does with two panels. Before Start()
     void SetSinglePanelKeys(bool on) { SplitKeys = on; }
+    // One physical panel has no digitizer under the DS bottom screen (RG52 Mini has none at
+    // all): the right stick moves a touch cursor over it and R3 held is the stylus down.
+    // The cursor in DS pixels, whether the stylus is down, and when it last moved or touched
+    // (CLOCK_MONOTONIC us; the frame loop shows it for a while after that). Sample() moves it
+    void Cursor(float& x, float& y, bool& down, int64_t& activeUs);
 
 private:
     struct Node
@@ -217,6 +222,7 @@ private:
         bool BtnTouch = false;
         bool BackDown = false;
         bool HomeDown = false;      // Home, Mode, the Guide: one physical panel only (SplitKeys)
+        float RsX = 0, RsY = 0;     // the right stick, -1 to 1 (the touch cursor, SplitKeys)
         // the kernel dropped events of this node (SYN_DROPPED: our queue
         // overflowed): the rest of that packet is skipped and the node's
         // whole state read back at its end (Resync())
@@ -276,6 +282,10 @@ private:
     int64_t HomeSinceUs = 0;
     bool HomeLongFired = false;
     int ScreenToggles = 0, LayoutToggles = 0;
+    // the touch cursor (SetSinglePanelKeys(), Cursor()): DS pixels, the last move, the stylus
+    float CurX = 128, CurY = 96;
+    int64_t CurPrevUs = 0, CurActiveUs = 0;
+    bool CurDown = false;
     int MenuToggles = 0;        // short presses not sampled yet
     // each shortcut: its controls are all down, its presses not sampled yet (not
     // counted while the menu is open), its last release (event time, for the bounce

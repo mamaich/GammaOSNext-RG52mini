@@ -47,6 +47,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -381,6 +382,12 @@ public:
     void SetSingleLayout(int layout, int shown);
     int SingleLayout() const { return SLayout.load(); }
     int SingleShown() const { return SShown.load(); }
+    // The touch cursor over the DS bottom screen (one physical panel; a plane of its own on
+    // the CRTC, so the renderer draws nothing for it): shown or not, where (fractions of the
+    // DS screen) and the stylus down. frac: the DS screen's drawn part of its panel part
+    // (VkPresent::ScreenFraction(), 1: it fills it). Goes out with the next flip
+    bool HasCursor() const { return CursorPlane != 0; }
+    void SetCursor(bool visible, float fx, float fy, bool down, float frac);
 
     // ---- the display layout changed at run time (main.cpp, applyDisplay) ----
     // Each panel's part of the buffer becomes w x h (0, 0: the panel size,
@@ -419,6 +426,18 @@ private:
     bool PanelVisible(int i) const;
     // where logical panel i's plane goes on the panel (CRTC coordinates, as it scans)
     void SingleRect(int i, uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const;
+    // the touch cursor (SetCursor()): its plane, its two images (up, stylus down) and props
+    bool InitCursor(std::vector<uint32_t>& claimed);
+    void AddCursor(const std::function<void(uint32_t)>& beginObj, const std::function<void(uint32_t, uint64_t)>& add,
+                   const std::function<void()>& endObj, bool config);
+    static constexpr uint32_t kCursorSize = 48;
+    uint32_t CursorPlane = 0, CursorFb[2] {};
+    uint32_t CPFb = 0, CPCrtc = 0, CPCrtcX = 0, CPCrtcY = 0, CPCrtcW = 0, CPCrtcH = 0;
+    uint32_t CPSrcX = 0, CPSrcY = 0, CPSrcW = 0, CPSrcH = 0, CPZpos = 0;
+    uint64_t CZposMax = 0;
+    std::atomic<bool> CurVisible {false}, CurDown {false}, CurDirty {false};
+    std::atomic<float> CurFx {0.5f}, CurFy {0.5f}, CurFrac {1.0f};
+    bool CurShownLast = false;
     bool PickPlane(DrmPanel& p, bool wantCluster, std::vector<uint32_t>& claimed);
     // the other plane of the plane's source pipe (Qualcomm SDE smart DMA), 0: none
     uint32_t SmartPartner(uint32_t plane);

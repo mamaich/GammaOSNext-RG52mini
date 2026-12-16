@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <time.h>
 #include <unistd.h>
@@ -490,6 +491,14 @@ bool DrmScanout::Init(int topIndex, bool allowSmart)
         if (!LoadPlaneProps(p))
             return false;
     }
+    if (Single)
+    {
+        std::vector<uint32_t> used;
+        for (const DrmPanel& p : Panels)
+            used.push_back(p.Plane);
+        if (!InitCursor(used))
+            CursorPlane = 0;
+    }
 
     // planes of other owners currently on our CRTCs are detached by the first commit
     drm_mode_get_plane_res pr {};
@@ -505,7 +514,7 @@ bool DrmScanout::Init(int topIndex, bool allowSmart)
                 gp.plane_id = id;
                 if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPLANE, &gp) != 0)
                     continue;
-                bool ours = false;
+                bool ours = id == CursorPlane && CursorPlane;
                 for (const DrmPanel& p : Panels) if (p.Plane == id) ours = true;
                 if (ours || !gp.crtc_id)
                     continue;
@@ -779,6 +788,197 @@ void DrmScanout::SingleRect(int i, uint32_t& x, uint32_t& y, uint32_t& w, uint32
     }
     if (getenv("MELONDS_NANO_SINGLE_FLIPX"))
         y = (quarter ? PhysH : PhysW) - y - h;
+}
+
+bool DrmScanout::InitCursor(std::vector<uint32_t>& claimed)
+{
+    // a free plane of the CRTC that scans linear ARGB8888, above the screens' planes
+    drm_mode_get_plane_res pr {};
+    if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) != 0 || !pr.count_planes)
+        return false;
+    std::vector<uint32_t> ids(pr.count_planes);
+    pr.plane_id_ptr = (uint64_t)(uintptr_t)ids.data();
+    if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) != 0)
+        return false;
+    std::sort(ids.begin(), ids.end());
+    uint32_t pick = 0;
+    for (uint32_t id : ids)
+    {
+        if (std::find(claimed.begin(), claimed.end(), id) != claimed.end())
+            continue;
+        drm_mode_get_plane gp {};
+        gp.plane_id = id;
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPLANE, &gp) != 0 || !(gp.possible_crtcs & (1u << Panels[0].CrtcIndex)))
+            continue;
+        std::vector<uint32_t> fmts(gp.count_format_types);
+        drm_mode_get_plane gp2 {};
+        gp2.plane_id = id;
+        gp2.count_format_types = gp.count_format_types;
+        gp2.format_type_ptr = (uint64_t)(uintptr_t)fmts.data();
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPLANE, &gp2) != 0 ||
+            std::find(fmts.begin(), fmts.end(), (uint32_t)DRM_FORMAT_ARGB8888) == fmts.end())
+            continue;
+        pick = id;
+        break;
+    }
+    if (!pick)
+    {
+        fprintf(stderr, "drm: no free ARGB plane on the CRTC: no touch cursor\n");
+        return false;
+    }
+    auto prop = [&](const char* name) { return FindProp(FdCard, pick, DRM_MODE_OBJECT_PLANE, name); };
+    CPFb = prop("FB_ID");
+    CPCrtc = prop("CRTC_ID");
+    CPCrtcX = prop("CRTC_X");
+    CPCrtcY = prop("CRTC_Y");
+    CPCrtcW = prop("CRTC_W");
+    CPCrtcH = prop("CRTC_H");
+    CPSrcX = prop("SRC_X");
+    CPSrcY = prop("SRC_Y");
+    CPSrcW = prop("SRC_W");
+    CPSrcH = prop("SRC_H");
+    CPZpos = prop("zpos");
+    if (!CPFb || !CPCrtc || !CPCrtcX || !CPCrtcY || !CPCrtcW || !CPCrtcH || !CPSrcW || !CPSrcH)
+        return false;
+    if (CPZpos)
+    {
+        // the top of its range (drm_mode_get_property: values[1] is the maximum of a range)
+        drm_mode_get_property gp {};
+        gp.prop_id = CPZpos;
+        uint64_t vals[2] {};
+        gp.count_values = 2;
+        gp.values_ptr = (uint64_t)(uintptr_t)vals;
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && gp.count_values >= 2)
+            CZposMax = vals[1];
+        if (gp.flags & DRM_MODE_PROP_IMMUTABLE)
+            CPZpos = 0;
+    }
+    // two images: a ring (the stylus up) and a ring with a dot (down), premultiplied ARGB
+    for (int k = 0; k < 2; k++)
+    {
+        drm_mode_create_dumb cd {};
+        cd.width = kCursorSize;
+        cd.height = kCursorSize;
+        cd.bpp = 32;
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_CREATE_DUMB, &cd) != 0 || !cd.handle)
+            return false;
+        drm_mode_map_dumb md {};
+        md.handle = cd.handle;
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_MAP_DUMB, &md) != 0)
+            return false;
+        void* mem = mmap(nullptr, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, FdCard, md.offset);
+        if (mem == MAP_FAILED)
+            return false;
+        const float c = (kCursorSize - 1) * 0.5f;
+        for (uint32_t y = 0; y < kCursorSize; y++)
+        {
+            uint32_t* row = (uint32_t*)((uint8_t*)mem + y * cd.pitch);
+            for (uint32_t x = 0; x < kCursorSize; x++)
+            {
+                const float d = std::hypot(x - c, y - c);
+                // white ring 12..16 px with a dark edge, a white dot when down
+                float white = std::clamp(std::min(d - 11.0f, 17.0f - d), 0.0f, 1.0f);
+                float dark = std::clamp(std::min(d - 9.5f, 19.0f - d), 0.0f, 1.0f) - white;
+                if (k == 1)
+                {
+                    const float dot = std::clamp(7.0f - d, 0.0f, 1.0f);
+                    white = std::max(white, dot);
+                    dark = std::max(0.0f, dark - dot);
+                }
+                const float a = std::clamp(white + dark * 0.8f, 0.0f, 1.0f);
+                const uint32_t A = (uint32_t)std::lround(a * 255.0f);
+                const uint32_t V = (uint32_t)std::lround(white * 255.0f);   // premultiplied white
+                row[x] = (A << 24) | (V << 16) | (V << 8) | V;
+            }
+        }
+        munmap(mem, cd.size);
+        drm_mode_fb_cmd2 cmd {};
+        cmd.width = kCursorSize;
+        cmd.height = kCursorSize;
+        cmd.pixel_format = DRM_FORMAT_ARGB8888;
+        cmd.handles[0] = cd.handle;
+        cmd.pitches[0] = cd.pitch;
+        if (Ioctl(FdCard, DRM_IOCTL_MODE_ADDFB2, &cmd) != 0 || !cmd.fb_id)
+        {
+            fprintf(stderr, "drm: cursor framebuffer: %s\n", strerror(errno));
+            return false;
+        }
+        CursorFb[k] = cmd.fb_id;
+    }
+    CursorPlane = pick;
+    claimed.push_back(pick);
+    fprintf(stderr, "drm: touch cursor on plane %u (zpos %s, max %llu)\n", pick, CPZpos ? "set" : "fixed",
+            (unsigned long long)CZposMax);
+    return true;
+}
+
+void DrmScanout::SetCursor(bool visible, float fx, float fy, bool down, float frac)
+{
+    if (!CursorPlane)
+        return;
+    if (visible == CurVisible.load() && (!visible || (fx == CurFx.load() && fy == CurFy.load() &&
+                                                      down == CurDown.load() && frac == CurFrac.load())))
+        return;
+    CurVisible = visible;
+    CurFx = fx;
+    CurFy = fy;
+    CurDown = down;
+    CurFrac = frac;
+    CurDirty = true;
+}
+
+void DrmScanout::AddCursor(const std::function<void(uint32_t)>& beginObj,
+                           const std::function<void(uint32_t, uint64_t)>& add, const std::function<void()>& endObj,
+                           bool config)
+{
+    if (!CursorPlane || (!config && !CurDirty.exchange(false)))
+        return;
+    const int b = BottomPanel();
+    const bool show = CurVisible.load() && PanelVisible(b);
+    beginObj(CursorPlane);
+    if (!show)
+    {
+        add(CPFb, 0);
+        add(CPCrtc, 0);
+        endObj();
+        CurShownLast = false;
+        return;
+    }
+    uint32_t cx, cy, cw, ch;
+    SingleRect(b, cx, cy, cw, ch);
+    // the point in the DS screen, then in the part upright (the screen centred in its fit),
+    // then as the panel scans (the same turn as SingleRect())
+    const float frac = CurFrac.load();
+    const float ux = 0.5f + (CurFx.load() - 0.5f) * frac, uy = 0.5f + (CurFy.load() - 0.5f) * frac;
+    float sx, sy;
+    switch (Panels[0].Quarters())
+    {
+        case 1: sx = uy; sy = 1.0f - ux; break;
+        case 2: sx = 1.0f - ux; sy = 1.0f - uy; break;
+        case 3: sx = 1.0f - uy; sy = ux; break;
+        default: sx = ux; sy = uy; break;
+    }
+    if (getenv("MELONDS_NANO_SINGLE_FLIPX"))
+        sy = 1.0f - sy;
+    const int px = (int)cx + (int)std::lround(sx * cw) - (int)kCursorSize / 2;
+    const int py = (int)cy + (int)std::lround(sy * ch) - (int)kCursorSize / 2;
+    const int maxX = (int)PhysW - (int)kCursorSize, maxY = (int)PhysH - (int)kCursorSize;
+    add(CPFb, CursorFb[CurDown.load() ? 1 : 0]);
+    add(CPCrtc, Panels[0].CrtcId);
+    add(CPCrtcX, (uint64_t)(uint32_t)std::clamp(px, 0, maxX));
+    add(CPCrtcY, (uint64_t)(uint32_t)std::clamp(py, 0, maxY));
+    add(CPCrtcW, kCursorSize);
+    add(CPCrtcH, kCursorSize);
+    if (!CurShownLast || config)
+    {
+        if (CPSrcX) add(CPSrcX, 0);
+        if (CPSrcY) add(CPSrcY, 0);
+        add(CPSrcW, (uint64_t)kCursorSize << 16);
+        add(CPSrcH, (uint64_t)kCursorSize << 16);
+        if (CPZpos && CZposMax) add(CPZpos, CZposMax);
+    }
+    endObj();
+    CurShownLast = true;
 }
 
 void DrmScanout::SetSingleLayout(int layout, int shown)
@@ -1278,6 +1478,8 @@ int DrmScanout::Commit(const Job& job, bool config, bool test, uint32_t fbForTes
             endObj();
         }
     }
+    if (Single && !test)
+        AddCursor(beginObj, add, endObj, config);
     if (config)
     {
         for (int k = 0; k < NumPlaneProps && no < 16; k++)
