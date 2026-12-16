@@ -1,0 +1,8 @@
+# What this repository ships as a GammaOS module: a console can take a newer build of
+# these files without a system update (gammaos-modules, see common/tools/module-pack.py).
+# The system image installs this file too; its version says what the image ships, and a
+# console only uses a module that is newer. Raise the version for every released build.
+# file=<file in this repository> <path in the system image> [early]
+name=drastic-nano
+version=1.0.1
+file=prebuilt/drastic-nano system/bin/drastic-nano

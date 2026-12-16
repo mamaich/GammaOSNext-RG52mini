@@ -1,0 +1,34 @@
+package {
+    default_applicable_licenses: ["drastic_nano_license"],
+}
+
+// Explicit licensing for drastic-nano: the GammaOS frontend code is Apache-2.0
+// (LICENSE, NOTICE), and the RetroAchievements integration links rcheevos under
+// the MIT License (LICENSE.rcheevos, also reproduced in NOTICE).
+license {
+    name: "drastic_nano_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+        "SPDX-license-identifier-MIT",
+    ],
+    license_text: [
+        "LICENSE",
+        "LICENSE.rcheevos",
+        "NOTICE",
+    ],
+}
+
+// drastic-nano as the image installs it. Nothing is compiled here: the program is built with
+// the NDK's compiler by build.sh (CMakeLists.txt) into prebuilt/, and in a GammaOS tree
+// gammaos/build-nano-cores.sh runs that before the image build. The product makefile
+// (device/phh/treble/gammaos-nano.mk) copies data/ and the DraStic libraries in prebuilt/.
+cc_prebuilt_binary {
+    name: "drastic-nano",
+    srcs: ["prebuilt/drastic-nano"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+    init_rc: ["drastic-nano.rc"],
+}
