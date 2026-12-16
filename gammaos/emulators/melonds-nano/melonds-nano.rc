@@ -1,0 +1,95 @@
+# --session: the binary reads the ROM path the home wrote (/data/system/nano_melonds_nano_rom.txt)
+# and its settings (persist.gammaos.melonds_nano.*, the per-game override) itself.
+service melonds-nano /system/bin/melonds-nano --session
+    class main
+    user root
+    group root graphics input system media_rw sdcard_rw everybody external_storage package_info audio readproc inet net_bw_stats
+    capabilities SYS_NICE IPC_LOCK SYS_RESOURCE DAC_READ_SEARCH DAC_OVERRIDE CHOWN SYS_ADMIN
+    # SYS_ADMIN: DRM_IOCTL_SET_MASTER on a card0 file that was never master (see drastic-nano.rc).
+    # SYS_NICE + rtprio: the emulation, render and audio threads run SCHED_FIFO.
+    disabled
+    oneshot
+    ioprio rt 0
+    rlimit rtprio 99 99
+    rlimit memlock 536870912 536870912
+    task_profiles MaxPerformance
+    # Killable like drastic-nano: a low-memory kill takes the game, never system_server.
+    oom_score_adjust 0
+
+# Start trigger: gammaos-nano writes the ROM path to /data/system/nano_melonds_nano_rom.txt,
+# then sets this property to 1. Like azahar-nano, it is only used once
+# sys.gammaos.nano.triggers_on=1; before that nano starts the service with ctl.start and does
+# the setprops below itself.
+on property:sys.gammaos.melonds_nano.start=1
+    setprop sys.gammaos.melonds_nano.start 0
+    setprop sys.gammaos.melonds_nano.session_done 0
+    setprop sys.gammaos.nano.native_session 1
+    stop gammaos-nano
+    stop gammaos-nano-overlay
+    # start before session=1: after an earlier session init.svc.melonds-nano is still
+    # "stopped", and setting session=1 then would queue the exit watchdog below and
+    # bring the home back on top of the game. start flips it to "running" at once.
+    start melonds-nano
+    setprop sys.gammaos.melonds_nano.session 1
+
+# melonds-nano reports its own end (session_done=1 below, after it released the panels);
+# the service stopping while a session is still open (a crash, init's SIGKILL, an OOM
+# kill) ends the session here instead: clear it and bring the home back the way the
+# other native emulators do.
+on property:init.svc.melonds-nano=stopped && property:sys.gammaos.melonds_nano.session=1
+    setprop sys.gammaos.melonds_nano.session 0
+    setprop sys.gammaos.nano.native_session 0
+    setprop sys.gammaos.nano.drm_active 0
+    setprop sys.gammaos.melonds_nano.session_done 1
+
+# Netplay without a router: an emulator that was killed (a crash, a low-memory kill) while this
+# console had its own network up or had joined another console's could not put the Wi-Fi back.
+# It keeps netplay_restore at 1 for as long as the Wi-Fi is away, so this runs only then.
+service melonds-nano-net-restore /system/bin/melonds-nano --net-restore
+    class main
+    user root
+    group root system inet
+    disabled
+    oneshot
+
+on property:init.svc.melonds-nano=stopped && property:sys.gammaos.melonds_nano.netplay_restore=1
+    start melonds-nano-net-restore
+
+# "Restart game to apply" (a setting that only applies at launch): the binary closed the
+# session and asked for this before it ended; start the game again without the home.
+on property:init.svc.melonds-nano=stopped && property:sys.gammaos.melonds_nano.relaunch=1
+    setprop sys.gammaos.melonds_nano.relaunch 0
+    start melonds-nano
+    setprop sys.gammaos.melonds_nano.session 1
+
+on property:sys.gammaos.melonds_nano.session_done=1 && property:persist.gammaos.nano.drm_home_resume=1
+    setprop sys.gammaos.nano.force_drm 1
+
+on property:sys.gammaos.melonds_nano.session_done=1
+    setprop sys.gammaos.melonds_nano.session 0
+    setprop sys.gammaos.nano.native_session 0
+    setprop sys.gammaos.melonds_nano.session_done 0
+    setprop service.bootanim.exit 0
+    start gammaos-nano
+
+# Per-device defaults of the settings: device data, the same logic on every device
+# (melonds-nano Settings reads ro.gammaos.melonds_nano.default.<key> as the key's default
+# when the player, a per-game override or a test set nothing). ro.gammaos.device comes
+# from the vendor build.prop, so init runs these with the other property triggers at boot.
+# The LCD screen effect, the user's decision of 11-14: 2xPrescaleFast_LCD on the RG DS,
+# 4xLCD_Subpixel on the RG DS Plus; no default elsewhere (None).
+on property:ro.gammaos.device=anbernicrgds
+    setprop ro.gammaos.melonds_nano.default.shader 2xPrescaleFast_LCD
+
+on property:ro.gammaos.device=anbernicrgdsplus
+    setprop ro.gammaos.melonds_nano.default.shader 4xLCD_Subpixel
+
+# Per-screen scale (Display > Per-Screen Scale), the user's decision of 11-15: on the Retroid
+# Pocket Duo Lite the turned 1920x1080 top panel draws the DS top screen at 93.9 % of its fit
+# and the 1280x960 bottom panel the bottom screen at a whole multiple (5x, the whole panel), so
+# the two screens come out the same physical size (the user's own drastic-nano setting there).
+# Off on every other device.
+on property:ro.gammaos.device=retroidpocketduolite
+    setprop ro.gammaos.melonds_nano.default.screen_fit 1
+    setprop ro.gammaos.melonds_nano.default.top_scale 93.9
+    setprop ro.gammaos.melonds_nano.default.bottom_scale 0

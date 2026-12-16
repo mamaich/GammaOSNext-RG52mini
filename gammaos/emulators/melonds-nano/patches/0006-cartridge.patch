@@ -1,0 +1,983 @@
+--- a/src/NDSCart.cpp
++++ b/src/NDSCart.cpp
+@@ -17,10 +17,27 @@
+ */
+ 
+ #include <string.h>
++#include <stdlib.h>
++#include <algorithm>
+ #include <inttypes.h>
+ #include <assert.h>
++#include <atomic>
++#include <chrono>
++#include <thread>
++#include <errno.h>
++#include <condition_variable>
++#include <mutex>
++#include <vector>
++#include <pthread.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
+ #include "NDS.h"
+ #include "DSi.h"
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
+ #include "NDSCart.h"
+ #include "CRC32.h"
+ #include "Platform.h"
+@@ -203,6 +220,15 @@
+ {
+     SetLogicalNum(Num);
+ 
++    // MELONDS_CARD_BATCH=n: up to n card words per receive event on the
++    // ARM9 of a DS (0 or 1: one each). See ROMBatchAllowed.
++    {
++        u32 n = 8;
++        if (const char* env = getenv("MELONDS_CARD_BATCH"))
++            n = (u32)strtoul(env, nullptr, 0);
++        ROMBatchWords = std::clamp<u32>(n, 1, 128);
++    }
++
+     if (rom)
+         SetCart(std::move(rom));
+ }
+@@ -383,8 +409,335 @@
+     return ParseROM(CopyToUnique(romdata, romlen), romlen, userdata, std::move(args));
+ }
+ 
++ROMReadMarks ROMMarks;
++std::atomic<u32> ROMFramesRun {0};
++
++namespace
++{
++
++// the mapped ROM's file (kept open for the helper's reads) and the helper
++struct ROMAheadHelper
++{
++    int Fd = -1;
++    u32 FileLen = 0;
++    std::thread Thread;
++    std::atomic<bool> Quit {false};
++
++    void Stop()
++    {
++        if (Thread.joinable())
++        {
++            Quit.store(true, std::memory_order_relaxed);
++            Thread.join();
++        }
++        Quit.store(false, std::memory_order_relaxed);
++    }
++
++    void Close()
++    {
++        Stop();
++        if (Fd >= 0)
++            close(Fd);
++        Fd = -1;
++        FileLen = 0;
++    }
++
++    // (a process that exits with the ROM still mapped)
++    ~ROMAheadHelper() { Stop(); }
++};
++
++ROMAheadHelper ROMAhead;
++
++// Keeps the storage the ROM is on from powering down while the game runs. The mapped ROM
++// pages in from storage the first time the game reads each part of it, and the kernel
++// powers a memory card (or eMMC) down after 3 s without a request (mmc runtime suspend):
++// a read after such a pause waited about 145 ms for the card to power up and initialise
++// before its 10 ms of transfer, so each part of the game reached for the first time (a new
++// stage, its music, an attract scene) stalled the emulator 9 or 10 frames (Sonic Rush on
++// the Duo Lite from its memory card: 159 and 149 ms frames at 30 s and 88 s of the first
++// launch after a boot). One uncached 4 KB read of the file every 1.5 s keeps the card up:
++// no memory taken whatever the ROM's size (reading the whole ROM into the page cache
++// instead would cost up to 512 MB), a little card power while a game runs, none while it
++// is paused (the menu), asleep or gone (ROMFramesRun). Off the emulation thread, at a low
++// CPU priority and the idle I/O class: the game's own reads go first.
++// MELONDS_CARD_AWAKE=0: off, as before.
++struct CardAwakeHelper
++{
++    std::thread Thread;
++    std::atomic<bool> Quit {false};
++    std::mutex Mu;
++    std::condition_variable Cv;
++
++    void Stop()
++    {
++        if (Thread.joinable())
++        {
++            {
++                std::lock_guard<std::mutex> lk(Mu);
++                Quit.store(true, std::memory_order_relaxed);
++            }
++            Cv.notify_all();
++            Thread.join();
++        }
++        Quit.store(false, std::memory_order_relaxed);
++    }
++
++    void Start(int fd, u32 fileLen)
++    {
++        Stop();
++        const char* e = getenv("MELONDS_CARD_AWAKE");
++        if ((e && e[0] == '0') || fd < 0 || fileLen < 4096)
++            return;
++        // a descriptor of its own that bypasses the page cache, so every read reaches the card
++        char path[64];
++        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++        const int dfd = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT);
++        if (dfd < 0)
++        {
++            Log(LogLevel::Info, "card: no uncached reads of the ROM file (%s): it may power down while the game runs\n", strerror(errno));
++            return;
++        }
++        Thread = std::thread([this, dfd, fileLen]()
++        {
++#if defined(__linux__)
++            pthread_setname_np(pthread_self(), "mn-cardawake");
++            sched_param sp {};
++            pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
++            setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
++            // the idle I/O class: behind every read the game (or anything else) asks for
++            syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, (3 << 13) /* IOPRIO_CLASS_IDLE */);
++#endif
++            void* buf = nullptr;
++            if (posix_memalign(&buf, 4096, 4096) != 0)
++            {
++                close(dfd);
++                return;
++            }
++            // (the block at the file's end: the start is the header, read once and cached)
++            const off_t at = (off_t)((fileLen - 4096) & ~4095u);
++            u32 reads = 0, failed = 0;
++            // (the first read 1.5 s in: the launch's own reads, up to the first frame, go first)
++            // only while the game runs: frames counted since the last look (none in the menu,
++            // asleep, or before the first frame)
++            u32 seen = ROMFramesRun.load(std::memory_order_relaxed);
++            std::unique_lock<std::mutex> lk(Mu);
++            while (!Cv.wait_for(lk, std::chrono::milliseconds(1500), [this] { return Quit.load(std::memory_order_relaxed); }))
++            {
++                const u32 now = ROMFramesRun.load(std::memory_order_relaxed);
++                const bool running = now != seen;
++                seen = now;
++                if (!running)
++                    continue;
++                lk.unlock();
++                if (pread(dfd, buf, 4096, at) != 4096)
++                    failed++;
++                reads++;
++                lk.lock();
++            }
++            lk.unlock();
++            free(buf);
++            close(dfd);
++            Log(LogLevel::Info, "card: kept awake with %u reads (%u failed)\n", reads, failed);
++        });
++    }
++
++    ~CardAwakeHelper() { Stop(); }
++};
++
++CardAwakeHelper CardAwake;
++
++// "first last" lines to piece ranges, bad lines skipped
++std::vector<std::pair<u32, u32>> ParseROMRecord(const std::string& record)
++{
++    std::vector<std::pair<u32, u32>> out;
++    size_t pos = 0;
++    while (pos < record.size())
++    {
++        size_t end = record.find('\n', pos);
++        if (end == std::string::npos)
++            end = record.size();
++        unsigned first = 0, last = 0;
++        if (sscanf(record.substr(pos, end - pos).c_str(), "%x %x", &first, &last) == 2 &&
++            first <= last && last < ROMReadMarks::kPieces)
++            out.emplace_back((u32)first, (u32)last);
++        pos = end + 1;
++    }
++    return out;
++}
++
++}
++
++std::string ROMReadRecord(const std::string& previous)
++{
++    if (!ROMMarks.Base)
++        return previous;
++    static constexpr u32 kMaxPieces = (96u << 20) >> ROMReadMarks::kShift;
++    u64 bits[ROMReadMarks::kPieces / 64];
++    memcpy(bits, ROMMarks.Bits, sizeof(bits));
++    u32 own = 0;
++    for (u64 w : bits)
++        own += (u32)__builtin_popcountll(w);
++    if (own == 0)
++        return previous;
++    u64 both[ROMReadMarks::kPieces / 64];
++    memcpy(both, bits, sizeof(both));
++    for (const auto& r : ParseROMRecord(previous))
++        for (u32 p = r.first; p <= r.second; p++)
++            both[p >> 6] |= 1ull << (p & 63);
++    u32 all = 0;
++    for (u64 w : both)
++        all += (u32)__builtin_popcountll(w);
++    const u64* use = (all <= kMaxPieces) ? both : bits;
++
++    std::string out;
++    char line[32];
++    for (u32 p = 0; p < ROMReadMarks::kPieces;)
++    {
++        if (!(use[p >> 6] & (1ull << (p & 63))))
++        {
++            p++;
++            continue;
++        }
++        u32 q = p;
++        while (q + 1 < ROMReadMarks::kPieces && (use[(q + 1) >> 6] & (1ull << ((q + 1) & 63))))
++            q++;
++        snprintf(line, sizeof(line), "%x %x\n", p, q);
++        out += line;
++        p = q + 1;
++    }
++    return out;
++}
++
++void ROMReadAhead(const std::string& record)
++{
++    const char* e = getenv("MELONDS_ROM_AHEAD");
++    if ((e && e[0] == '0') || ROMAhead.Fd < 0)
++        return;
++    std::vector<std::pair<u32, u32>> ranges = ParseROMRecord(record);
++    if (ranges.empty())
++        return;
++    ROMAhead.Stop();
++    ROMAhead.Thread = std::thread([ranges = std::move(ranges)]()
++    {
++#if defined(__linux__)
++        pthread_setname_np(pthread_self(), "mn-cardahead");
++        // not the real time level of the thread that asked, and behind
++        // everything else that wants a core
++        sched_param sp {};
++        pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
++        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
++#endif
++        static constexpr u32 kStep = 256 * 1024;
++        // never more than the record keeps of two runs, whatever it lists
++        static constexpr u64 kMost = 96ull << 20;
++        std::vector<u8> scratch(kStep);
++        const auto t0 = std::chrono::steady_clock::now();
++        u64 bytes = 0;
++        for (const auto& r : ranges)
++        {
++            if (bytes >= kMost)
++                break;
++            u64 pos = (u64)r.first << ROMReadMarks::kShift;
++            const u64 end = std::min<u64>(((u64)r.second + 1) << ROMReadMarks::kShift, ROMAhead.FileLen);
++            while (pos < end && bytes < kMost)
++            {
++                if (ROMAhead.Quit.load(std::memory_order_relaxed))
++                    return;
++                const ssize_t n = pread(ROMAhead.Fd, scratch.data(), (size_t)std::min<u64>(kStep, end - pos), (off_t)pos);
++                if (n <= 0)
++                    break;
++                pos += (u64)n;
++                bytes += (u64)n;
++            }
++        }
++        Log(LogLevel::Info, "card: %llu KB of the last run's card reads read ahead in %.0f ms\n", (unsigned long long)(bytes / 1024),
++            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++    });
++}
++
++void ROMDeleter::operator()(u8* p) const noexcept
++{
++    if (!p) return;
++    if (MapLen)
++    {
++        if (p == ROMMarks.Base)
++        {
++            CardAwake.Stop();
++            ROMAhead.Close();
++            ROMMarks.Base = nullptr;
++        }
++        munmap(p, MapLen);
++    }
++    else delete[] p;
++}
++
++ROMBuffer CopyToROMBuffer(const u8* data, u32 len) noexcept
++{
++    return ToROMBuffer(CopyToUnique(data, len));
++}
++
++ROMBuffer ToROMBuffer(std::unique_ptr<u8[]>&& data) noexcept
++{
++    return ROMBuffer(data.release(), ROMDeleter{});
++}
++
++ROMBuffer MapROMFile(const std::string& path, u32& len, bool track) noexcept
++{
++    len = 0;
++    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return nullptr;
++    struct stat st {};
++    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 0x7FFFFFFF)
++    {
++        close(fd);
++        return nullptr;
++    }
++    u32 filelen = (u32)st.st_size;
++    u32 maplen = 1;
++    while (maplen < filelen)
++        maplen <<= 1;
++
++    // anonymous zeroed reservation of the padded size, then the file over its start;
++    // munmap of the whole range releases both
++    void* base = mmap(nullptr, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (base == MAP_FAILED)
++    {
++        close(fd);
++        return nullptr;
++    }
++    void* filemap = mmap(base, filelen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
++    if (filemap == MAP_FAILED)
++    {
++        close(fd);
++        munmap(base, maplen);
++        return nullptr;
++    }
++    len = filelen;
++    if (!track)
++    {
++        close(fd);
++        return ROMBuffer((u8*)base, ROMDeleter{maplen});
++    }
++    // the card read marks start empty for this ROM; its file stays open for
++    // the read ahead (ROMReadAhead)
++    CardAwake.Stop();
++    ROMAhead.Close();
++    ROMAhead.Fd = fd;
++    ROMAhead.FileLen = filelen;
++    CardAwake.Start(fd, filelen);
++    memset(ROMMarks.Bits, 0, sizeof(ROMMarks.Bits));
++    ROMMarks.Base = (const u8*)base;
++    return ROMBuffer((u8*)base, ROMDeleter{maplen});
++}
++
+ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen, void* userdata, std::optional<NDSCartArgs>&& args)
+ {
++    return ParseROM(ToROMBuffer(std::move(romdata)), romlen, userdata, std::move(args));
++}
++
++std::unique_ptr<CartCommon> ParseROM(ROMBuffer&& romdata, u32 romlen, void* userdata, std::optional<NDSCartArgs>&& args)
++{
+     if (romdata == nullptr)
+     {
+         Log(LogLevel::Error, "NDSCart: romdata is null\n");
+@@ -403,7 +756,20 @@
+         return nullptr;
+     }
+ 
+-    auto [cartrom, cartromsize] = PadToPowerOf2(std::move(romdata), romlen);
++    // a mapped ROM is already padded to a power of two (zero filled, like PadToPowerOf2)
++    u32 cartromsize = romlen;
++    ROMBuffer cartrom;
++    if (romdata.get_deleter().MapLen)
++    {
++        cartromsize = (u32)romdata.get_deleter().MapLen;
++        cartrom = std::move(romdata);
++    }
++    else
++    {
++        auto [padded, paddedsize] = PadToPowerOf2(std::unique_ptr<u8[]>(romdata.release()), romlen);
++        cartrom = ToROMBuffer(std::move(padded));
++        cartromsize = paddedsize;
++    }
+ 
+     NDSHeader header {};
+     memcpy(&header, cartrom.get(), sizeof(header));
+@@ -714,6 +1080,8 @@
+     ROMDataPosCart = 0;
+     ROMDataCount = 0;
+     ROMDataLate = false;
++    BatchCredit = 0;
++    BatchEnd = 0;
+ 
+     SPISelected = false;
+ }
+@@ -737,6 +1105,13 @@
+     file->Var32(&ROMDataPosCart);
+     file->Var32(&ROMDataCount);
+     file->VarBool(&ROMDataLate);
++    if (!file->Saving)
++    {
++        // PrepareSavestate left no credit in a saved state
++        BatchCredit = 0;
++        BatchEnd = 0;
++        BatchSaved = 0;
++    }
+ 
+     file->VarBool(&SPISelected);
+ }
+@@ -802,6 +1177,8 @@
+     ROMDataPosCart = 0;
+     ROMDataCount = 0;
+     ROMDataLate = false;
++    BatchCredit = 0;
++    BatchEnd = 0;
+ 
+     // ROM transfer timings
+     // the bus is parallel with 8 bits
+@@ -848,7 +1225,7 @@
+ }
+ 
+ 
+-void NDSCartSlot::Interface::ROMReceiveData(u32 param)
++void NDSCartSlot::Interface::ROMReceiveWord()
+ {
+     u32 data = 0;
+     if (Parent.CartActive)
+@@ -870,6 +1247,29 @@
+     // raise DRQ and trigger DMA if needed
+ 
+     RaiseDRQ();
++}
++
++// param: 0 for one word (unbatched), or BatchFlag with the words this event
++// hands over (a batch, or what a savestate put back into an event)
++void NDSCartSlot::Interface::ROMReceiveData(u32 param)
++{
++    if (param & BatchFlag)
++    {
++        u32 words = param & ~BatchFlag;
++        BatchEnd = Parent.NDS.SchedList[ROMTransferEvent].Timestamp;
++        if (ROMDataCount < 2 && words)
++        {
++            ROMReceiveWord();
++            words--;
++        }
++        // the rest are taken as the CPU reads (ReadROMData), the next
++        // batch is scheduled when the last of them is
++        BatchCredit += words;
++        if (BatchCredit)
++            return;
++    }
++    else
++        ROMReceiveWord();
+ 
+     // if there is space in the FIFO, schedule the next transfer
+ 
+@@ -879,6 +1279,52 @@
+         ROMDataLate = true;
+ }
+ 
++// Batching moves when a word shows up by under a batch of word times and
++// nothing else: the data, the order, ROMCNT and the end IRQ (on the read of
++// the last word) stay. Only for the ARM9 of a DS reading without a card DMA,
++// where the DRQ of each word starts nothing.
++bool NDSCartSlot::Interface::ROMBatchAllowed() const
++{
++    // MELONDS_COARSE: a card DMA takes the words of a batch too (they all come at the batch's
++    // time, and the DMA goes through them in one slice)
++    return (Parent.ROMBatchWords > 1 || Parent.NDS.CoarseMode(16)) && Num == 0 && Parent.Num == 0 &&
++           Parent.NDS.ConsoleType == 0 && (!Parent.NDS.CardDMAMask9 || Parent.NDS.CoarseMode(16)) &&
++           !(ROMCnt & (1<<30));
++}
++
++void NDSCartSlot::Interface::ROMMaterializeBatch()
++{
++    if (!BatchCredit)
++        return;
++    if (Parent.NDS.IsEventScheduled(ROMTransferEvent))
++        return; // not the case: a batch's next event waits for its credit
++
++    BatchSaved = BatchCredit;
++    BatchCredit = 0;
++    Parent.NDS.ScheduleEvent(ROMTransferEvent, false, 0, ROMTransfer_ReceiveData, BatchFlag | BatchSaved);
++}
++
++void NDSCartSlot::Interface::ROMRestoreBatch()
++{
++    if (!BatchSaved)
++        return;
++    Parent.NDS.CancelEvent(ROMTransferEvent);
++    BatchCredit = BatchSaved;
++    BatchSaved = 0;
++}
++
++void NDSCartSlot::PrepareSavestate() noexcept
++{
++    for (Interface& inter : Interfaces)
++        inter.ROMMaterializeBatch();
++}
++
++void NDSCartSlot::FinishSavestate() noexcept
++{
++    for (Interface& inter : Interfaces)
++        inter.ROMRestoreBatch();
++}
++
+ void NDSCartSlot::Interface::ROMAdvanceReceive()
+ {
+     // end-of-transfer condition is handled when the last data word is read from the FIFO
+@@ -890,7 +1336,36 @@
+     if (!(ROMTransferPos & 0x1FF))
+         delay += ((ROMCnt >> 16) & 0x3F);
+ 
+-    Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * delay, ROMTransfer_ReceiveData, 0);
++    if (!ROMBatchAllowed())
++    {
++        BatchEnd = 0;
++        Parent.NDS.ScheduleEvent(ROMTransferEvent, false, xfercycle * delay, ROMTransfer_ReceiveData, 0);
++        return;
++    }
++
++    // a batch stays inside its 0x200 byte block (the gap2 delay only comes
++    // before the first word of one) and inside the transfer; its event is
++    // at the time its last word would come
++    // MELONDS_COARSE: a whole 0x200 byte block per batch
++    u32 words = Parent.NDS.CoarseMode(16) ? 128u : Parent.ROMBatchWords;
++    words = std::min(words, (0x200 - (ROMTransferPos & 0x1FF)) >> 2);
++    words = std::min(words, (ROMTransferLen - ROMTransferPos) >> 2);
++    if (words < 1) words = 1;
++    delay += 4 * (words - 1);
++
++    s64 cycles = (s64)xfercycle * delay;
++    if (BatchEnd)
++    {
++        // timed from the last batch, which the CPU took its words from
++        // after it came: as when each word comes at its own time
++        u64 now = Parent.NDS.CurCPU == 0
++            ? (Parent.NDS.ARM9Timestamp >> Parent.NDS.ARM9ClockShift)
++            : Parent.NDS.ARM7Timestamp;
++        s64 due = (s64)(BatchEnd + cycles) - (s64)now;
++        cycles = std::clamp<s64>(due, 0, cycles);
++    }
++    Parent.NDS.ScheduleEvent(ROMTransferEvent, false, (s32)cycles, ROMTransfer_ReceiveData,
++                             words > 1 ? (BatchFlag | words) : 0);
+ }
+ 
+ void NDSCartSlot::Interface::ROMSendData(u32 param)
+@@ -978,8 +1453,9 @@
+     {
+         if (Num)
+             Parent.NDS.CheckDMAs(1, 0x12);
+-        else
++        else if (Parent.NDS.ConsoleType != 0 || Parent.NDS.CardDMAMask9)
+             Parent.NDS.CheckDMAs(0, 0x05);
++        // on the DS no ARM9 channel in card mode: CheckDMAs would start none
+     }
+     else
+     {
+@@ -1006,7 +1482,21 @@
+ 
+     ROMCnt &= ~(1<<23);
+ 
+-    if (ROMTransferPos < ROMTransferLen)
++    if (BatchCredit) [[unlikely]]
++    {
++        // a batch handed over more words: the next one comes now, the
++        // next batch is due once the last of these is taken
++        if (ROMDataCount == 0)
++        {
++            BatchCredit--;
++            ROMReceiveWord();
++            if (!BatchCredit)
++                ROMAdvanceReceive();
++        }
++        else
++            RaiseDRQ();
++    }
++    else if (ROMTransferPos < ROMTransferLen)
+     {
+         // if the FIFO was full, we need to get the transfer going again
+         if (ROMDataLate)
+--- a/src/NDSCart.h
++++ b/src/NDSCart.h
+@@ -25,6 +25,7 @@
+ #include <variant>
+ 
+ #include "types.h"
++#include "NDSCart/ROMBuffer.h"
+ #include "Savestate.h"
+ #include "NDS_Header.h"
+ #include "FATStorage.h"
+@@ -70,6 +71,13 @@
+     ~NDSCartSlot() noexcept;
+     void Reset() noexcept;
+     void DoSavestate(Savestate* file) noexcept;
++    // before the scheduler is saved: words a batch handed over but the
++    // CPU has not taken yet go back into a pending receive event
++    void PrepareSavestate() noexcept;
++    // after the save: the credit back, the event PrepareSavestate made gone
++    void FinishSavestate() noexcept;
++    // words per card receive event (1: one each, MELONDS_CARD_BATCH)
++    u32 ROMBatchWords = 1;
+ 
+     void DecryptSecureArea(u8* out) noexcept;
+ 
+@@ -128,6 +136,8 @@
+     void WriteSPIData(u32 cpu, u8 val) noexcept { Interfaces[cpu].WriteSPIData(val); }
+ 
+     u32 ReadROMCnt(u32 cpu) const noexcept { return Interfaces[cpu].ROMCnt; }
++    // where ReadROMCnt reads from (the JIT loads it from there)
++    const u32* ROMCntField(u32 cpu) const noexcept { return &Interfaces[cpu].ROMCnt; }
+     void WriteROMCnt(u32 cpu, u32 val, u32 mask) noexcept { Interfaces[cpu].WriteROMCnt(val, mask); };
+ 
+     void WriteROMCommand(u32 cpu, u32 index, u8 val) { Interfaces[cpu].WriteROMCommand(index, val); }
+@@ -174,6 +184,10 @@
+         void WriteROMData(u32 val, u32 mask);
+ 
+         void ROMReceiveData(u32 param);
++        void ROMReceiveWord();
++        bool ROMBatchAllowed() const;
++        void ROMMaterializeBatch();
++        void ROMRestoreBatch();
+         void ROMAdvanceReceive();
+         void ROMSendData(u32 param);
+         void ROMAdvanceSend();
+@@ -207,6 +221,17 @@
+         u32 ROMDataCount = 0;
+         bool ROMDataLate = false;
+ 
++        // card read batching (MELONDS_CARD_BATCH): one receive event hands
++        // over several words; the ones after the first are taken from the
++        // cart when the CPU has read the one before (BatchCredit of them
++        // left). BatchEnd is the time of the last batch event, where the
++        // next batch is timed from. Neither is in the savestate: a pending
++        // credit goes back into a receive event first (PrepareSavestate).
++        static constexpr u32 BatchFlag = 1u << 31;
++        u32 BatchCredit = 0;
++        u64 BatchEnd = 0;
++        u32 BatchSaved = 0; // credit PrepareSavestate put into an event
++
+         bool SPISelected = false;
+ 
+     } Interfaces[2] {Interface(*this, 0), Interface(*this, 1)};
+@@ -245,6 +270,8 @@
+ /// or \c nullptr if the ROM data couldn't be parsed.
+ std::unique_ptr<CartCommon> ParseROM(const u8* romdata, u32 romlen, void* userdata = nullptr, std::optional<NDSCartArgs>&& args = std::nullopt);
+ std::unique_ptr<CartCommon> ParseROM(std::unique_ptr<u8[]>&& romdata, u32 romlen, void* userdata = nullptr, std::optional<NDSCartArgs>&& args = std::nullopt);
++/// Same, for a ROM buffer that may be a mapping of the ROM file (see MapROMFile).
++std::unique_ptr<CartCommon> ParseROM(ROMBuffer&& romdata, u32 romlen, void* userdata = nullptr, std::optional<NDSCartArgs>&& args = std::nullopt);
+ }
+ 
+ #endif
+--- a/src/NDSCart/CartCommon.cpp
++++ b/src/NDSCart/CartCommon.cpp
+@@ -37,11 +37,11 @@
+ 
+ 
+ CartCommon::CartCommon(const u8* rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, melonDS::NDSCart::CartType type, void* userdata) :
+-    CartCommon(CopyToUnique(rom, len), len, chipid, badDSiDump, romparams, type, userdata)
++    CartCommon(CopyToROMBuffer(rom, len), len, chipid, badDSiDump, romparams, type, userdata)
+ {
+ }
+ 
+-CartCommon::CartCommon(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, melonDS::NDSCart::CartType type, void* userdata) :
++CartCommon::CartCommon(ROMBuffer&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, melonDS::NDSCart::CartType type, void* userdata) :
+     ROM(std::move(rom)),
+     ROMLength(len),
+     ChipID(chipid),
+@@ -251,6 +251,8 @@
+                         ROMAddr = 0x8000 + (ROMAddr & 0x1FF);
+                 }
+             }
++            // a mapped ROM file remembers where the card was read
++            ROMReadMark(ROM.get(), ROMAddr);
+             return;
+ 
+         default:
+--- a/src/NDSCart/CartCommon.h
++++ b/src/NDSCart/CartCommon.h
+@@ -25,6 +25,7 @@
+ #include "../Savestate.h"
+ #include "../NDS_Header.h"
+ #include "../ROMList.h"
++#include "ROMBuffer.h"
+ 
+ namespace melonDS
+ {
+@@ -51,7 +52,7 @@
+ {
+ public:
+     CartCommon(const u8* rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, CartType type, void* userdata);
+-    CartCommon(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, CartType type, void* userdata);
++    CartCommon(ROMBuffer&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, CartType type, void* userdata);
+     virtual ~CartCommon();
+ 
+     [[nodiscard]] u32 Type() const { return CartType; };
+@@ -95,7 +96,7 @@
+ 
+     bool ResetState;
+ 
+-    std::unique_ptr<u8[]> ROM = nullptr;
++    ROMBuffer ROM = nullptr;
+     u32 ROMLength = 0;
+     u32 ROMMask = 0;
+     u32 ChipID = 0;
+--- a/src/NDSCart/CartHomebrew.cpp
++++ b/src/NDSCart/CartHomebrew.cpp
+@@ -36,7 +36,7 @@
+     CartSD(rom, len, chipid, romparams, userdata, std::move(sdcard))
+ {}
+ 
+-CartHomebrew::CartHomebrew(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard) :
++CartHomebrew::CartHomebrew(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard) :
+     CartSD(std::move(rom), len, chipid, romparams, userdata, std::move(sdcard))
+ {}
+ 
+--- a/src/NDSCart/CartHomebrew.h
++++ b/src/NDSCart/CartHomebrew.h
+@@ -29,7 +29,7 @@
+ {
+ public:
+     CartHomebrew(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
+-    CartHomebrew(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
++    CartHomebrew(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
+     ~CartHomebrew() override;
+ 
+     void Reset() override;
+--- a/src/NDSCart/CartR4.cpp
++++ b/src/NDSCart/CartR4.cpp
+@@ -64,7 +64,7 @@
+     }
+ }
+ 
+-CartR4::CartR4(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, CartR4Type ctype, CartR4Language clanguage, void* userdata,
++CartR4::CartR4(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, CartR4Type ctype, CartR4Language clanguage, void* userdata,
+             std::optional<FATStorage>&& sdcard)
+     : CartSD(std::move(rom), len, chipid, romparams, userdata, std::move(sdcard))
+ {
+--- a/src/NDSCart/CartR4.h
++++ b/src/NDSCart/CartR4.h
+@@ -47,7 +47,7 @@
+ class CartR4 : public CartSD
+ {
+ public:
+-    CartR4(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, CartR4Type ctype, CartR4Language clanguage, void* userdata,
++    CartR4(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, CartR4Type ctype, CartR4Language clanguage, void* userdata,
+            std::optional<FATStorage>&& sdcard = std::nullopt);
+     ~CartR4() override;
+ 
+--- a/src/NDSCart/CartRetail.cpp
++++ b/src/NDSCart/CartRetail.cpp
+@@ -33,11 +33,11 @@
+ // SRAM TODO: emulate write delays???
+ 
+ CartRetail::CartRetail(const u8* rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata, melonDS::NDSCart::CartType type) :
+-    CartRetail(CopyToUnique(rom, len), len, chipid, badDSiDump, romparams, std::move(sram), sramlen, userdata, type)
++    CartRetail(CopyToROMBuffer(rom, len), len, chipid, badDSiDump, romparams, std::move(sram), sramlen, userdata, type)
+ {
+ }
+ 
+-CartRetail::CartRetail(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata, melonDS::NDSCart::CartType type) :
++CartRetail::CartRetail(ROMBuffer&& rom, u32 len, u32 chipid, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata, melonDS::NDSCart::CartType type) :
+     CartCommon(std::move(rom), len, chipid, badDSiDump, romparams, type, userdata)
+ {
+     LenientAddressing = false;
+--- a/src/NDSCart/CartRetail.h
++++ b/src/NDSCart/CartRetail.h
+@@ -40,7 +40,7 @@
+             melonDS::NDSCart::CartType type = CartType::Retail
+     );
+     CartRetail(
+-            std::unique_ptr<u8[]>&& rom,
++            ROMBuffer&& rom,
+             u32 len, u32 chipid,
+             bool badDSiDump,
+             ROMListEntry romparams,
+--- a/src/NDSCart/CartRetailBT.cpp
++++ b/src/NDSCart/CartRetailBT.cpp
+@@ -32,11 +32,11 @@
+ {
+ 
+ CartRetailBT::CartRetailBT(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
+-    CartRetailBT(CopyToUnique(rom, len), len, chipid, romparams, std::move(sram), sramlen, userdata)
++    CartRetailBT(CopyToROMBuffer(rom, len), len, chipid, romparams, std::move(sram), sramlen, userdata)
+ {
+ }
+ 
+-CartRetailBT::CartRetailBT(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
++CartRetailBT::CartRetailBT(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
+     CartRetail(std::move(rom), len, chipid, false, romparams, std::move(sram), sramlen, userdata, CartType::RetailBT)
+ {
+     Log(LogLevel::Info,"POKETYPE CART\n");
+--- a/src/NDSCart/CartRetailBT.h
++++ b/src/NDSCart/CartRetailBT.h
+@@ -29,7 +29,7 @@
+ {
+ public:
+     CartRetailBT(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+-    CartRetailBT(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
++    CartRetailBT(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+     ~CartRetailBT() override;
+ 
+     u8 SPITransmitReceive(u8 val) override;
+--- a/src/NDSCart/CartRetailIR.cpp
++++ b/src/NDSCart/CartRetailIR.cpp
+@@ -32,12 +32,12 @@
+ {
+ 
+ CartRetailIR::CartRetailIR(const u8* rom, u32 len, u32 chipid, u32 irversion, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
+-    CartRetailIR(CopyToUnique(rom, len), len, chipid, irversion, badDSiDump, romparams, std::move(sram), sramlen, userdata)
++    CartRetailIR(CopyToROMBuffer(rom, len), len, chipid, irversion, badDSiDump, romparams, std::move(sram), sramlen, userdata)
+ {
+ }
+ 
+ CartRetailIR::CartRetailIR(
+-    std::unique_ptr<u8[]>&& rom,
++    ROMBuffer&& rom,
+     u32 len,
+     u32 chipid,
+     u32 irversion,
+--- a/src/NDSCart/CartRetailIR.h
++++ b/src/NDSCart/CartRetailIR.h
+@@ -29,7 +29,7 @@
+ {
+ public:
+     CartRetailIR(const u8* rom, u32 len, u32 chipid, u32 irversion, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+-    CartRetailIR(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, u32 irversion, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
++    CartRetailIR(ROMBuffer&& rom, u32 len, u32 chipid, u32 irversion, bool badDSiDump, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+     ~CartRetailIR() override;
+ 
+     void Reset() override;
+--- a/src/NDSCart/CartRetailNAND.cpp
++++ b/src/NDSCart/CartRetailNAND.cpp
+@@ -33,13 +33,27 @@
+ {
+ 
+ CartRetailNAND::CartRetailNAND(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
+-    CartRetailNAND(CopyToUnique(rom, len), len, chipid, romparams, std::move(sram), sramlen, userdata)
++    CartRetailNAND(CopyToROMBuffer(rom, len), len, chipid, romparams, std::move(sram), sramlen, userdata)
+ {
+ }
+ 
+-CartRetailNAND::CartRetailNAND(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
++CartRetailNAND::CartRetailNAND(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata) :
+     CartRetail(std::move(rom), len, chipid, false, romparams, std::move(sram), sramlen, userdata, CartType::RetailNAND)
+ {
++    // The header gives where the chip's writable (save) area starts, in 128 KB
++    // units at 0x96. The ROM list also names as NAND carts whose header gives
++    // none there (0), such as the store kiosk demo cards (the Pokemon Diamond and
++    // Pearl demo, Y23E): the whole chip is their ROM. Taken at face value, a save
++    // area at 0 would cover the header and the game's files, and every ROM read
++    // below the save size would come back as FF (that demo found none of its
++    // files and stopped on a data abort before its first picture). Such a cart
++    // has no save memory.
++    if (RWAreaStart() == 0 && SRAMLength)
++    {
++        Log(LogLevel::Info, "NAND: the header gives no save area, the cart is read as ROM only\n");
++        SRAM.reset();
++        SRAMLength = 0;
++    }
+     BuildSRAMID();
+ }
+ 
+@@ -54,7 +68,7 @@
+     SRAMWindow = 0;
+ 
+     // ROM header 94/96 = SRAM addr start / 0x20000
+-    SRAMBase = *(u16*)&ROM[0x96] << 17;
++    SRAMBase = RWAreaStart();
+ 
+     memset(SRAMWriteBuffer, 0, 0x800);
+ }
+@@ -311,28 +325,29 @@
+     // most of it is FF, except for the NAND ID at the beginning
+     // of the last 0x800 bytes.
+ 
++    // TODO: check what the data is all about!
++    // this was pulled from a Jam with the Band cart. may be different on other carts.
++    // WarioWare DIY may have different data or not have this at all.
++    // the ID data is also found in the response to command 94, and JwtB checks it.
++    // WarioWare doesn't seem to care.
++    // there is also more data here, but JwtB doesn't seem to care.
++    u8 iddata[0x10] = {0xEC, 0x00, 0x9E, 0xA1, 0x51, 0x65, 0x34, 0x35, 0x30, 0x35, 0x30, 0x31, 0x19, 0x19, 0x02, 0x0A};
++
+     if (SRAMLength > 0x20000)
+     {
+         memset(&SRAM[SRAMLength - 0x20000], 0xFF, 0x20000);
+-
+-        // TODO: check what the data is all about!
+-        // this was pulled from a Jam with the Band cart. may be different on other carts.
+-        // WarioWare DIY may have different data or not have this at all.
+-        // the ID data is also found in the response to command 94, and JwtB checks it.
+-        // WarioWare doesn't seem to care.
+-        // there is also more data here, but JwtB doesn't seem to care.
+-        u8 iddata[0x10] = {0xEC, 0x00, 0x9E, 0xA1, 0x51, 0x65, 0x34, 0x35, 0x30, 0x35, 0x30, 0x31, 0x19, 0x19, 0x02, 0x0A};
+         memcpy(&SRAM[SRAMLength - 0x800], iddata, 16);
++    }
+ 
+-        u8 iddata2[0x30] = {
+-                0xEC, 0xF1, 0x00, 0x95, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+-        };
++    // the reply to command 94 comes from the chip, with or without a save area
++    u8 iddata2[0x30] = {
++            0xEC, 0xF1, 0x00, 0x95, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++    };
+ 
+-        memcpy(SRAMID, iddata2, 0x30);
+-        memcpy(&SRAMID[0x18], iddata, 16);
+-    }
++    memcpy(SRAMID, iddata2, 0x30);
++    memcpy(&SRAMID[0x18], iddata, 16);
+ }
+ 
+ 
+--- a/src/NDSCart/CartRetailNAND.h
++++ b/src/NDSCart/CartRetailNAND.h
+@@ -29,7 +29,7 @@
+ {
+ public:
+     CartRetailNAND(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+-    CartRetailNAND(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
++    CartRetailNAND(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, std::unique_ptr<u8[]>&& sram, u32 sramlen, void* userdata);
+     ~CartRetailNAND() override;
+ 
+     void Reset() override;
+@@ -50,6 +50,8 @@
+ private:
+     void BuildSRAMID();
+     u32 SRAMRead32();
++    // where the header puts the writable area (0x96, 128 KB units); 0: none
++    u32 RWAreaStart() const { return (u32)(*(const u16*)&ROM[0x96]) << 17; }
+ 
+     u32 SRAMBase = 0;
+     u32 SRAMWindow = 0;
+--- a/src/NDSCart/CartSD.cpp
++++ b/src/NDSCart/CartSD.cpp
+@@ -32,10 +32,10 @@
+ {
+ 
+ CartSD::CartSD(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard) :
+-    CartSD(CopyToUnique(rom, len), len, chipid, romparams, userdata, std::move(sdcard))
++    CartSD(CopyToROMBuffer(rom, len), len, chipid, romparams, userdata, std::move(sdcard))
+ {}
+ 
+-CartSD::CartSD(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard) :
++CartSD::CartSD(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard) :
+     CartCommon(std::move(rom), len, chipid, false, romparams, CartType::Homebrew, userdata),
+     SD(std::move(sdcard))
+ {
+--- a/src/NDSCart/CartSD.h
++++ b/src/NDSCart/CartSD.h
+@@ -30,7 +30,7 @@
+ {
+ public:
+     CartSD(const u8* rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
+-    CartSD(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
++    CartSD(ROMBuffer&& rom, u32 len, u32 chipid, ROMListEntry romparams, void* userdata, std::optional<FATStorage>&& sdcard = std::nullopt);
+     ~CartSD() override;
+ 
+     [[nodiscard]] const std::optional<FATStorage>& GetSDCard() const noexcept { return SD; }

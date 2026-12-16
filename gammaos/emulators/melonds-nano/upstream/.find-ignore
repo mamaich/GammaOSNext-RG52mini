@@ -1,0 +1,2 @@
+The Android build does not look for build files below this folder: the upstream emulator
+(a git submodule, never edited) is only compiled through build-core.sh.

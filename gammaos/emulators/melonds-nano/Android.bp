@@ -1,0 +1,36 @@
+// melonds-nano: melonDS (GPLv3, the submodule upstream/melonDS with patches/ and core/) with
+// the GammaOS Vulkan renderer, presenting both DS screens straight to the panels through
+// DRM/KMS.
+//
+// The executable is built out of Soong with the NDK (build-core.sh; in a GammaOS tree
+// gammaos/build-nano-cores.sh runs it before the image build) into prebuilt/. It
+// only needs platform libraries (libc, libm, libdl, liblog, libaaudio; libvulkan is
+// dlopened and DRM is driven with plain ioctls), so it is installed as is. The service
+// (melonds-nano.rc) runs it with --session: it reads the ROM the home named and its own
+// settings. The in-game menu's art is nano-common's (common/menu); the product makefile
+// (device/phh/treble/gammaos-nano.mk) installs it into /system/etc/melonds-nano/menu.
+cc_prebuilt_binary {
+    name: "melonds-nano",
+    srcs: ["prebuilt/melonds-nano"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+    required: [
+        // the build for ARMv8.0 CPUs, started by this one there (frontend/CpuVariant.cpp)
+        "melonds-nano-armv80",
+    ],
+    init_rc: ["melonds-nano.rc"],
+}
+
+// melonds-nano for ARMv8.0 CPUs (no LSE atomics: the Retroid Pocket Duo Lite's Kryo 260).
+// Not started by the service directly: melonds-nano hands over to it at start on such a CPU,
+// so the A55 devices keep running the A55 build.
+cc_prebuilt_binary {
+    name: "melonds-nano-armv80",
+    srcs: ["prebuilt/melonds-nano-armv80"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}

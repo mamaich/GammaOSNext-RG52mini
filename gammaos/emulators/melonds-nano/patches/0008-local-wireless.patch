@@ -1,0 +1,2522 @@
+--- a/src/Wifi.cpp
++++ b/src/Wifi.cpp
+@@ -236,6 +236,9 @@
+     IsMPClient = false;
+     NextSync = 0;
+     RXTimestamp = 0;
++    SaysTime = false;
++    JoinWaitUntil = 0;
++    CmdCallUs = 0;
+ 
+     WifiAP->Reset();
+ }
+@@ -253,7 +256,19 @@
+     file->VarArray(IO, 0x1000);
+ 
+     file->Bool32(&Enabled);
++    // (melonds-nano: a state loaded with the chip in another power state than the running one: the
++    // platform is told, as when the game powers it. A game resumed from a state saved with its
++    // wireless on (Pokemon's C-Gear) was otherwise never seen with its chip on by the local wireless
++    // link until it powered the chip off and on again itself.)
++    const bool poweredBefore = PowerOn;
+     file->Bool32(&PowerOn);
++    if (!file->Saving && PowerOn != poweredBefore)
++    {
++        if (PowerOn)
++            Platform::MP_Begin(NDS.UserData);
++        else
++            Platform::MP_End(NDS.UserData);
++    }
+ 
+     file->Var16(&Random);
+ 
+@@ -408,6 +423,31 @@
+     }
+ }
+ 
++// melonds-nano: the window after a beacon in which a host answers a joining console at once
++// (W_BeaconCount2: 9 ms in the games looked at) is kept open while a join is under way. Two
++// real consoles pass the whole exchange (authentication request and answer, association
++// request and answer) inside one window: a frame is in the air for a fraction of a
++// millisecond. Between two emulated consoles on a network every one of those frames takes
++// the link's delay and up to a video frame's time to be looked at, so the association
++// request came after the window had closed and was answered after the NEXT beacon, 200 ms
++// later. Once a console has received or sent an authentication or association frame in an
++// open window, the window stays open for the rest of the exchange (never into the next
++// beacon). See also the joining console's side in USTimer.
++void Wifi::HoldPostBeaconOpen()
++{
++    constexpr u16 kHoldMs = 100;
++    const u16 left = IOPORT(W_BeaconCount2);
++    if (left == 0 || left >= kHoldMs)
++        return;
++    // (W_BeaconCount1: the ms to the next beacon)
++    const u16 toBeacon = IOPORT(W_BeaconCount1);
++    u16 hold = kHoldMs;
++    if (toBeacon > 10 && toBeacon - 10 < hold)
++        hold = toBeacon - 10;
++    if (hold > left)
++        IOPORT(W_BeaconCount2) = hold;
++}
++
+ void Wifi::SetIRQ14(int source) // 0=USCOMPARE 1=BEACONCOUNT 2=forced
+ {
+     // CHECKME: is this also done for USCOMPARE IRQ?
+@@ -715,6 +755,9 @@
+ 
+     MPClientMask = *(u16*)&RAM[slot->Addr + 12 + 24 + 2] & MPClientFail;
+     MPClientFail &= MPClientMask;
++    // (melonds-nano: a command that calls consoles: the host's time is said for a while, see USTimer)
++    if (*(u16*)&RAM[slot->Addr + 12 + 24 + 2])
++        CmdCallUs = USTimestamp;
+ 
+     u32 duration = PreambleLen(slot->Rate) + (slot->Length * (slot->Rate==2 ? 4:8));
+     duration += 112 + ((10 + IOPORT(W_CmdReplyTime)) * NumClients(MPClientMask));
+@@ -1012,6 +1055,20 @@
+             if (num == 0 || num == 2 || num == 3)
+             {
+                 u16 framectl = *(u16*)&RAM[slot->Addr + 0xC];
++                // (melonds-nano: an authentication frame sent: the answer to it, or the
++                // association request that follows it, is on its way, see HoldPostBeaconOpen)
++                if ((framectl & 0x00FF) == 0x00B0)
++                    HoldPostBeaconOpen();
++                // (melonds-nano: a console that asks a host to let it join waits for the
++                // answer, see USTimer: an authentication request may be answered after the
++                // host's next beacon, an association request is answered at once)
++                if (!SaysTime && !IsMPClient && !EmulatedLink)
++                {
++                    if ((framectl & 0x00FF) == 0x00B0)
++                        JoinWaitUntil = Platform::GetUSCount() + 400 * 1000;
++                    else if ((framectl & 0x00FF) == 0x0000)
++                        JoinWaitUntil = Platform::GetUSCount() + 200 * 1000;
++                }
+                 if ((framectl & 0x00FF) == 0x0010)
+                 {
+                     u16 aid = *(u16*)&RAM[slot->Addr + 0xC + 24 + 4];
+@@ -1601,6 +1658,18 @@
+         }
+ 
+         if (rxlen <= 0) return false;
++
++        // (melonds-nano: the host's time, see USTimer. It comes in order with the host's
++        // other frames, so everything the host sent before that time is already here: a
++        // joined console may run that far.)
++        if (rxlen == 16 && RXBuffer[0] == 'G' && RXBuffer[1] == 'T' && RXBuffer[2] == 'I' && RXBuffer[3] == 'M')
++        {
++            if (IsMPClient && (timestamp > NextSync))
++                NextSync = timestamp;
++            if (type == 0) continue;
++            return false;
++        }
++
+         if (rxlen < 12+24) continue;
+ 
+         framelen = *(u16*)&RXBuffer[10];
+@@ -1663,7 +1732,12 @@
+     {
+         if (IOPORT(W_BeaconCount2))
+             IOPORT(W_BeaconCount2) += 10;
++        HoldPostBeaconOpen();
+     }
++    // (melonds-nano: the answer to a join frame, or the end of the join: the wait is over)
++    if (JoinWaitUntil && timestamp && macgood &&
++        (frametype == 0x00B0 || frametype == 0x0010 || frametype == 0x00C0 || frametype == 0x00A0))
++        JoinWaitUntil = 0;
+ 
+     if ((frametype == 0x0010) && timestamp && macgood)
+     {
+@@ -1760,6 +1834,26 @@
+ {
+     USTimestamp += kTimerInterval;
+ 
++    // melonds-nano: a host says its time every 4 ms of it, in a short frame the receive code
++    // knows (CheckRX). melonDS lets a joined console run on only as far as the host's last
++    // acknowledgement foresaw, a few ms, and then it stands still until the host's next frame
++    // comes: the host ran its whole frame while the other waited, and then waited itself
++    // while the other ran its frame to answer, one after the other where two real consoles run
++    // side by side. With the host's time in hand the joined console runs up to it, beside the
++    // host, and is nearly at the command's time when the command comes. (The platform layer
++    // may leave the frame unsent: it is its to decide whether a session wants it.)
++    // Only while the host's commands call consoles (the last within 100 ms): a console that
++    // only beacons, a game in its menu or one looking for others, says nothing (it said its time
++    // 250 times a second to every console on the network). The frame names the host's group
++    // (its BSSID), so that a console of another group does not take it (LAN.cpp AutoKeep).
++    if (SaysTime && (!IsMPClient) && (!(USTimestamp & 0xFFF & kTimeCheckMask)) && CmdCallUs &&
++        (USTimestamp - CmdCallUs) < 100000)
++    {
++        u8 say[16] = {'G', 'T', 'I', 'M'};
++        memcpy(&say[4], &IOPORT(W_BSSID0), 6);
++        Platform::MP_SendPacket(say, sizeof(say), USTimestamp, NDS.UserData);
++    }
++
+     if (IsMPClient && (!ComStatus))
+     {
+         if (RXTimestamp && (USTimestamp >= RXTimestamp))
+@@ -1851,7 +1945,32 @@
+         }
+         else
+         {
+-            if ((!IsMPClient) || (USTimestamp > NextSync))
++            // melonds-nano: a console that has asked a host to let it join (its authentication
++            // or association request is out) stands still until the answer comes, a moment
++            // of real time. Two real consoles pass request and answer within a millisecond or
++            // two, and games count on it. Here every frame takes the link's delay and up to a
++            // video frame's time to be seen by the other console, and an answer the host gives
++            // after its next beacon comes 200 ms later: the joining console's game had run on
++            // by 13 to 26 video frames by then. Sonic Rush, forming its group again for a
++            // battle, was then too late with its first reply for the host's first data: the
++            // host never sent it again and the battle hung on a white screen until the game
++            // gave up. Standing still, the joining console sees its answers as soon as a real
++            // one would.
++            if (JoinWaitUntil && !IsMPClient && !ComStatus)
++            {
++                for (;;)
++                {
++                    if (CheckRX(0) || !JoinWaitUntil)
++                        break;
++                    if (Platform::GetUSCount() >= JoinWaitUntil)
++                    {
++                        JoinWaitUntil = 0;
++                        break;
++                    }
++                    Platform::Sleep(300);
++                }
++            }
++            else if ((!IsMPClient) || (USTimestamp > NextSync))
+             {
+                 if ((!(RXCounter & 0x1FF & kTimeCheckMask)) && (!ComStatus))
+                 {
+@@ -2420,6 +2539,9 @@
+ 
+     case W_TXSlotBeacon:
+         IsMP = (val & 0x8000) != 0;
++        // (melonds-nano: a console that sends beacons is a host, and says its time, see USTimer;
++        // not on a link in emulated time, where a joined console sees the host's own time)
++        SaysTime = (val & 0x8000) != 0 && !EmulatedLink;
+         break;
+ 
+     case W_TXSlotCmd:
+@@ -2480,4 +2602,22 @@
+     return (u8*)&IOPORT(W_BSSID0);
+ }
+ 
++int Wifi::ReplaceAddress(const u8* from, const u8* to)
++{
++    int n = 0;
++    auto swap = [&](u8* mem, u32 len)
++    {
++        for (u32 i = 0; i + 6 <= len; i++)
++        {
++            if (memcmp(mem + i, from, 6) != 0) continue;
++            memcpy(mem + i, to, 6);
++            n++;
++            i += 5;
++        }
++    };
++    swap(RAM, sizeof(RAM));
++    swap((u8*)IO, sizeof(IO));
++    return n;
++}
++
+ }
+\ No newline at end of file
+--- a/src/Wifi.h
++++ b/src/Wifi.h
+@@ -173,6 +173,28 @@
+     const u8* GetMAC() const;
+     const u8* GetBSSID() const;
+ 
++    // melonds-nano: the wireless address `from` replaced by `to` wherever the chip holds it, in its
++    // registers and its frame memory (a state saved on another console, see the frontend's
++    // WirelessIdentity); returns how many places were replaced
++    int ReplaceAddress(const u8* from, const u8* to);
++
++    // melonds-nano: whether this console is in a group as a joined console, and its emulated
++    // time (a joined console keeps its host's), for a frontend that starts a joined console's
++    // frames in step with its host (see LAN::HostAhead)
++    bool InGroupAsClient() const { return IsMP && IsMPClient; }
++    u64 EmulatedTimeUs() const { return USTimestamp; }
++
++    // melonds-nano: the console is linked to another in emulated time (the frontend's dual DS
++    // netplay: both consoles run in one process and a frame is seen at its emulated time,
++    // whatever the host's clock does). The waits on the host's clock made for a network link
++    // (a joining console standing still for the answer, the host saying its time) are off then.
++    void SetEmulatedLink(bool on) { EmulatedLink = on; }
++
++    // melonds-nano: whether the wireless chip is powered (the game switched it on). A frontend that
++    // sets its multiplayer interface after the chip was powered (a state loaded at launch) tells
++    // the new interface so (MPInterface Begin).
++    bool IsPoweredOn() const { return PowerOn; }
++
+ private:
+     melonDS::NDS& NDS;
+     u8 RAM[0x2000];
+@@ -249,6 +271,21 @@
+     u64 NextSync;           // for clients: timestamp for next sync point
+     u64 RXTimestamp;
+ 
++    // melonds-nano: a console that sends beacons (a host) says its time as it goes, so the
++    // consoles that joined it can run beside it and not after it (see USTimer)
++    bool SaysTime = false;
++    // melonds-nano: see SetEmulatedLink (next to SaysTime, in the room before the next u64:
++    // the class, and the NDS it is a part of, keep their layout)
++    bool EmulatedLink = false;
++    // melonds-nano: when the host's last command that called consoles was sent (USTimestamp;
++    // 0: none), see USTimer
++    u64 CmdCallUs = 0;
++
++    // melonds-nano: a console that has asked a host to let it join stands still until the
++    // answer comes or this time is reached (Platform::GetUSCount; 0: it does not wait), see
++    // USTimer
++    u64 JoinWaitUntil = 0;
++
+     class WifiAP* WifiAP;
+ 
+     void ScheduleTimer(bool first);
+@@ -258,6 +295,8 @@
+     void SetIRQ(u32 irq);
+     void SetIRQ13();
+     void SetIRQ14(int source);
++    // melonds-nano: the window after a beacon kept open through a join (see Wifi.cpp)
++    void HoldPostBeaconOpen();
+     void SetIRQ15();
+ 
+     void SetStatus(u32 status);
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include <stdio.h>
++#include <algorithm>
+ #include <string.h>
+ 
+ #ifdef __WIN32__
+@@ -28,6 +29,8 @@
+     #define sockaddr_in_t  SOCKADDR_IN
+ #else
+     #include <unistd.h>
++    #include <ifaddrs.h>
++    #include <net/if.h>
+     #include <netinet/in.h>
+     #include <sys/select.h>
+     #include <sys/socket.h>
+@@ -48,6 +51,37 @@
+ namespace melonDS
+ {
+ 
++// (melonds-nano, defined below with what it is for)
++static void KeepEveryPacket(ENetPeer* peer);
++// (melonds-nano: ordinary frames kept through a wait for replies, see RecvPacketGeneric)
++static std::queue<ENetPacket*> sHeldFrames;
++// melonds-nano: the wait for replies knows who it waits for (see RecvReplies). sHeldFrom: the
++// consoles (by player number, a bit each) with an ordinary frame in sHeldFrames, which the
++// game has not looked at yet. sAidOf: the association number each console last replied with
++// (0: it never replied). sWaitMs: the time ProcessLAN(2) may wait, when RecvReplies has set
++// it (-1: the interface's full wait).
++static u16 sHeldFrom = 0;
++static u8 sAidOf[16] = {};
++static int sWaitMs = -1;
++// melonds-nano: the interface's full wait as last set above nothing (the frontend sets no wait
++// while nobody answers), and the longest one call waits for a console that answers late (see
++// RecvReplies)
++static int sFullWaitMs = 0;
++static constexpr u32 kBehindMaxMs = 250;
++// melonds-nano: when each console last answered (a reply, on time or late; 0: not yet looked at),
++// and when one that has gone quiet was last waited for (see RecvReplies)
++static u32 sHeardMs[16] = {};
++// (melonds-nano: counts for LinkStats, since its last call)
++static u32 sStatGot[16] = {};       // wireless frames taken in, by the console that sent them
++static u32 sStatSent[3] = {};       // frames sent: to the host's link (a reply), to every link, failed
++static u32 sStatHostLinkChanges = 0, sStatMade = 0, sStatClosed = 0;
++static u32 sProbeMs[16] = {};
++// melonds-nano: the latest emulated time a frame that came in was sent at (any console's: a
++// joined console keeps its host's time, so none is past the host), see HostAhead. Forgotten
++// whenever the radio goes on or off: a group formed anew starts its time over.
++static u64 sNewestSentUs = 0;
++static constexpr u32 kQuietAfterMs = 1500, kProbeEveryMs = 400;
++
+ const u32 kDiscoveryMagic = 0x444E414C; // LAND
+ const u32 kLANMagic = 0x504E414C; // LANP
+ const u32 kPacketMagic = 0x4946494E; // NIFI
+@@ -69,10 +103,97 @@
+     Cmd_PlayerList,         // 03 -- host->client -- broadcast updated player list
+     Cmd_PlayerConnect,      // 04 -- both -- signal connected state (ready to receive MP frames)
+     Cmd_PlayerDisconnect,   // 05 -- both -- signal disconnected state (not receiving MP frames)
++    Cmd_AutoHello,          // 06 -- both -- (melonds-nano, automatic) who a linked console is
+ };
+ 
+ const int kDiscoveryPort = 7063;
+ const int kLANPort = 7064;
++// melonds-nano: automatic local wireless. Presence (once a second, from a console whose game
++// has its wireless chip powered) on its own port, so that a session list of the Netplay page
++// never shows it; and how long a link outlives the chip being powered off (games power their
++// chip off and on again to form their group anew: Sonic Rush between its lobby and the battle).
++const int kAutoPort = 7065;
++const u32 kAutoMagic = 0x4F54554E; // NUTO
++const u32 kAutoVersion = 1;
++const u32 kAutoGraceMs = 10000;
++const u32 kAutoForgetMs = 5000;
++const u32 kAutoRedialMs = 3000;
++const u32 kAutoLateDialMs = 2500;
++const u32 kAutoStaleLinkMs = 5000;
++const u32 kAutoOneSidedMs = 3000;
++// the sweep (AutoSweepStep): datagrams a second, when it starts, its pauses
++const u32 kAutoSweepPerSecond = 16;
++const u32 kAutoSweepAfterMs = 5000;
++const u32 kAutoSweepFirstPauseMs = 15000, kAutoSweepMaxPauseMs = 240000;
++
++// a link to a console of another game whose game does not talk with this one (no game group id in
++// common) is let go this long after it was made or last asked for; a beacon relayed to a console
++// that looks for a group goes at the game's own rate for kAutoRelayFullMs, then one in kAutoRelayThin
++const u32 kAutoCrossGraceMs = 5000;
++const u32 kAutoRelayFullMs = 30000;
++const u32 kAutoRelayThin = 4;
++const u32 kAutoRelayMagic = 0x4254554E; // NUTB
++
++struct AutoPresence
++{
++    u32 Magic;
++    u32 Version;
++    u32 Game;
++    u32 Token;
++    u8 ID;
++    u8 Listening;
++    u8 Radio;
++    u8 Linked;      // (how many consoles it is linked to: a console not linked yet yields its number)
++    char Name[32];
++    // (added later, after the fields above: a console that knows only those reads them and leaves
++    // the rest, and one that sends only those is read as saying nothing more)
++    u8 Flags;       // kAutoHosting, kAutoLooking
++    u8 GgidCount;
++    u16 Pad;
++    u32 Ggid[4];    // (the game group ids its game uses, see AutoGgid)
++    u16 DoorMhz;    // (its Wi-Fi Direct group on its router's channel, see SetAutoDoor)
++    u16 Pad2;
++    char DoorNet[32];
++};
++const int kAutoPresenceFirstSize = 52;
++static_assert(sizeof(AutoPresence) == kAutoPresenceFirstSize + 4 + 16 + 36, "AutoPresence layout");
++
++// melonds-nano: an address in a Wi-Fi Direct group (Android gives every group 192.168.49.0/24).
++// Consoles in one group reach each other in one hop, where two consoles on a router may be on two
++// access points of it, with the link between them in the way (about 100 ms on a mesh at home): a
++// console heard on both is linked by its group address.
++static bool AutoDirectAddr(u32 addr)
++{
++    return (ntohl(addr) & 0xFFFFFF00u) == 0xC0A83100u;
++}
++const u8 kAutoHosting = 1 << 0;     // its game hosts a group now (sends beacons)
++const u8 kAutoLooking = 1 << 1;     // its game has its chip on and is in no group: it looks for one
++
++// a beacon relayed by unicast to a console of another game that looks for a group (AutoRelayBeacon)
++struct AutoRelayHead
++{
++    u32 Magic;
++    u32 Token;
++    u64 Timestamp;
++    u16 Length;
++    u8 ID;
++    u8 Pad;
++    u32 Pad2;
++};
++const int kAutoRelayMaxFrame = 1024;
++
++struct AutoHelloMsg
++{
++    u8 Cmd;
++    u8 ID;
++    u8 Radio;
++    u8 Pad;
++    u32 Magic;
++    u32 Version;
++    u32 Game;
++    u32 Token;
++    char Name[32];
++};
+ 
+ 
+ LAN::LAN() noexcept : Inited(false)
+@@ -101,6 +222,8 @@
+ 
+     FrameCount = 0;
+ 
++    AutoSocket = INVALID_SOCKET;
++
+     // TODO make this somewhat nicer
+     if (enet_initialize() != 0)
+     {
+@@ -360,6 +483,8 @@
+         return false;
+     }
+ 
++    KeepEveryPacket(peer);
++
+     HostAddress = addr.host;
+     LastHostID = -1;
+     LastHostPeer = nullptr;
+@@ -373,6 +498,14 @@
+ 
+ void LAN::EndSession()
+ {
++    // (melonds-nano, automatic: everything it opened is closed, and it is disarmed)
++    if (Auto)
++    {
++        AutoClose();
++        Auto = false;
++        Active = false;
++        return;
++    }
+     if (!Active) return;
+     if (IsHost) EndDiscovery();
+ 
+@@ -395,6 +528,11 @@
+         RemotePeers[i] = nullptr;
+     }
+ 
++    // (melonds-nano: the goodbyes above are only queued, and the host is destroyed next:
++    // sent now, or the other consoles learn that this one left by a timeout, many seconds
++    // later)
++    enet_host_flush(Host);
++
+     enet_host_destroy(Host);
+     Host = nullptr;
+     IsHost = false;
+@@ -433,6 +571,29 @@
+         saddr.sin_port = htons(kDiscoveryPort);
+ 
+         sendto(DiscoverySocket, (const char*)&beacon, sizeof(beacon), 0, (const sockaddr_t*)&saddr, sizeof(saddr));
++
++#if !defined(__WIN32__)
++        // (melonds-nano: and to every network this console is on, by that network's own
++        // broadcast address. The address above goes where the default route goes, and a
++        // console hosting on a network of its own (no router) has none: its session was
++        // announced to nobody.)
++        ifaddrs* nets = nullptr;
++        if (getifaddrs(&nets) == 0)
++        {
++            for (ifaddrs* n = nets; n; n = n->ifa_next)
++            {
++                if (!n->ifa_addr || n->ifa_addr->sa_family != AF_INET)
++                    continue;
++                if (!(n->ifa_flags & IFF_UP) || !(n->ifa_flags & IFF_BROADCAST) || (n->ifa_flags & IFF_LOOPBACK))
++                    continue;
++                if (!n->ifa_broadaddr)
++                    continue;
++                saddr.sin_addr = ((sockaddr_in*)n->ifa_broadaddr)->sin_addr;
++                sendto(DiscoverySocket, (const char*)&beacon, sizeof(beacon), 0, (const sockaddr_t*)&saddr, sizeof(saddr));
++            }
++            freeifaddrs(nets);
++        }
++#endif
+     }
+     else
+     {
+@@ -636,6 +797,9 @@
+                     if (!player) break;
+ 
+                     ConnectedBitmask |= (1 << player->ID);
++                    // (melonds-nano: a radio that comes on is waited for afresh, see RecvReplies)
++                    if (player->ID >= 0 && player->ID < 16)
++                        sHeardMs[player->ID] = 0;
+                 }
+                 break;
+ 
+@@ -784,9 +948,24 @@
+     }
+ }
+ 
++// melonds-nano: ENet thins out a peer's unreliable packets at the sender when its round
++// trips grow or vary (its "packet throttle"), which between two consoles on Wi-Fi is always.
++// Every packet here is a console's wireless frame the other console waits for: none is to be
++// thinned out. The throttle is told never to come down.
++static void KeepEveryPacket(ENetPeer* peer)
++{
++    if (peer)
++        enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
++}
++
+ void LAN::ProcessEvent(ENetEvent& event)
+ {
+-    if (IsHost)
++    if (event.type == ENET_EVENT_TYPE_CONNECT)
++        KeepEveryPacket(event.peer);
++
++    if (Auto)
++        ProcessAutoEvent(event);
++    else if (IsHost)
+         ProcessHostEvent(event);
+     else
+         ProcessClientEvent(event);
+@@ -811,7 +990,12 @@
+         MPPacketHeader* header = (MPPacketHeader*)&enetpacket->data[0];
+         u32 packettime = header->Magic;
+ 
+-        if ((packettime > time_last) || (packettime < (time_last - 16)))
++        // (melonds-nano: melonDS dropped what had lain here more than 16 ms, a frame's time
++        // on a console that reads at once. Between two consoles on Wi-Fi the reader is often
++        // the one waiting on the network, and what lay here that long was the very frame it
++        // needed. Only what is long past any use goes: half a second, or a queue that only
++        // grows because nobody reads it.)
++        if ((packettime > time_last) || (packettime < (time_last - 500)) || (RXQueue.size() > 96))
+         {
+             RXQueue.pop();
+             enet_packet_destroy(enetpacket);
+@@ -834,7 +1018,11 @@
+         }
+     }
+ 
+-    int timeout = (type == 2) ? MPRecvTimeout : 0;
++    // (melonds-nano: the wait is the interface's own setting, so the frontend can set it
++    // to the link the consoles are on, see Netplay.cpp)
++    int timeout = (type == 2) ? GetRecvTimeout() : 0;
++    if (type == 2 && sWaitMs >= 0)
++        timeout = sWaitMs;
+     time_last = (u32)Platform::GetMSCount();
+ 
+     ENetEvent event;
+@@ -851,6 +1039,14 @@
+                 good = false;
+             else if (header->SenderID == MyPlayer.ID)
+                 good = false;
++            // (melonds-nano: this console's radio is off, between End and Begin: the frame
++            // is not heard, see Begin. Nothing is returned for it, so a call made while the
++            // radio is off empties the whole of ENet's queue.)
++            else if (!(ConnectedBitmask & (1 << MyPlayer.ID)))
++                good = false;
++            // (melonds-nano, automatic: a frame of another group, see AutoKeep)
++            else if (Auto && !AutoKeep(event.packet))
++                good = false;
+ 
+             if (!good)
+             {
+@@ -860,8 +1056,17 @@
+             {
+                 // mark this packet with the time it was received
+                 header->Magic = (u32)Platform::GetMSCount();
++                sStatGot[header->SenderID & 15]++;
++                if (header->Timestamp > sNewestSentUs)
++                    sNewestSentUs = header->Timestamp;
+ 
+                 event.packet->userData = event.peer;
++                // (melonds-nano, automatic: a beacon names its group and its game group id, see
++                // AutoJoinByRelay)
++                if (Auto && header->Type == 0 && event.packet->dataLength > sizeof(MPPacketHeader) + 12 &&
++                    event.packet->data[sizeof(MPPacketHeader) + 12] == 0x80)
++                    AutoNoteGroup(&event.packet->data[sizeof(MPPacketHeader)], (int)(event.packet->dataLength - sizeof(MPPacketHeader)),
++                                  event.peer->address.host);
+                 RXQueue.push(event.packet);
+ 
+                 // return now -- if we are receiving MP frames, if we keep going
+@@ -872,6 +1077,10 @@
+         else
+         {
+             ProcessEvent(event);
++            // (melonds-nano: the only other console said its radio is off, or left the
++            // session: no frame of it is coming, the wait ends)
++            if (type == 2 && !(ConnectedBitmask & ~(1 << MyPlayer.ID)))
++                return;
+         }
+ 
+         if (type == 2)
+@@ -885,11 +1094,40 @@
+     }
+ }
+ 
++// melonds-nano: a joined console sleeps before each frame until the time its frontend planned
++// for it. Its host meanwhile starts its own frame, comes to its command and waits for this
++// console's answer, which only comes once this console has woken and run up to the command:
++// the two consoles' frames are timed by two panels that drift apart, so this costs the host a
++// few ms at some times and none at others, and the host then misses its vblank (both consoles
++// slow down: they keep one time). The frontend asks this while it sleeps, so the joined console
++// starts as soon as its host is past the frame it finished.
++bool LAN::HostAhead(u64 emuUs)
++{
++    if (!Host) return false;
++    // (take in what ENet holds: ProcessLAN takes in one frame a call)
++    for (int i = 0; i < 64; i++)
++    {
++        const size_t before = RXQueue.size();
++        ProcessLAN(0);
++        if (RXQueue.size() <= before)
++            break;
++    }
++    return sNewestSentUs > emuUs;
++}
++
++int LAN::WaitSocket() const
++{
++    return Host ? (int)Host->socket : -1;
++}
++
+ void LAN::Process()
+ {
+     if (!Active) return;
+ 
+-    ProcessDiscovery();
++    if (Auto)
++        AutoProcess();
++    else
++        ProcessDiscovery();
+     ProcessLAN(0);
+ 
+     FrameCount++;
+@@ -913,10 +1151,78 @@
+ }
+ 
+ 
++void LAN::StartOver()
++{
++    while (!sHeldFrames.empty())
++    {
++        enet_packet_destroy(sHeldFrames.front());
++        sHeldFrames.pop();
++    }
++    sHeldFrom = 0;
++    memset(sAidOf, 0, sizeof(sAidOf));
++    sWaitMs = -1;
++    sFullWaitMs = 0;
++    memset(sHeardMs, 0, sizeof(sHeardMs));
++    memset(sStatGot, 0, sizeof(sStatGot));
++    memset(sStatSent, 0, sizeof(sStatSent));
++    sStatHostLinkChanges = sStatMade = sStatClosed = 0;
++    memset(sProbeMs, 0, sizeof(sProbeMs));
++    sNewestSentUs = 0;
++}
++
+ void LAN::Begin(int inst)
+ {
++    sNewestSentUs = 0;
++    if (Auto)
++    {
++        // (the game powers its wireless chip: presence starts, the link is kept; a new group
++        // is learnt afresh, see AutoLearn)
++        AutoRadio = true;
++        AutoRadioSinceMs = (u32)Platform::GetMSCount();
++        AutoSweepList.clear();
++        AutoSweepNextMs = 0;
++        AutoSweepPauseMs = 0;
++        AutoBeacons = false;
++        AutoBssidKnown = false;
++        AutoMembers = 0;
++        if (AutoSocket == INVALID_SOCKET)
++            AutoOpenSocket();
++        if (!Host)
++        {
++            ConnectedBitmask |= (1 << MyPlayer.ID);
++            LastHostID = -1;
++            LastHostPeer = nullptr;
++            return;
++        }
++    }
++
+     if (!Host) return;
+ 
++    // melonds-nano: the radio comes on, and hears nothing that was sent while it was off.
++    // The other consoles send their frames to this one whether its radio is on or not, and
++    // they waited here: in ENet's queue (one is taken out a video frame while the game does
++    // not look for any, and it is stamped with the time it is taken out, so it never counts
++    // as old), in RXQueue and in sHeldFrames. A game that forms its group again (Sonic Rush,
++    // between its lobby and the battle) turns the radio off for half a second and on again,
++    // and then read all of that at once as if it were sent now: the old group's beacons,
++    // which it joined in place of the new group, and the old group's goodbye. It left again
++    // a few frames later ("Communication error"). LocalMP forgets what was sent before Begin
++    // (its read offsets), and so does a radio. What waits is thrown away while this console
++    // still counts as off (ProcessLAN drops what it takes out of ENet then).
++    ConnectedBitmask &= ~(1 << MyPlayer.ID);
++    while (!RXQueue.empty())
++    {
++        enet_packet_destroy(RXQueue.front());
++        RXQueue.pop();
++    }
++    while (!sHeldFrames.empty())
++    {
++        enet_packet_destroy(sHeldFrames.front());
++        sHeldFrames.pop();
++    }
++    sHeldFrom = 0;
++    ProcessLAN(0);
++
+     ConnectedBitmask |= (1 << MyPlayer.ID);
+     LastHostID = -1;
+     LastHostPeer = nullptr;
+@@ -928,6 +1234,20 @@
+ 
+ void LAN::End(int inst)
+ {
++    sNewestSentUs = 0;
++    if (Auto)
++    {
++        // (the link stays kAutoGraceMs, see AutoProcess)
++        AutoRadio = false;
++        AutoBeacons = false;
++        AutoOffMs = (u32)Platform::GetMSCount();
++        if (!Host)
++        {
++            ConnectedBitmask &= ~(1 << MyPlayer.ID);
++            return;
++        }
++    }
++
+     if (!Host) return;
+ 
+     ConnectedBitmask &= ~(1 << MyPlayer.ID);
+@@ -940,11 +1260,29 @@
+ 
+ int LAN::SendPacketGeneric(u32 type, u8* packet, int len, u64 timestamp)
+ {
++    if (Auto)
++    {
++        AutoLearn(type, packet, len);
++        // (this console's beacons, to the consoles of other games that look for a group; and a
++        // request to join a group heard that way, whose console is dialed now)
++        if ((type & 0xFFFF) == 0 && len >= 12 + 24 && packet[12] == 0x80)
++            AutoRelayBeacon(packet, len, timestamp);
++        if (AutoJoinByRelay(type, packet, len, timestamp))
++            return len;
++    }
+     if (!Host) return 0;
+ 
+-    // TODO make the reliable part optional?
+-    //u32 flags = ENET_PACKET_FLAG_RELIABLE;
+-    u32 flags = ENET_PACKET_FLAG_UNSEQUENCED;
++    // (melonds-nano: melonDS sent every frame with no promise of arrival or order. A reply
++    // stays so: the host asks again when one is missing. A command, its acknowledgement and
++    // an ordinary frame (a beacon, joining, leaving) are sent once by the console and must
++    // arrive, in the order they were sent.)
++    const u32 kind = type & 0xFFFF;
++    u32 flags = (kind == 2) ? ENET_PACKET_FLAG_UNSEQUENCED : ENET_PACKET_FLAG_RELIABLE;
++    // (the short frame by which a host says its time, see Wifi.cpp: the next one makes up
++    // for a lost one. Unreliable but in sequence: ENet hands it over only after the reliable
++    // frames sent before it, which is what lets the other console run up to that time.)
++    if (kind == 0 && len <= 16)
++        flags = 0;
+ 
+     ENetPacket* enetpacket = enet_packet_create(nullptr, sizeof(MPPacketHeader)+len, flags);
+ 
+@@ -959,17 +1297,92 @@
+         memcpy(&enetpacket->data[sizeof(MPPacketHeader)], packet, len);
+ 
+     if (((type & 0xFFFF) == 2) && LastHostPeer)
+-        enet_peer_send(LastHostPeer, Chan_MP, enetpacket);
++    {
++        sStatSent[0]++;
++        if (enet_peer_send(LastHostPeer, Chan_MP, enetpacket) < 0)
++        {
++            sStatSent[2]++;
++            enet_packet_destroy(enetpacket);
++        }
++    }
+     else
++    {
++        sStatSent[1]++;
+         enet_host_broadcast(Host, Chan_MP, enetpacket);
++    }
+     enet_host_flush(Host);
+ 
+     return len;
+ }
+ 
++// melonds-nano: ordinary frames (not part of a command and reply exchange) that came in
++// while this console waited for replies. melonDS dropped them there. A console on a wired
++// network waits so briefly that few arrive just then; between two consoles on Wi-Fi the
++// host waits for most of every frame, and what it lost was the other console saying it
++// leaves the group (games do, to form it again for the play): the host went on calling a
++// console that had gone, and was not where that console looked for it. They are kept and
++// given to the core at its next look for an ordinary frame. (sHeldFrames, declared at the top.)
++
+ int LAN::RecvPacketGeneric(u8* packet, bool block, u64* timestamp)
+ {
+-    if (!Host) return 0;
++    // (melonds-nano, automatic: beacons relayed to this console, see AutoHearRelay. Heard while its
++    // radio is on and its game looks for a group; with no link, given to the core from here.)
++    if (Auto && !block && !AutoRelayed.empty())
++    {
++        const u32 now = (u32)Platform::GetMSCount();
++        if (!(ConnectedBitmask & (1 << MyPlayer.ID)) || !AutoScanningNow(now))
++        {
++            while (!AutoRelayed.empty())
++            {
++                enet_packet_destroy(AutoRelayed.front());
++                AutoRelayed.pop();
++            }
++        }
++        else if (Host)
++        {
++            while (!AutoRelayed.empty())
++            {
++                ((MPPacketHeader*)AutoRelayed.front()->data)->Magic = now;
++                RXQueue.push(AutoRelayed.front());
++                AutoRelayed.pop();
++            }
++        }
++        else
++        {
++            ENetPacket* relayed = AutoRelayed.front();
++            AutoRelayed.pop();
++            const MPPacketHeader* header = (const MPPacketHeader*)relayed->data;
++            u32 len = std::min<u32>(header->Length, 2048);
++            memcpy(packet, &relayed->data[sizeof(MPPacketHeader)], len);
++            if (timestamp) *timestamp = header->Timestamp;
++            enet_packet_destroy(relayed);
++            return len;
++        }
++    }
++
++    if (!Host)
++    {
++        while (!sHeldFrames.empty())
++        {
++            enet_packet_destroy(sHeldFrames.front());
++            sHeldFrames.pop();
++        }
++        sHeldFrom = 0;
++        return 0;
++    }
++
++    if (!block)
++    {
++        // (as if they came in now: the queue drops what has lain in it a frame's time)
++        while (!sHeldFrames.empty())
++        {
++            ENetPacket* held = sHeldFrames.front();
++            sHeldFrames.pop();
++            ((MPPacketHeader*)&held->data[0])->Magic = (u32)Platform::GetMSCount();
++            RXQueue.push(held);
++        }
++        sHeldFrom = 0;
++    }
+ 
+     ProcessLAN(block ? 2 : 1);
+     if (RXQueue.empty()) return 0;
+@@ -978,6 +1391,17 @@
+     RXQueue.pop();
+     MPPacketHeader* header = (MPPacketHeader*)&enetpacket->data[0];
+ 
++    // melonds-nano: a reply that came after the wait for it had ended. It went to the game as
++    // an ordinary frame, in the middle of whatever it was doing (a reply frame at a host that
++    // is not in an exchange: Sonic Rush's host, on its "start a battle" question, dropped the
++    // other console from the room right after one). A real console never hears a reply outside
++    // the exchange it belongs to: it is dropped.
++    if (!block && (header->Type & 0xFFFF) == 2)
++    {
++        enet_packet_destroy(enetpacket);
++        return 0;
++    }
++
+     u32 len = header->Length;
+     if (len)
+     {
+@@ -988,6 +1412,8 @@
+         if (header->Type == 1)
+         {
+             LastHostID = header->SenderID;
++            if (LastHostPeer != (ENetPeer*)enetpacket->userData)
++                sStatHostLinkChanges++;
+             LastHostPeer = (ENetPeer*)enetpacket->userData;
+         }
+     }
+@@ -1047,9 +1473,80 @@
+     if ((myinstmask & ConnectedBitmask) == ConnectedBitmask)
+         return 0;
+ 
++    // melonds-nano: one wait for the whole call, and none for a console that is not going to
++    // reply. melonDS started the full wait again after every frame that was not a reply, and
++    // waited it out for a console that had just said it leaves the group: its goodbye lay in
++    // sHeldFrames, not yet seen by the game, which called it again and again (the DS repeats
++    // an unanswered command at once). Measured on two consoles on Wi-Fi: 150 ms and more of
++    // real time lost by the host at every goodbye, while the console that left ran on. Sonic
++    // Rush's joiner, which turns its radio off and on again to form the group anew, was then
++    // back on the air before the host had closed the old group, and gave up. A console is
++    // waited for while its radio is on, it has not answered this command yet, and no ordinary
++    // frame of it is waiting for the game: one that speaks in ordinary frames is not in the
++    // exchange just now.
++    const u32 callStart = (u32)Platform::GetMSCount();
++    u32 waitStart = callStart;
++    int waitFull = GetRecvTimeout();
++    if (waitFull > 0)
++        sFullWaitMs = waitFull;
++    // (the consoles heard answering an earlier command during this call, see below)
++    u16 behind = 0;
++    // melonds-nano: a console that has not answered for kQuietAfterMs is not waited for, but in
++    // one call every kProbeEveryMs. The frontend drops its wait in the same way, but for all the
++    // consoles at once and only when none of them answers: with three consoles and more, one
++    // that had gone (out of the network's reach, its battery flat: no goodbye) was waited for in
++    // full at every call for as long as another answered, and the rest of the session went on
++    // at a crawl (Diddy Kong Racing with three: about ten frames a second, for the 17 s until the
++    // game itself gave the missing console up). The same rule as for two consoles, for each one.
++    u16 quiet = 0;
++    for (int p = 0; p < 16; p++)
++    {
++        const u16 bit = (u16)(1 << p);
++        if (p == MyPlayer.ID || !(ConnectedBitmask & bit))
++            continue;
++        if (!sHeardMs[p])
++            sHeardMs[p] = callStart ? callStart : 1;
++        if (callStart - sHeardMs[p] < kQuietAfterMs)
++            continue;
++        if (callStart - sProbeMs[p] >= kProbeEveryMs)
++        {
++            // (this call waits for it in full, whatever the interface's wait is just then)
++            sProbeMs[p] = callStart;
++            if (sFullWaitMs > waitFull)
++                waitFull = sFullWaitMs;
++        }
++        else
++            quiet |= bit;
++    }
++    auto waitedFor = [&]() -> bool
++    {
++        for (int p = 0; p < 16; p++)
++        {
++            const u16 bit = (u16)(1 << p);
++            if (p == MyPlayer.ID || !(ConnectedBitmask & bit) || (myinstmask & bit) || (sHeldFrom & bit))
++                continue;
++            // (automatic: the consoles linked are all those on the network playing the game;
++            // only those in this console's group are waited for, see AutoLearn)
++            if (Auto && !(AutoMembers & bit))
++                continue;
++            if (behind & bit)
++                return true;
++            if (quiet & bit)
++                continue;
++            // (a console that replied before is waited for only when this command calls it)
++            if (sAidOf[p] && !(aidmask & (1 << sAidOf[p])))
++                continue;
++            return true;
++        }
++        return false;
++    };
++
+     for (;;)
+     {
++        const int left = waitFull - (int)((u32)Platform::GetMSCount() - waitStart);
++        sWaitMs = (waitedFor() && left > 0) ? left : 0;
+         ProcessLAN(2);
++        sWaitMs = -1;
+         if (RXQueue.empty())
+         {
+             // no more replies available
+@@ -1059,11 +1556,53 @@
+         ENetPacket* enetpacket = RXQueue.front();
+         RXQueue.pop();
+         MPPacketHeader* header = (MPPacketHeader*)&enetpacket->data[0];
++        if ((header->Type & 0xFFFF) == 0)
++        {
++            // (an ordinary frame: kept for the core's next look, see sHeldFrames)
++            if (sHeldFrames.size() < 16)
++            {
++                sHeldFrames.push(enetpacket);
++                if (header->SenderID < 16)
++                    sHeldFrom |= (u16)(1 << header->SenderID);
++            }
++            else
++                enet_packet_destroy(enetpacket);
++            continue;
++        }
++
+         bool good = true;
+         if ((header->Type & 0xFFFF) != 2)
+             good = false;
+         else if (header->Timestamp < (timestamp - 32))
++        {
+             good = false;
++            // melonds-nano: a reply to an earlier command. Its console is there and answers,
++            // but late: it is behind this one in time. An emulated console stands still now
++            // and then (code compiled, a shader built, the storage slow: a few hundred ms at a
++            // race's start), and this console went on meanwhile, repeating its unanswered
++            // command at once and, once the frontend set no wait at all (nobody answered),
++            // hundreds of times a second. The late console then worked its way through those
++            // repeats in its own time and answered each long after this one had given it up:
++            // it never caught up, and Diddy Kong Racing gave up after half a second ("lost all
++            // children", "lost connection to host"). melonDS waited the full time again after
++            // every frame that was not the reply, and so gave a late console the time back; the
++            // one wait per call (see above) took that away. A console heard answering late is
++            // waited for in full again, however short the interface's wait is just then, at most
++            // kBehindMaxMs in one call: this console stands still while the other catches up,
++            // as two real consoles never fall behind one another (their radios run on one clock).
++            const u16 bit = (header->SenderID < 16) ? (u16)(1 << header->SenderID) : 0;
++            if (bit)
++            {
++                sHeardMs[header->SenderID] = (u32)Platform::GetMSCount();
++                quiet &= ~bit;
++            }
++            if (bit && (ConnectedBitmask & bit) && ((u32)Platform::GetMSCount() - callStart) < kBehindMaxMs)
++            {
++                behind |= bit;
++                waitStart = (u32)Platform::GetMSCount();
++                waitFull = sFullWaitMs > 0 ? sFullWaitMs : MPRecvTimeout;
++            }
++        }
+ 
+         if (good)
+         {
+@@ -1076,9 +1615,16 @@
+                 memcpy(&packets[(aid-1)*1024], &enetpacket->data[sizeof(MPPacketHeader)], len);
+ 
+                 ret |= (1<<aid);
++                if (header->SenderID < 16 && aid < 16)
++                    sAidOf[header->SenderID] = (u8)aid;
++                if (Auto && header->SenderID < 16)
++                    AutoMembers |= (u16)(1 << header->SenderID);
++
+             }
+ 
+             myinstmask |= (1<<header->SenderID);
++            if (header->SenderID < 16)
++                sHeardMs[header->SenderID] = (u32)Platform::GetMSCount();
+             if (((myinstmask & ConnectedBitmask) == ConnectedBitmask) ||
+                 ((ret & aidmask) == aidmask))
+             {
+@@ -1092,4 +1638,1293 @@
+     }
+ }
+ 
++
++// ---- melonds-nano: automatic local wireless ----
++//
++// Two or more consoles on one network play from the game's own menus, with no step in the
++// frontend's menu. melonDS's LAN needs a session opened by hand (one console hosts, the others
++// join it), and its host does nothing more than number the players: who leads the game's
++// lock-step is the game's choice anyway (the console that sends the commands, LastHostID). So
++// here every console is the same:
++//
++// - Nothing is opened until the game powers its wireless chip (Begin). Then one UDP socket,
++//   and a presence datagram a second while the chip stays powered. A game that powers its chip
++//   for something else (Pokemon's C-Gear, a game's check for nearby consoles) costs that and
++//   nothing more: no link, no thread.
++// - A console that hears another whose game talks with its own opens its link (the ENet host on
++//   the session port) and says so in its presence; of two such consoles, the one with the lower
++//   token dials the other. Every linked console hears every other's frames, as consoles in radio
++//   range do. Two games talk when they are the same (the four letter code) or when they use a
++//   game group id in common (GGID: Pokemon Black 2 and White 2 share theirs, as other versions
++//   of one game do). On hardware nothing else decides it: every console hears every beacon in
++//   range, and a game looks only at the groups whose GGID it knows. So the GGID is taken from
++//   what the game itself sends (its beacons, its requests to join a group, see AutoLearn) and
++//   said in the presence (AutoTalks).
++// - A game that only looks for a group (a join screen) sends nothing, so its GGID is not known
++//   before it joins. A console whose game hosts relays its beacons, by unicast and with no link,
++//   to the consoles of other games that look for a group (AutoRelayBeacon). Their games see the
++//   beacons as they would on hardware, and one that asks to join that group has it dialed at
++//   once, its join frames held until the link is there (AutoJoinByRelay). A game that never
++//   asks costs a small datagram for each beacon, thinned out after kAutoRelayFullMs, and never a
++//   link; a link to a console of another game that does not talk is let go (AutoCheckCrossLinks).
++// - The game picks who hosts its group: the console whose game sends beacons and commands.
++//   What a console sends tells which group its game is in (the BSSID of its beacons, commands
++//   and replies, of the join frames it sends), and frames of another group are not heard
++//   (AutoKeep): two pairs playing the same game on one network do not cross, as real
++//   consoles filter by BSSID. Only the consoles of the group are waited for (AutoMembers).
++// - The chip powered off, the link stays kAutoGraceMs (games power their chip off and on to
++//   form their group anew), then everything is closed again.
++//
++// Player numbers (the frames' SenderID, 0 to 15) are picked by each console, from its token,
++// and picked again before a link is made if another console playing the game has the same.
++
++static u32 AutoNowMs()
++{
++    return (u32)Platform::GetMSCount();
++}
++
++static bool MacIs(const u8* a, const u8* b)
++{
++    return memcmp(a, b, 6) == 0;
++}
++
++static u32 ReadU32(const u8* p)
++{
++    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++// The information elements of a management frame (frame: the 12 byte header of the DS's wireless
++// buffers, then the 802.11 header, 24 bytes, then the body; skip: the body's fixed fields): the
++// first element of the kind asked for, its length in *size.
++static const u8* FindElement(const u8* frame, int len, int skip, u8 kind, int* size)
++{
++    int at = 12 + 24 + skip;
++    while (at + 2 <= len)
++    {
++        const int n = frame[at + 1];
++        if (at + 2 + n > len) break;
++        if (frame[at] == kind)
++        {
++            *size = n;
++            return frame + at + 2;
++        }
++        at += 2 + n;
++    }
++    return nullptr;
++}
++
++// The game group id (GGID) of a DS game's beacon. A DS game's beacon carries an element of
++// Nintendo's own (kind 0xDD, the company id 00 09 BF, then 00) that describes the group, and the
++// GGID is the 32 bit number 12 bytes into it (seen in the beacons of every game tried: Pokemon
++// Black 2 and White 2 both 0x00001380, in the C-Gear and in the Union Room alike; Diddy Kong
++// Racing 0x00400274; Sonic Rush 0x00000051). A beacon's body starts with 12 bytes of fixed fields.
++static bool BeaconGgid(const u8* frame, int len, u32* ggid)
++{
++    int n = 0;
++    int skip = 12;
++    for (;;)
++    {
++        const u8* e = FindElement(frame, len, skip, 0xDD, &n);
++        if (!e) return false;
++        if (n >= 16 && e[0] == 0x00 && e[1] == 0x09 && e[2] == 0xBF && e[3] == 0x00)
++        {
++            *ggid = ReadU32(e + 12);
++            return true;
++        }
++        // (another vendor's element: look on past it)
++        skip = (int)(e + n - (frame + 12 + 24));
++    }
++}
++
++// The GGID a DS game names when it asks to join a group (association request: 4 bytes of fixed
++// fields) or looks for one by name (probe request: none): the first 4 bytes of the SSID it sends,
++// followed by the group's own 16 bit id. A probe for any group names none.
++static bool SsidGgid(const u8* frame, int len, u32* ggid)
++{
++    if (len < 12 + 24) return false;
++    const u8 fc = frame[12];
++    int n = 0;
++    const u8* e = FindElement(frame, len, fc == 0x00 ? 4 : 0, 0x00, &n);
++    if (!e || n < 6) return false;
++    *ggid = ReadU32(e);
++    return *ggid != 0;
++}
++
++void LAN::StartAuto(const char* playername, u32 game)
++{
++    if (!Inited) return;
++    if (Active && !Auto) return;
++
++    Auto = true;
++    AutoGame = game;
++    memset(AutoGgid, 0, sizeof(AutoGgid));
++    AutoGgidCount = 0;
++    AutoGroups.clear();
++    AutoHostMs = AutoBeaconMs = AutoBeaconGapMs = 0;
++    AutoRelaySent = AutoRelayHeard = AutoRelaySentNow = AutoRelayHeardNow = 0;
++    // (a token per console and run: the dialing order and the player number come from it)
++    u64 seed = Platform::GetUSCount() ^ ((u64)(uintptr_t)this << 16) ^ ((u64)game << 32);
++    seed ^= seed >> 33; seed *= 0xFF51AFD7ED558CCDull; seed ^= seed >> 33;
++    AutoToken = (u32)seed | 1;
++
++    Platform::Mutex_Lock(PlayersMutex);
++    memset(Players, 0, sizeof(Players));
++    memset(&MyPlayer, 0, sizeof(MyPlayer));
++    MyPlayer.ID = (int)(AutoToken % 16);
++    strncpy(MyPlayer.Name, playername ? playername : "", 31);
++    MyPlayer.Status = Player_Client;
++    MyPlayer.Address = kLocalhost;
++    Players[MyPlayer.ID] = MyPlayer;
++    NumPlayers = 1;
++    MaxPlayers = 16;
++    Platform::Mutex_Unlock(PlayersMutex);
++
++    HostAddress = 0;
++    IsHost = false;
++    Active = true;
++    Platform::Log(Platform::LogLevel::Info, "LAN: automatic local wireless armed\n");
++}
++
++int LAN::AutoLinked()
++{
++    if (!Auto || !Host) return 0;
++    int n = 0;
++    for (int i = 0; i < 16; i++)
++        if (i != MyPlayer.ID && RemotePeers[i] && Players[i].Status == Player_Client)
++            n++;
++    return n;
++}
++
++bool LAN::AutoOpenSocket()
++{
++    AutoSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (AutoSocket < 0)
++    {
++        AutoSocket = INVALID_SOCKET;
++        return false;
++    }
++    int yes = 1;
++    setsockopt(AutoSocket, SOL_SOCKET, SO_BROADCAST, (const char*)&yes, sizeof(yes));
++    setsockopt(AutoSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
++    sockaddr_in_t saddr;
++    memset(&saddr, 0, sizeof(saddr));
++    saddr.sin_family = AF_INET;
++    saddr.sin_addr.s_addr = htonl(INADDR_ANY);
++    saddr.sin_port = htons(kAutoPort);
++    // (a console that cannot take the port still says it is there; it hears no one)
++    if (bind(AutoSocket, (const sockaddr_t*)&saddr, sizeof(saddr)) < 0)
++        Platform::Log(Platform::LogLevel::Warn, "LAN: automatic: the presence port is taken\n");
++    AutoPresenceMs = 0;
++    return true;
++}
++
++bool LAN::AutoOpenLink()
++{
++    ENetAddress addr;
++    addr.host = ENET_HOST_ANY;
++    addr.port = kLANPort;
++    Host = enet_host_create(&addr, 16, 2, 0, 0);
++    AutoListening = Host != nullptr;
++    if (!Host)
++    {
++        // (the session port is taken: this console dials, it is not dialed)
++        Host = enet_host_create(nullptr, 16, 2, 0, 0);
++        if (!Host) return false;
++    }
++    memset(RemotePeers, 0, sizeof(RemotePeers));
++    LastHostID = -1;
++    LastHostPeer = nullptr;
++    if (AutoRadio)
++        ConnectedBitmask |= (1 << MyPlayer.ID);
++    Platform::Log(Platform::LogLevel::Info, "LAN: automatic: a console's game talks with this one, the link opens\n");
++    return true;
++}
++
++void LAN::AutoClose()
++{
++    if (Host)
++    {
++        for (int i = 0; i < 16; i++)
++        {
++            if (i != MyPlayer.ID && RemotePeers[i])
++                enet_peer_disconnect(RemotePeers[i], 0);
++            RemotePeers[i] = nullptr;
++        }
++        enet_host_flush(Host);
++        enet_host_destroy(Host);
++        Host = nullptr;
++    }
++    while (!RXQueue.empty())
++    {
++        enet_packet_destroy(RXQueue.front());
++        RXQueue.pop();
++    }
++    while (!sHeldFrames.empty())
++    {
++        enet_packet_destroy(sHeldFrames.front());
++        sHeldFrames.pop();
++    }
++    sHeldFrom = 0;
++    if (AutoSocket != INVALID_SOCKET)
++    {
++        closesocket(AutoSocket);
++        AutoSocket = INVALID_SOCKET;
++    }
++    Platform::Mutex_Lock(PlayersMutex);
++    for (int i = 0; i < 16; i++)
++        if (i != MyPlayer.ID)
++            memset(&Players[i], 0, sizeof(Player));
++    NumPlayers = 1;
++    Platform::Mutex_Unlock(PlayersMutex);
++    AutoHeard.clear();
++    AutoDialedPeers.clear();
++    AutoSweepList.clear();
++    AutoGroups.clear();
++    while (!AutoRelayed.empty())
++    {
++        enet_packet_destroy(AutoRelayed.front());
++        AutoRelayed.pop();
++    }
++    AutoDropJoinHeld();
++    ConnectedBitmask = AutoRadio ? (u16)(1 << MyPlayer.ID) : 0;
++    AutoMembers = 0;
++    AutoListening = false;
++    LastHostID = -1;
++    LastHostPeer = nullptr;
++}
++
++void LAN::AutoFillPresence(void* out)
++{
++    AutoPresence& p = *(AutoPresence*)out;
++    memset(&p, 0, sizeof(p));
++    p.Magic = kAutoMagic;
++    p.Version = kAutoVersion;
++    p.Game = AutoGame;
++    p.Token = AutoToken;
++    p.ID = (u8)MyPlayer.ID;
++    p.Listening = (Host && AutoListening) ? 1 : 0;
++    p.Radio = AutoRadio ? 1 : 0;
++    p.Linked = (u8)AutoLinked();
++    strncpy(p.Name, MyPlayer.Name, 31);
++    const u32 now = AutoNowMs();
++    p.Flags = (AutoHostingNow(now) ? kAutoHosting : 0) | (AutoScanningNow(now) ? kAutoLooking : 0);
++    p.GgidCount = (u8)AutoGgidCount;
++    memcpy(p.Ggid, AutoGgid, sizeof(p.Ggid));
++    p.DoorMhz = AutoDoorNet[0] ? AutoDoorMhz : 0;
++    memcpy(p.DoorNet, AutoDoorNet, sizeof(p.DoorNet));
++}
++
++void LAN::SetAutoDoor(const char* net, u16 mhz)
++{
++    memset(AutoDoorNet, 0, sizeof(AutoDoorNet));
++    if (net) strncpy(AutoDoorNet, net, sizeof(AutoDoorNet) - 1);
++    AutoDoorMhz = AutoDoorNet[0] ? mhz : 0;
++}
++
++bool LAN::AutoDoorHeard(std::string& net, u16& mhz, int& rttMs)
++{
++    const u32 now = AutoNowMs();
++    bool found = false;
++    for (const auto& [addr, h] : AutoHeard)
++    {
++        if (!h.DoorNet[0] || !h.DoorMhz || now - h.HeardMs > kAutoForgetMs || !AutoTalks(h)) continue;
++        const std::string n(h.DoorNet, strnlen(h.DoorNet, sizeof(h.DoorNet)));
++        if (!found || n > net)
++        {
++            net = n;
++            mhz = h.DoorMhz;
++            rttMs = -1;
++            for (int i = 0; i < 16; i++)
++            {
++                const ENetPeer* peer = RemotePeers[i];
++                if (peer && i != MyPlayer.ID && peer->address.host == addr && peer->state == ENET_PEER_STATE_CONNECTED)
++                    rttMs = (int)peer->roundTripTime;
++            }
++            found = true;
++        }
++    }
++    return found;
++}
++
++// (one presence datagram to one console, by unicast)
++void LAN::AutoSendPresenceTo(u32 addr)
++{
++    if (AutoSocket == INVALID_SOCKET) return;
++    AutoPresence p;
++    AutoFillPresence(&p);
++    sockaddr_in_t saddr;
++    memset(&saddr, 0, sizeof(saddr));
++    saddr.sin_family = AF_INET;
++    saddr.sin_port = htons(kAutoPort);
++    saddr.sin_addr.s_addr = addr;
++    sendto(AutoSocket, (const char*)&p, sizeof(p), 0, (const sockaddr_t*)&saddr, sizeof(saddr));
++    AutoSent++;
++}
++
++void LAN::AutoSayPresence()
++{
++    AutoPresence p;
++    AutoFillPresence(&p);
++    const bool alone = AutoLinked() == 0;
++
++    sockaddr_in_t saddr;
++    memset(&saddr, 0, sizeof(saddr));
++    saddr.sin_family = AF_INET;
++    saddr.sin_port = htons(kAutoPort);
++    int sent = 0;
++#if !defined(__WIN32__)
++    // (to each network this console is on, by that network's broadcast address)
++    ifaddrs* nets = nullptr;
++    if (getifaddrs(&nets) == 0)
++    {
++        for (ifaddrs* n = nets; n; n = n->ifa_next)
++        {
++            if (!n->ifa_addr || n->ifa_addr->sa_family != AF_INET || !n->ifa_broadaddr)
++                continue;
++            if (!(n->ifa_flags & IFF_UP) || !(n->ifa_flags & IFF_BROADCAST) || (n->ifa_flags & IFF_LOOPBACK))
++                continue;
++            saddr.sin_addr = ((sockaddr_in*)n->ifa_broadaddr)->sin_addr;
++            if (sendto(AutoSocket, (const char*)&p, sizeof(p), 0, (const sockaddr_t*)&saddr, sizeof(saddr)) > 0)
++                sent++;
++            // (a console in a Wi-Fi Direct group that it did not form: the group's owner is always
++            // 192.168.49.1, and is told by unicast too, which no Wi-Fi drops; see AutoHearPresence)
++            const u32 own = ntohl(((sockaddr_in*)n->ifa_addr)->sin_addr.s_addr);
++            if (alone && (own & 0xFFFFFF00u) == 0xC0A83100u && (own & 0xFF) != 1)
++                AutoSendPresenceTo(htonl(0xC0A83101u));
++        }
++        freeifaddrs(nets);
++    }
++#endif
++    if (!sent)
++    {
++        saddr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++        sendto(AutoSocket, (const char*)&p, sizeof(p), 0, (const sockaddr_t*)&saddr, sizeof(saddr));
++    }
++    AutoSent++;
++}
++
++void LAN::AutoPickID()
++{
++    // (the lowest number no other console whose game talks with this one says it has)
++    const u32 now = AutoNowMs();
++    u16 used = 0;
++    for (const auto& [addr, h] : AutoHeard)
++        if (AutoNear(h, now))
++            used |= (u16)(1 << (h.ID & 15));
++    int id = 0;
++    while (id < 15 && (used & (1 << id))) id++;
++    Platform::Mutex_Lock(PlayersMutex);
++    memset(&Players[MyPlayer.ID], 0, sizeof(Player));
++    const bool radio = (ConnectedBitmask & (1 << MyPlayer.ID)) != 0;
++    ConnectedBitmask &= ~(1 << MyPlayer.ID);
++    MyPlayer.ID = id;
++    Players[id] = MyPlayer;
++    if (radio) ConnectedBitmask |= (1 << id);
++    Platform::Mutex_Unlock(PlayersMutex);
++}
++
++void LAN::AutoHearPresence()
++{
++    if (AutoSocket == INVALID_SOCKET) return;
++    const u32 now = AutoNowMs();
++    for (;;)
++    {
++        fd_set fd;
++        struct timeval tv;
++        FD_ZERO(&fd); FD_SET(AutoSocket, &fd);
++        tv.tv_sec = 0; tv.tv_usec = 0;
++        if (select(AutoSocket + 1, &fd, nullptr, nullptr, &tv) <= 0)
++            break;
++        // (a presence, or a beacon relayed to this console, see AutoRelayBeacon)
++        alignas(8) u8 buf[sizeof(AutoRelayHead) + kAutoRelayMaxFrame];
++        sockaddr_in_t raddr;
++        socklen_t ralen = sizeof(raddr);
++        const int rlen = recvfrom(AutoSocket, (char*)buf, sizeof(buf), 0, (sockaddr_t*)&raddr, &ralen);
++        if (rlen < 4) continue;
++        u32 magic;
++        memcpy(&magic, buf, 4);
++        if (magic == kAutoRelayMagic)
++        {
++            AutoHearRelay(buf, rlen, raddr.sin_addr.s_addr);
++            continue;
++        }
++        if (rlen < kAutoPresenceFirstSize) continue;
++        AutoPresence p;
++        memset(&p, 0, sizeof(p));
++        memcpy(&p, buf, std::min(rlen, (int)sizeof(p)));
++        if (p.Magic != kAutoMagic || p.Version != kAutoVersion) continue;
++        if (p.Token == AutoToken) continue;
++        // (melonds-nano: one console heard on two networks, its router's and a Wi-Fi Direct group
++        // both are in: the group's address is the one kept, and a link over the other goes, so the
++        // two dial again the direct way; the other address is heard again once the group is gone)
++        {
++            const u32 from = raddr.sin_addr.s_addr;
++            bool other = false;
++            for (auto it = AutoHeard.begin(); it != AutoHeard.end();)
++            {
++                if (it->first == from || it->second.Token != p.Token || now - it->second.HeardMs > kAutoForgetMs)
++                {
++                    ++it;
++                    continue;
++                }
++                if (AutoDirectAddr(from) && !AutoDirectAddr(it->first))
++                {
++                    for (int i = 0; i < 16; i++)
++                    {
++                        ENetPeer* peer = RemotePeers[i];
++                        if (!peer || i == MyPlayer.ID || peer->address.host != it->first) continue;
++                        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d heard in a Wi-Fi Direct group too, linked that way now\n", i);
++                        AutoForgetPeer(peer);
++                        enet_peer_disconnect(peer, 0);
++                    }
++                    it = AutoHeard.erase(it);
++                    continue;
++                }
++                other = true;
++                ++it;
++            }
++            if (other) continue;
++            // (and a link it made over the other network meanwhile, by its number)
++            if (AutoDirectAddr(from))
++            {
++                const int id = p.ID & 15;
++                ENetPeer* peer = RemotePeers[id];
++                if (peer && id != MyPlayer.ID && peer->address.host != from && !AutoDirectAddr(peer->address.host))
++                {
++                    Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d heard in a Wi-Fi Direct group too, linked that way now\n", id);
++                    AutoForgetPeer(peer);
++                    enet_peer_disconnect(peer, 0);
++                }
++            }
++        }
++        AutoHeardPeer& h = AutoHeard[raddr.sin_addr.s_addr];
++        if (h.Token != p.Token || !h.HeardMs || now - h.HeardMs > kAutoForgetMs)
++        {
++            h.DialedMs = 0;
++            h.FirstHeardMs = now ? now : 1;
++            h.RelayRunMs = 0;
++            h.RelayRunCount = 0;
++        }
++        h.Token = p.Token;
++        h.Game = p.Game;
++        h.ID = p.ID & 15;
++        h.Listening = p.Listening != 0;
++        h.Linked = p.Linked;
++        h.HeardMs = now;
++        h.Flags = p.Flags;
++        h.GgidCount = std::min<u8>(p.GgidCount, 4);
++        memcpy(h.Ggid, p.Ggid, sizeof(h.Ggid));
++        h.DoorMhz = p.DoorMhz;
++        memcpy(h.DoorNet, p.DoorNet, sizeof(h.DoorNet));
++        h.DoorNet[sizeof(h.DoorNet) - 1] = 0;
++        AutoDropOneSided(raddr.sin_addr.s_addr);
++        // melonds-nano: answered by unicast, at most once a second, while not linked with it.
++        // Some consoles' Wi-Fi drops the broadcasts it receives (Android filters them unless an
++        // app holds a multicast lock, which a native program cannot take: a Retroid Pocket Duo let
++        // one in four through, often none for many seconds), and unicast always passes. A console
++        // that heard this one's broadcast tells it it is there; one that hears no broadcast at all
++        // still learns every console that hears its own. (Also a console of another game when one
++        // of the two hosts a group and the other looks for one: the beacons are relayed to it.)
++        const bool relayPair = p.Radio && ((AutoHostingNow(now) && (h.Flags & kAutoLooking)) ||
++                                           (AutoScanningNow(now) && (h.Flags & kAutoHosting)));
++        if ((AutoTalks(h) || relayPair) && AutoRadio && (!h.AnsweredMs || now - h.AnsweredMs >= 1000) && !AutoPeerBusy(raddr.sin_addr.s_addr))
++        {
++            h.AnsweredMs = now ? now : 1;
++            AutoSendPresenceTo(raddr.sin_addr.s_addr);
++        }
++    }
++
++    // (forgotten when not heard for a while)
++    for (auto it = AutoHeard.begin(); it != AutoHeard.end();)
++    {
++        if (now - it->second.HeardMs > kAutoForgetMs) it = AutoHeard.erase(it);
++        else ++it;
++    }
++    // (held join frames whose link did not come)
++    if (!AutoJoinHeld.empty() && now - AutoJoinHeldMs > 2000)
++        AutoDropJoinHeld();
++
++    AutoCheckCrossLinks(now);
++
++    bool near = false, talks = false, clash = false, yield = false;
++    const int mine = AutoLinked();
++    for (const auto& [addr, h] : AutoHeard)
++    {
++        if (!AutoNear(h, now)) continue;
++        near = true;
++        if (AutoTalks(h)) talks = true;
++        if (h.ID != MyPlayer.ID) continue;
++        if (h.Linked || h.Token < AutoToken) clash = true;
++        // (both linked already: the one linked to more consoles keeps the number, or with as many,
++        // the lower token. The other is refused by every console that has the first one, see the
++        // hello, and links on its side only to have each link closed again: it never got a
++        // number of its own, with three consoles or more, once both had dialed at the same time.)
++        if (mine > 0 && (h.Linked > mine || (h.Linked == mine && h.Token < AutoToken))) yield = true;
++    }
++    if (!near) return;
++    // (a number another console whose game talks with this one also has, or whose beacons are
++    // relayed between the two: a console not linked yet picks another, the one with the higher
++    // token when neither is linked)
++    if (clash && mine == 0)
++        AutoPickID();
++    else if (yield)
++    {
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: number %d is another console's, this one takes another\n", MyPlayer.ID);
++        for (int i = 0; i < 16; i++)
++        {
++            ENetPeer* peer = RemotePeers[i];
++            if (i == MyPlayer.ID || !peer) continue;
++            AutoForgetPeer(peer);
++            enet_peer_disconnect(peer, 0);
++        }
++        AutoPickID();
++    }
++    // (beacons relayed and nothing more: no link)
++    if (!talks) return;
++    if (!Host && !AutoOpenLink())
++        return;
++
++    for (auto& [addr, h] : AutoHeard)
++    {
++        if (!AutoTalks(h) || !h.Listening) continue;
++        bool linked = false;
++        for (int i = 0; i < 16; i++)
++            if (i != MyPlayer.ID && RemotePeers[i] && RemotePeers[i]->address.host == addr)
++                linked = true;
++        if (linked || AutoPeerBusy(addr)) continue;
++        // (the lower token dials; one that cannot be dialed dials whoever listens; and the higher
++        // token dials too when the lower has not, kAutoLateDialMs after it heard it: that one may
++        // not hear this console at all, see the unicast answers above. Two links made at once
++        // are settled in the hello, see ProcessAutoEvent.)
++        if (AutoListening && h.Token < AutoToken && now - h.FirstHeardMs < kAutoLateDialMs) continue;
++        if (h.DialedMs && now - h.DialedMs < kAutoRedialMs) continue;
++        h.DialedMs = now ? now : 1;
++        ENetAddress peeraddr;
++        peeraddr.host = addr;
++        peeraddr.port = kLANPort;
++        if (ENetPeer* dialed = enet_host_connect(Host, &peeraddr, 2, AutoToken))
++        {
++            AutoDialedPeers.push_back(dialed);
++            const u8* ip = (const u8*)&addr;
++            Platform::Log(Platform::LogLevel::Info, "LAN: automatic: dialing a console (number %d at %u.%u.%u.%u, %s%s)\n", h.ID,
++                          ip[0], ip[1], ip[2], ip[3], h.Token < AutoToken ? "it has not dialed" : "this console dials",
++                          h.Game == AutoGame ? "" : ", another game with a game group id in common");
++        }
++    }
++}
++
++void LAN::AutoProcess()
++{
++    const u32 now = AutoNowMs();
++    // (the chip has been off longer than a game takes to form its group anew: all is closed)
++    if (!AutoRadio && (Host || AutoSocket != INVALID_SOCKET) && now - AutoOffMs >= kAutoGraceMs)
++    {
++        AutoClose();
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: the wireless chip is off, the link is closed\n");
++        return;
++    }
++    if (AutoSocket == INVALID_SOCKET) return;
++    if (AutoRadio && (!AutoPresenceMs || now - AutoPresenceMs >= 1000))
++    {
++        AutoPresenceMs = now ? now : 1;
++        AutoSayPresence();
++    }
++    AutoHearPresence();
++    AutoSweepStep(now);
++}
++
++// (a link to this address is made or being made)
++// A link that is gone: the console it went to is no longer linked.
++void LAN::AutoForgetPeer(ENetPeer* peer)
++{
++    AutoDialedPeers.erase(std::remove(AutoDialedPeers.begin(), AutoDialedPeers.end(), peer), AutoDialedPeers.end());
++    Player* player = (Player*)peer->data;
++    if (!player) return;
++    const int id = player->ID;
++    if (id < 0 || id >= 16 || id == MyPlayer.ID) return;
++    Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d's link closed\n", id);
++    sStatClosed++;
++    ConnectedBitmask &= ~(1 << id);
++    AutoMembers &= ~(1 << id);
++    RemotePeers[id] = nullptr;
++    Platform::Mutex_Lock(PlayersMutex);
++    memset(player, 0, sizeof(Player));
++    if (NumPlayers > 1) NumPlayers--;
++    Platform::Mutex_Unlock(PlayersMutex);
++    peer->data = nullptr;
++}
++
++// melonds-nano: a link only this side still holds. ENet gives a link up on one side alone at
++// times (its retries ran out there, after a stall or a run of lost packets), and the other side
++// learns it only when its own retries run out, which takes up to half a minute when it sends
++// little that must arrive. Meanwhile it neither answers that console nor dials it (they are
++// linked, as far as it knows), and a console whose Wi-Fi drops broadcasts never finds it again.
++// A console heard saying it is there while nothing has come over the link for kAutoOneSidedMs
++// (ENet pings twice a second, and a game sends every frame) has lost it: it goes now, and the
++// two link anew as any two consoles do.
++void LAN::AutoDropOneSided(u32 addr)
++{
++    if (!Host) return;
++    const u32 now = AutoNowMs();
++    const enet_uint32 enow = enet_time_get();
++    for (int i = 0; i < 16; i++)
++    {
++        ENetPeer* peer = RemotePeers[i];
++        if (i == MyPlayer.ID || !peer || peer->address.host != addr) continue;
++        if (peer->state != ENET_PEER_STATE_CONNECTED) continue;
++        if (now - AutoLinkedMs[i] < kAutoStaleLinkMs) continue;
++        if ((enet_uint32)(enow - peer->lastReceiveTime) < kAutoOneSidedMs) continue;
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d is there but its link is silent, it is let go\n", i);
++        AutoForgetPeer(peer);
++        enet_peer_reset(peer);
++    }
++}
++
++void LAN::LinkStats(char* out, int size)
++{
++    if (!out || size <= 0) return;
++    int n = snprintf(out, size, "links made %u closed %u, host link changes %u; sent to host %u to all %u failed %u; got",
++                     sStatMade, sStatClosed, sStatHostLinkChanges, sStatSent[0], sStatSent[1], sStatSent[2]);
++    for (int i = 0; i < 16 && n < size; i++)
++        if (sStatGot[i]) n += snprintf(out + n, size - n, " %d:%u", i, sStatGot[i]);
++    if (Host)
++    {
++        // (every ENet link to each address: its state, round trip and variance, throttle, packets lost of sent)
++        for (size_t i = 0; i < Host->peerCount && n < size; i++)
++        {
++            const ENetPeer& p = Host->peers[i];
++            if (p.state == ENET_PEER_STATE_DISCONNECTED) continue;
++            const u8* a = (const u8*)&p.address.host;
++            int id = -1;
++            for (int k = 0; k < 16; k++) if (RemotePeers[k] == &p) id = k;
++            n += snprintf(out + n, size - n, "; link %u.%u.%u.%u:%u st %d id %d rtt %u/%u thr %u lost %u/%u",
++                          a[0], a[1], a[2], a[3], p.address.port, (int)p.state, id, p.roundTripTime,
++                          p.roundTripTimeVariance, p.packetThrottle, p.packetsLost, p.packetsSent);
++        }
++    }
++    if (Auto && n < size)
++        n += snprintf(out + n, size - n, "; relayed beacons sent %u heard %u", AutoRelaySentNow, AutoRelayHeardNow);
++    AutoRelaySentNow = AutoRelayHeardNow = 0;
++    memset(sStatGot, 0, sizeof(sStatGot));
++    memset(sStatSent, 0, sizeof(sStatSent));
++    sStatHostLinkChanges = sStatMade = sStatClosed = 0;
++}
++
++bool LAN::AutoPeerBusy(u32 addr)
++{
++    if (!Host) return false;
++    for (size_t i = 0; i < Host->peerCount; i++)
++    {
++        const ENetPeer& peer = Host->peers[i];
++        if (peer.address.host != addr) continue;
++        if (peer.state != ENET_PEER_STATE_DISCONNECTED && peer.state != ENET_PEER_STATE_ZOMBIE)
++            return true;
++    }
++    return false;
++}
++
++// melonds-nano: when every console's Wi-Fi drops broadcasts, presence by broadcast reaches no
++// one and no answer ever comes. A console then tells the addresses of its own network one by one,
++// by unicast, which passes: the /24 its address is in, kAutoSweepPerSecond a second (16 s for all
++// of it), and again after a pause that doubles each time (15 s up to 4 min). Only while the game's
++// chip is powered (kAutoSweepAfterMs already), nothing is linked and no console of the game has
++// been heard (one that is heard answers, and its link follows); it starts afresh when the game
++// powers its chip on again. A game that keeps its chip powered in play alone costs, after the
++// first minutes, about one small datagram a second on top of its presence. A console that hears
++// the sweep answers by unicast, and the two link as usual.
++void LAN::AutoSweepStep(u32 now)
++{
++    bool heard = false;
++    for (const auto& [addr, h] : AutoHeard)
++        if (AutoTalks(h)) heard = true;
++    if (!AutoSweepOn || !AutoRadio || AutoSocket == INVALID_SOCKET || heard || AutoLinked() > 0 ||
++        now - AutoRadioSinceMs < kAutoSweepAfterMs)
++    {
++        AutoSweepList.clear();
++        return;
++    }
++    if (AutoSweepList.empty())
++    {
++        if (AutoSweepNextMs && (s32)(now - AutoSweepNextMs) < 0)
++            return;
++#if !defined(__WIN32__)
++        // (the /24 around each address this console has on a network, its own left out)
++        ifaddrs* nets = nullptr;
++        if (getifaddrs(&nets) == 0)
++        {
++            int count = 0;
++            for (ifaddrs* n = nets; n && count < 2; n = n->ifa_next)
++            {
++                if (!n->ifa_addr || n->ifa_addr->sa_family != AF_INET)
++                    continue;
++                if (!(n->ifa_flags & IFF_UP) || (n->ifa_flags & IFF_LOOPBACK))
++                    continue;
++                const u32 own = ntohl(((sockaddr_in*)n->ifa_addr)->sin_addr.s_addr);
++                for (u32 host = 1; host < 255; host++)
++                {
++                    const u32 a = (own & 0xFFFFFF00u) | host;
++                    if (a != own)
++                        AutoSweepList.push_back(htonl(a));
++                }
++                count++;
++            }
++            freeifaddrs(nets);
++        }
++#endif
++        if (AutoSweepList.empty())
++            return;
++        std::reverse(AutoSweepList.begin(), AutoSweepList.end());
++        AutoSweepPauseMs = AutoSweepPauseMs ? std::min(AutoSweepPauseMs * 2, kAutoSweepMaxPauseMs) : kAutoSweepFirstPauseMs;
++        AutoSweepNextMs = now;
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: no console heard, the network is swept\n");
++    }
++    // (at kAutoSweepPerSecond, however often this is called)
++    while (!AutoSweepList.empty() && (s32)(now - AutoSweepNextMs) >= 0)
++    {
++        AutoSendPresenceTo(AutoSweepList.back());
++        AutoSweepList.pop_back();
++        AutoSweepNextMs += 1000 / kAutoSweepPerSecond;
++    }
++    if (AutoSweepList.empty())
++        AutoSweepNextMs = now + AutoSweepPauseMs;
++}
++
++void LAN::ProcessAutoEvent(ENetEvent& event)
++{
++    switch (event.type)
++    {
++    case ENET_EVENT_TYPE_CONNECT:
++        {
++            // (each side says who it is; the peer counts once its hello has come)
++            AutoHelloMsg m;
++            memset(&m, 0, sizeof(m));
++            m.Cmd = Cmd_AutoHello;
++            m.ID = (u8)MyPlayer.ID;
++            m.Radio = (ConnectedBitmask & (1 << MyPlayer.ID)) ? 1 : 0;
++            m.Magic = kAutoMagic;
++            m.Version = kAutoVersion;
++            m.Game = AutoGame;
++            m.Token = AutoToken;
++            strncpy(m.Name, MyPlayer.Name, 31);
++            ENetPacket* pkt = enet_packet_create(&m, sizeof(m), ENET_PACKET_FLAG_RELIABLE);
++            enet_peer_send(event.peer, Chan_Cmd, pkt);
++        }
++        break;
++
++    case ENET_EVENT_TYPE_DISCONNECT:
++        AutoForgetPeer(event.peer);
++        break;
++
++    case ENET_EVENT_TYPE_RECEIVE:
++        {
++            const u8* data = (const u8*)event.packet->data;
++            const size_t len = event.packet->dataLength;
++            if (len >= 1 && data[0] == Cmd_AutoHello && len == sizeof(AutoHelloMsg))
++            {
++                AutoHelloMsg m;
++                memcpy(&m, data, sizeof(m));
++                const int id = m.ID & 15;
++                // (another game: only one that talks with this one, or one whose game asked to join
++                // this console's group or the other way round, see AutoMayLink)
++                const bool game = m.Game == AutoGame || AutoMayLink(event.peer->address.host, AutoNowMs());
++                bool ok = m.Magic == kAutoMagic && m.Version == kAutoVersion && game && id != MyPlayer.ID;
++                if (ok && RemotePeers[id] && RemotePeers[id] != event.peer)
++                {
++                    // (two links between the same two consoles. Made at once, each having dialed: the
++                    // one the lower token dialed stays, on both sides alike. An older one: the other
++                    // console has lost it (ENet gave it up on one side only) and dials anew, and the new
++                    // one takes its place; a console that hears no broadcasts was otherwise never
++                    // linked again.)
++                    ENetPeer* other = RemotePeers[id];
++                    const bool mine = std::find(AutoDialedPeers.begin(), AutoDialedPeers.end(), event.peer) != AutoDialedPeers.end();
++                    const bool lowerIsMe = AutoToken < m.Token;
++                    const bool stale = AutoNowMs() - AutoLinkedMs[id] > kAutoStaleLinkMs;
++                    if (other->address.host == event.peer->address.host && (stale || mine == lowerIsMe))
++                    {
++                        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d linked twice, the first link goes\n", id);
++                        other->data = nullptr;
++                        enet_peer_disconnect(other, 0);
++                        RemotePeers[id] = nullptr;
++                        Platform::Mutex_Lock(PlayersMutex);
++                        memset(&Players[id], 0, sizeof(Player));
++                        if (NumPlayers > 1) NumPlayers--;
++                        Platform::Mutex_Unlock(PlayersMutex);
++                    }
++                    else
++                        ok = false;
++                }
++                if (!ok)
++                {
++                    Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d not linked (%s)\n", id,
++                                  !game ? "another game, which does not talk with this one" : "its number is taken");
++                    enet_peer_disconnect(event.peer, 0);
++                }
++                else
++                {
++                    Platform::Mutex_Lock(PlayersMutex);
++                    Player* player = &Players[id];
++                    memset(player, 0, sizeof(Player));
++                    player->ID = id;
++                    memcpy(player->Name, m.Name, 31);
++                    player->Status = Player_Client;
++                    player->Address = event.peer->address.host;
++                    NumPlayers++;
++                    Platform::Mutex_Unlock(PlayersMutex);
++                    RemotePeers[id] = event.peer;
++                    event.peer->data = player;
++                    if (m.Radio)
++                        ConnectedBitmask |= (1 << id);
++                    sHeardMs[id] = 0;
++                    AutoLinkedMs[id] = AutoNowMs();
++                    sStatMade++;
++                    Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d (%s) linked%s\n", id, player->Name,
++                                  m.Game == AutoGame ? "" : ", another game");
++                    // (the join frames its game sent before the link was there, see AutoJoinByRelay)
++                    if (!AutoJoinHeld.empty() && AutoJoinAddr == event.peer->address.host)
++                        AutoSendJoinHeld(event.peer);
++                }
++            }
++            else if (len == 1 && (data[0] == Cmd_PlayerConnect || data[0] == Cmd_PlayerDisconnect))
++            {
++                Player* player = (Player*)event.peer->data;
++                if (player && player->ID >= 0 && player->ID < 16)
++                {
++                    if (data[0] == Cmd_PlayerConnect)
++                    {
++                        ConnectedBitmask |= (1 << player->ID);
++                        sHeardMs[player->ID] = 0;
++                    }
++                    else
++                    {
++                        ConnectedBitmask &= ~(1 << player->ID);
++                        AutoMembers &= ~(1 << player->ID);
++                    }
++                }
++            }
++            enet_packet_destroy(event.packet);
++        }
++        break;
++
++    case ENET_EVENT_TYPE_NONE:
++        break;
++    }
++}
++
++// What this console sends tells which group its game is in: the BSSID of its beacons, its
++// commands and acknowledgements (a host), of the replies and join frames it sends (a console
++// joining or joined). A goodbye it sends leaves the group. And the game group ids its game uses:
++// those in its beacons and in the requests it makes to join a group (AutoAddGgid).
++void LAN::AutoLearn(u32 type, const u8* data, int len)
++{
++    if (!data || len < 12 + 24) return;
++    const u32 now = AutoNowMs();
++    const u32 kind = type & 0xFFFF;
++    const u8* h = data + 12;
++    const u8* bssid = nullptr;
++    if (kind == 1 || kind == 3)
++    {
++        bssid = h + 10;
++        if (kind == 1)
++            AutoHostMs = now ? now : 1;
++    }
++    else if (kind == 2)
++    {
++        bssid = h + 4;
++        AutoBeacons = false;
++    }
++    else
++    {
++        const u8 fc = h[0];
++        if (fc == 0xC0 || fc == 0xA0)
++        {
++            AutoBssidKnown = false;
++            AutoMembers = 0;
++            AutoBeacons = false;
++            return;
++        }
++        u32 ggid = 0;
++        if (fc == 0x80)
++        {
++            AutoBeacons = true;
++            if (AutoBeaconMs && now - AutoBeaconMs < 2000)
++                AutoBeaconGapMs = AutoBeaconGapMs ? (AutoBeaconGapMs * 3 + (now - AutoBeaconMs)) / 4 : now - AutoBeaconMs;
++            AutoBeaconMs = AutoHostMs = now ? now : 1;
++            if (BeaconGgid(data, len, &ggid))
++                AutoAddGgid(ggid);
++        }
++        // (a request to join another console's group: this console is a member of a group now,
++        // not a host. Its association request names the group's game group id, see SsidGgid.)
++        if ((fc == 0xB0 || fc == 0x00) && !MacIs(h + 16, h + 10))
++            AutoBeacons = false;
++        if ((fc == 0x00 || fc == 0x40) && SsidGgid(data, len, &ggid))
++            AutoAddGgid(ggid);
++        if (fc == 0x80 || fc == 0xB0 || fc == 0x00 || fc == 0x10 || (fc & 0x0C) == 0x08)
++            bssid = h + 16;
++    }
++    if (!bssid || (bssid[0] & 1)) return;
++    if (!AutoBssidKnown || !MacIs(bssid, AutoBssid))
++    {
++        memcpy(AutoBssid, bssid, 6);
++        AutoBssidKnown = true;
++        AutoMembers = 0;
++    }
++}
++
++// Whether a frame from another console is heard: those of another group are not, once this
++// console's group is known (scanning, every beacon is). A console joining this console's group,
++// or answering in it, is one of its members (AutoMembers).
++bool LAN::AutoKeep(const ENetPacket* pkt)
++{
++    const MPPacketHeader* header = (const MPPacketHeader*)pkt->data;
++    const u8* p = pkt->data + sizeof(MPPacketHeader);
++    const u32 len = (u32)(pkt->dataLength - sizeof(MPPacketHeader));
++    const u32 kind = header->Type & 0xFFFF;
++    const u16 bit = header->SenderID < 16 ? (u16)(1 << header->SenderID) : 0;
++
++    // (the host's time, see Wifi.cpp USTimer: it names its group)
++    if (len == 16 && p[0] == 'G' && p[1] == 'T' && p[2] == 'I' && p[3] == 'M')
++    {
++        static const u8 kNone[6] = {};
++        if (!AutoBssidKnown || MacIs(p + 4, kNone)) return true;
++        return MacIs(p + 4, AutoBssid);
++    }
++    if (!AutoBssidKnown || len < 12 + 24) return true;
++    const u8* h = p + 12;
++    if (kind == 1 || kind == 3)
++        return MacIs(h + 10, AutoBssid);
++    if (kind == 2)
++    {
++        if (!MacIs(h + 4, AutoBssid)) return false;
++        AutoMembers |= bit;
++        return true;
++    }
++    const u8 fc = h[0];
++    // (a probe asks everyone; another group's beacons and probe answers are not heard either:
++    // a console in a group took their time for its own host's and fell out of step)
++    if (fc == 0x40)
++        return true;
++    // (a console whose game hosts hears other groups' beacons, as a host's radio does: the core's own
++    // receive filter, which the game sets, decides what it takes. Consoles in Pokemon's Union Room
++    // host and look for the others' groups in turns, their chip on throughout. Only a member of a
++    // group must not take another group's beacons, see above.)
++    if ((fc == 0x80 || fc == 0x50) && AutoBeacons)
++        return true;
++    if (!MacIs(h + 16, AutoBssid))
++        return false;
++    // (one that asks to join this group, or leaves it)
++    if (fc == 0xB0 || fc == 0x00 || fc == 0x20)
++        AutoMembers |= bit;
++    else if ((fc == 0xC0 || fc == 0xA0) && !(h[4] & 1))
++        AutoMembers &= ~bit;
++    return true;
++}
++
++
++// ---- melonds-nano: automatic local wireless between different games ----
++
++// (whether two consoles' games talk: the same game, or a game group id in common)
++bool LAN::AutoTalks(const AutoHeardPeer& h) const
++{
++    if (h.Game == AutoGame) return true;
++    for (int i = 0; i < h.GgidCount && i < 4; i++)
++        for (int k = 0; k < AutoGgidCount; k++)
++            if (h.Ggid[i] && h.Ggid[i] == AutoGgid[k])
++                return true;
++    return false;
++}
++
++static bool AutoRecent(u32 ms, u32 now)
++{
++    return ms && now - ms < kAutoCrossGraceMs;
++}
++
++// (a console that may link with this one: its game talks with this one, or beacons are relayed
++// between the two, or one asked to join the other's group. Their player numbers are kept apart,
++// see AutoPickID.)
++bool LAN::AutoNear(const AutoHeardPeer& h, u32 now) const
++{
++    return AutoTalks(h) || AutoRecent(h.RelayToMs, now) || AutoRecent(h.RelayFromMs, now) || AutoRecent(h.JoinMs, now);
++}
++
++// (whether a link with the console at addr, which plays another game, is taken: its game talks
++// with this one, or one of the two games asked just now to join the other's group, seen through
++// relayed beacons)
++bool LAN::AutoMayLink(u32 addr, u32 now)
++{
++    auto it = AutoHeard.find(addr);
++    if (it == AutoHeard.end()) return false;
++    const AutoHeardPeer& h = it->second;
++    return AutoTalks(h) || AutoRecent(h.JoinMs, now) || AutoRecent(h.RelayToMs, now);
++}
++
++// Whether this console's game hosts a group now. A game may stop sending beacons with its chip
++// still powered, to look for other groups (Pokemon's Union Room does, every second or two, between
++// turns of its own beacons): with three of its own beacon intervals gone by without a beacon or a
++// command (0.4 to 1.5 s) it hosts nothing for now.
++bool LAN::AutoHostingNow(u32 now) const
++{
++    if (!AutoRadio || !AutoBeacons || !AutoHostMs) return false;
++    u32 lapse = AutoBeaconGapMs ? AutoBeaconGapMs * 3 : 1000;
++    lapse = std::max<u32>(400, std::min<u32>(1500, lapse));
++    return now - AutoHostMs < lapse;
++}
++
++// (its chip on, it hosts no group now and is in no other console's group: it looks for one)
++bool LAN::AutoScanningNow(u32 now) const
++{
++    if (!AutoRadio || AutoHostingNow(now)) return false;
++    return !(AutoBssidKnown && !AutoBeacons);
++}
++
++// (a game group id this console's game uses, most recent first, four at most)
++void LAN::AutoAddGgid(u32 ggid)
++{
++    if (!ggid) return;
++    int at = 0;
++    while (at < AutoGgidCount && AutoGgid[at] != ggid) at++;
++    if (at == 0 && AutoGgidCount > 0) return;
++    const bool fresh = at == AutoGgidCount;
++    if (fresh)
++    {
++        if (AutoGgidCount < 4) AutoGgidCount++;
++        at = AutoGgidCount - 1;
++    }
++    memmove(&AutoGgid[1], &AutoGgid[0], at * sizeof(u32));
++    AutoGgid[0] = ggid;
++    if (fresh)
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: this console's game uses game group id %08X\n", ggid);
++}
++
++// (a beacon heard: its group, the game group id it names and the console that sent it)
++void LAN::AutoNoteGroup(const u8* frame, int len, u32 addr)
++{
++    if (len < 12 + 24 || frame[12] != 0x80) return;
++    u32 ggid = 0;
++    if (!BeaconGgid(frame, len, &ggid)) return;
++    const u8* bssid = frame + 12 + 16;
++    const u32 now = AutoNowMs();
++    AutoGroup* slot = nullptr;
++    for (AutoGroup& g : AutoGroups)
++        if (MacIs(g.Bssid, bssid))
++            slot = &g;
++    if (!slot)
++    {
++        if (AutoGroups.size() >= 16)
++        {
++            slot = &AutoGroups[0];
++            for (AutoGroup& g : AutoGroups)
++                if (now - g.Ms > now - slot->Ms)
++                    slot = &g;
++        }
++        else
++        {
++            AutoGroups.emplace_back();
++            slot = &AutoGroups.back();
++        }
++        memcpy(slot->Bssid, bssid, 6);
++    }
++    slot->Ggid = ggid;
++    slot->Addr = addr;
++    slot->Ms = now ? now : 1;
++}
++
++// (one of this console's wireless frames as the link carries it)
++static ENetPacket* MakeFramePacket(u32 type, const u8* packet, int len, u64 timestamp, int sender, u32 flags)
++{
++    ENetPacket* enetpacket = enet_packet_create(nullptr, sizeof(MPPacketHeader)+len, flags);
++    if (!enetpacket) return nullptr;
++    MPPacketHeader pktheader;
++    pktheader.Magic = 0x4946494E;
++    pktheader.SenderID = sender;
++    pktheader.Type = type;
++    pktheader.Length = len;
++    pktheader.Timestamp = timestamp;
++    memcpy(&enetpacket->data[0], &pktheader, sizeof(MPPacketHeader));
++    if (len)
++        memcpy(&enetpacket->data[sizeof(MPPacketHeader)], packet, len);
++    return enetpacket;
++}
++
++// This console's beacon, relayed by unicast to every console of another game whose game looks
++// for a group (its presence says so) and that is not linked with this one. A console in radio
++// range hears every beacon; here only the consoles linked hear them, and a game that looks for
++// a group sends nothing by which its game group id could be known before it joins one. Relayed,
++// its game sees them as on hardware and asks to join only a group of its own game group id (see
++// AutoJoinByRelay). At the game's own rate (five or so a second) for kAutoRelayFullMs, then one
++// in kAutoRelayThin: enough for a game's list of groups to keep showing it, and about as much as
++// the presence itself costs.
++void LAN::AutoRelayBeacon(const u8* frame, int len, u64 timestamp)
++{
++    if (AutoSocket == INVALID_SOCKET || !AutoRadio || len > kAutoRelayMaxFrame) return;
++    const u32 now = AutoNowMs();
++    alignas(8) u8 buf[sizeof(AutoRelayHead) + kAutoRelayMaxFrame];
++    bool made = false;
++    for (auto& [addr, h] : AutoHeard)
++    {
++        if (!(h.Flags & kAutoLooking) || now - h.HeardMs > 3000) continue;
++        // (one whose game talks with this one hears them over its link, or soon will)
++        if (AutoTalks(h)) continue;
++        bool linked = false;
++        for (int i = 0; i < 16; i++)
++            if (i != MyPlayer.ID && RemotePeers[i] && RemotePeers[i]->address.host == addr)
++                linked = true;
++        if (linked) continue;
++        if (!h.RelayToMs || now - h.RelayToMs > 3000)
++        {
++            h.RelayRunMs = now ? now : 1;
++            h.RelayRunCount = 0;
++        }
++        h.RelayToMs = now ? now : 1;
++        const u32 n = h.RelayRunCount++;
++        if (now - h.RelayRunMs > kAutoRelayFullMs && (n % kAutoRelayThin) != 0) continue;
++        if (!made)
++        {
++            AutoRelayHead head;
++            memset(&head, 0, sizeof(head));
++            head.Magic = kAutoRelayMagic;
++            head.Token = AutoToken;
++            head.Timestamp = timestamp;
++            head.Length = (u16)len;
++            head.ID = (u8)MyPlayer.ID;
++            memcpy(buf, &head, sizeof(head));
++            memcpy(buf + sizeof(head), frame, len);
++            made = true;
++        }
++        sockaddr_in_t saddr;
++        memset(&saddr, 0, sizeof(saddr));
++        saddr.sin_family = AF_INET;
++        saddr.sin_port = htons(kAutoPort);
++        saddr.sin_addr.s_addr = addr;
++        sendto(AutoSocket, (const char*)buf, sizeof(AutoRelayHead) + len, 0, (const sockaddr_t*)&saddr, sizeof(saddr));
++        AutoRelaySent++;
++        AutoRelaySentNow++;
++    }
++}
++
++// A beacon relayed to this console (AutoRelayBeacon): heard while its game looks for a group, as
++// its radio would, from a console it knows by its presence. The core takes it in as an ordinary
++// frame (RecvPacketGeneric).
++void LAN::AutoHearRelay(const u8* data, int len, u32 addr)
++{
++    if (len < (int)sizeof(AutoRelayHead)) return;
++    AutoRelayHead head;
++    memcpy(&head, data, sizeof(head));
++    const int flen = len - (int)sizeof(head);
++    if (head.Token == AutoToken || head.Length != flen || flen < 12 + 24 || flen > kAutoRelayMaxFrame) return;
++    const u8* frame = data + sizeof(head);
++    if (frame[12] != 0x80) return;
++    const u32 now = AutoNowMs();
++    if (!AutoScanningNow(now)) return;
++    auto it = AutoHeard.find(addr);
++    if (it == AutoHeard.end() || it->second.Token != head.Token) return;
++    it->second.RelayFromMs = now ? now : 1;
++    AutoNoteGroup(frame, flen, addr);
++    if (AutoRelayed.size() >= 32) return;
++    ENetPacket* pkt = MakeFramePacket(0, frame, flen, head.Timestamp, head.ID & 15, 0);
++    if (!pkt) return;
++    ((MPPacketHeader*)pkt->data)->Magic = now;
++    pkt->userData = nullptr;
++    AutoRelayed.push(pkt);
++    AutoRelayHeard++;
++    AutoRelayHeardNow++;
++}
++
++// This console's game asks to join a group whose beacons it heard relayed (an authentication or
++// association request to a BSSID of a console not linked with this one): that console is dialed
++// at once, and the frame is held until the link is there (AutoSendJoinHeld, from the hello). The
++// game waits for the answer meanwhile (Wifi.cpp JoinWaitUntil), as a joining console does for any
++// answer. The group's game group id is this game's own from now on: it chose to join it.
++bool LAN::AutoJoinByRelay(u32 type, const u8* frame, int len, u64 timestamp)
++{
++    if ((type & 0xFFFF) != 0 || len < 12 + 24) return false;
++    const u8* h = frame + 12;
++    if ((h[0] != 0xB0 && h[0] != 0x00) || MacIs(h + 16, h + 10)) return false;
++    u32 addr = 0, ggid = 0;
++    for (const AutoGroup& g : AutoGroups)
++        if (MacIs(g.Bssid, h + 16))
++        {
++            addr = g.Addr;
++            ggid = g.Ggid;
++        }
++    if (!addr) return false;
++    AutoAddGgid(ggid);
++    for (int i = 0; i < 16; i++)
++        if (i != MyPlayer.ID && RemotePeers[i] && RemotePeers[i]->address.host == addr)
++            return false;
++    auto it = AutoHeard.find(addr);
++    if (it == AutoHeard.end()) return false;
++    const u32 now = AutoNowMs();
++    it->second.JoinMs = now ? now : 1;
++    if (!Host && !AutoOpenLink()) return false;
++    if (!AutoPeerBusy(addr))
++    {
++        ENetAddress peeraddr;
++        peeraddr.host = addr;
++        peeraddr.port = kLANPort;
++        if (ENetPeer* dialed = enet_host_connect(Host, &peeraddr, 2, AutoToken))
++        {
++            AutoDialedPeers.push_back(dialed);
++            it->second.DialedMs = now ? now : 1;
++            const u8* ip = (const u8*)&addr;
++            Platform::Log(Platform::LogLevel::Info, "LAN: automatic: this console's game asks to join the group of console %d "
++                          "(another game, at %u.%u.%u.%u, game group id %08X), dialing\n", it->second.ID, ip[0], ip[1], ip[2], ip[3], ggid);
++        }
++    }
++    if (AutoJoinAddr != addr)
++        AutoDropJoinHeld();
++    AutoJoinAddr = addr;
++    AutoJoinHeldMs = now ? now : 1;
++    if (AutoJoinHeld.size() < 8)
++        if (ENetPacket* pkt = MakeFramePacket(type, frame, len, timestamp, MyPlayer.ID, ENET_PACKET_FLAG_RELIABLE))
++            AutoJoinHeld.push_back(pkt);
++    return true;
++}
++
++void LAN::AutoSendJoinHeld(ENetPeer* peer)
++{
++    for (ENetPacket* pkt : AutoJoinHeld)
++    {
++        sStatSent[1]++;
++        if (enet_peer_send(peer, Chan_MP, pkt) < 0)
++        {
++            sStatSent[2]++;
++            enet_packet_destroy(pkt);
++        }
++    }
++    AutoJoinHeld.clear();
++    AutoJoinAddr = 0;
++    if (Host)
++        enet_host_flush(Host);
++}
++
++void LAN::AutoDropJoinHeld()
++{
++    for (ENetPacket* pkt : AutoJoinHeld)
++        enet_packet_destroy(pkt);
++    AutoJoinHeld.clear();
++    AutoJoinAddr = 0;
++}
++
++// A link to a console of another game whose game does not talk with this one (no game group id in
++// common) is let go kAutoCrossGraceMs after it was made: such a link costs the host its waits.
++// Kept while one of the two games asked to join the other's group, or the console is a member of
++// this console's group.
++void LAN::AutoCheckCrossLinks(u32 now)
++{
++    if (!Host) return;
++    for (int i = 0; i < 16; i++)
++    {
++        ENetPeer* peer = RemotePeers[i];
++        if (i == MyPlayer.ID || !peer) continue;
++        auto it = AutoHeard.find(peer->address.host);
++        if (it == AutoHeard.end()) continue;
++        const AutoHeardPeer& h = it->second;
++        if (AutoTalks(h) || (AutoMembers & (1 << i))) continue;
++        if (now - AutoLinkedMs[i] < kAutoCrossGraceMs || AutoRecent(h.JoinMs, now)) continue;
++        Platform::Log(Platform::LogLevel::Info, "LAN: automatic: console %d plays another game, which does not talk with this one: its link goes\n", i);
++        AutoForgetPeer(peer);
++        enet_peer_disconnect(peer, 0);
++    }
++}
++
+ }
+--- a/src/net/LAN.h
++++ b/src/net/LAN.h
+@@ -88,6 +88,47 @@
+     bool StartHost(const char* player, int numplayers);
+     bool StartClient(const char* player, const char* host);
+     void EndSession();
++    // melonds-nano: what this file keeps outside any interface (the frames held, who answered
++    // when, the counts) as a new process has it, for a run that starts again in the same process
++    // while no LAN interface exists
++    static void StartOver();
++
++    // melonds-nano: automatic local wireless, the game's own menus and nothing else (see
++    // "Automatic" in LAN.cpp). Arms the interface for a game (its four letter code) and opens
++    // nothing: a socket only once the game powers its wireless chip (Begin), a link to another
++    // console only once one is heard whose game talks with this one (the same game, or a game
++    // group id in common, see AutoTalks).
++    void StartAuto(const char* playername, u32 game);
++    bool IsAuto() const { return Auto; }
++    // (melonds-nano, for the frontend's step without a router) the game's wireless chip is
++    // powered, and the game hosts a group (it sends beacons)
++    bool AutoRadioOn() const { return Auto && AutoRadio; }
++    bool AutoBeaconing() const { return Auto && AutoRadio && AutoBeacons; }
++    // (the consoles linked, whose games talk with this one)
++    int AutoLinked();
++    // (melonds-nano, for the frontend's step on a router) this console's Wi-Fi Direct group on
++    // its router's channel, said in its presence so the consoles linked with it over the router
++    // join it and their links go the direct way (net "" when it has none); and the best such group
++    // a console linked with this one says it has (false when none), with the round trip of the link
++    // to that console (ms, -1 when not linked)
++    void SetAutoDoor(const char* net, u16 mhz);
++    bool AutoDoorHeard(std::string& net, u16& mhz, int& rttMs);
++    // melonds-nano: what the links did since the last call, one line for the frontend's cost line
++    void LinkStats(char* out, int size);
++    // melonds-nano: whether a frame sent by another console at a later emulated time than
++    // emuUs (this console's) has come in. What ENet holds is taken in first; nothing is
++    // consumed. WaitSocket: the socket a caller may wait on for more (-1: none).
++    bool HostAhead(u64 emuUs);
++    int WaitSocket() const;
++    // (presence datagrams sent so far, for the frontend's cost line and tests)
++    u32 AutoPresenceSent() const { return AutoSent; }
++    // (beacons relayed to consoles of other games that look for a group, and relayed beacons
++    // heard, see AutoRelayBeacon in LAN.cpp)
++    u32 AutoRelaysSent() const { return AutoRelaySent; }
++    u32 AutoRelaysHeard() const { return AutoRelayHeard; }
++    // (the sweep of the local network for a console whose network drops broadcasts, see
++    // AutoSweepStep in LAN.cpp: on unless the frontend turns it off)
++    void SetAutoSweep(bool on) { AutoSweepOn = on; }
+ 
+     std::map<u32, DiscoveryData> GetDiscoveryList();
+     std::vector<Player> GetPlayerList();
+@@ -137,6 +178,107 @@
+ 
+     u32 FrameCount;
+ 
++    // melonds-nano: automatic local wireless (see LAN.cpp)
++    struct AutoHeardPeer
++    {
++        u32 Token;
++        u32 Game;
++        u8 ID;
++        bool Listening;
++        u8 Linked;
++        u32 HeardMs;
++        u32 DialedMs;
++        u32 FirstHeardMs;   // (heard without a gap since)
++        u32 AnsweredMs;     // (last answered by unicast)
++        u8 Flags;           // (what its presence says: its game hosts a group now, looks for one)
++        u8 GgidCount;
++        u32 Ggid[4];        // (the game group ids its game was seen using, see AutoGgid)
++        u32 RelayToMs;      // (this console's beacons last relayed to it)
++        u32 RelayFromMs;    // (its beacons last relayed to this console)
++        u32 RelayRunMs;     // (since when they are relayed to it without a pause)
++        u32 RelayRunCount;
++        u32 JoinMs;         // (this console's game last asked to join its group, by a relayed beacon)
++        u16 DoorMhz;        // (its Wi-Fi Direct group on its router's channel, see SetAutoDoor)
++        char DoorNet[32];
++    };
++    // a group whose beacons this console heard: its BSSID, the game group id in them, the
++    // console that sent them (address) and when
++    struct AutoGroup
++    {
++        u8 Bssid[6];
++        u32 Ggid;
++        u32 Addr;
++        u32 Ms;
++    };
++    bool Auto = false;
++    u32 AutoGame = 0;
++    u32 AutoToken = 0;
++    bool AutoRadio = false;         // the game's wireless chip is powered (Begin .. End)
++    bool AutoBeacons = false;       // ... and the game sends beacons: it hosts a group
++    bool AutoListening = false;     // the link's socket took the session port
++    u32 AutoOffMs = 0;              // when the chip was last powered off
++    u32 AutoPresenceMs = 0;         // when presence was last said
++    u32 AutoSent = 0;
++    socket_t AutoSocket;
++    std::map<u32, AutoHeardPeer> AutoHeard;     // by address
++    char AutoDoorNet[32] = {};
++    u16 AutoDoorMhz = 0;
++    u8 AutoBssid[6] = {};
++    bool AutoBssidKnown = false;    // the group this console's game is in (or hosts)
++    u16 AutoMembers = 0;            // the consoles in that group, a bit each
++    u32 AutoRadioSinceMs = 0;       // when the chip was powered on
++    std::vector<ENetPeer*> AutoDialedPeers;     // the links this console dialed
++    u32 AutoLinkedMs[16] = {};      // when each console's link was made
++    bool AutoSweepOn = true;
++    std::vector<u32> AutoSweepList; // the addresses still to sweep (network order)
++    u32 AutoSweepNextMs = 0;
++    u32 AutoSweepPauseMs = 0;
++    u32 AutoSweepSent = 0;
++    // the game group ids (GGID) this console's game uses, as its own frames say: its beacons,
++    // its requests to join a group (most recent first)
++    u32 AutoGgid[4] = {};
++    int AutoGgidCount = 0;
++    u32 AutoHostMs = 0;             // this console's last beacon or command
++    u32 AutoBeaconMs = 0;           // its last beacon
++    u32 AutoBeaconGapMs = 0;        // the time between its beacons (smoothed)
++    std::vector<AutoGroup> AutoGroups;
++    std::queue<ENetPacket*> AutoRelayed;        // relayed beacons not taken in by the core yet
++    std::vector<ENetPacket*> AutoJoinHeld;      // join frames waiting for the link they go over
++    u32 AutoJoinAddr = 0;
++    u32 AutoJoinHeldMs = 0;
++    u32 AutoRelaySent = 0, AutoRelayHeard = 0;
++    u32 AutoRelaySentNow = 0, AutoRelayHeardNow = 0;   // (since the last LinkStats)
++
++    void AutoProcess();
++    bool AutoOpenSocket();
++    bool AutoOpenLink();
++    void AutoClose();
++    void AutoSayPresence();
++    void AutoFillPresence(void* p);
++    void AutoSendPresenceTo(u32 addr);
++    bool AutoPeerBusy(u32 addr);
++    void AutoForgetPeer(ENetPeer* peer);
++    void AutoDropOneSided(u32 addr);
++    void AutoSweepStep(u32 now);
++    void AutoHearPresence();
++    void AutoPickID();
++    void ProcessAutoEvent(ENetEvent& event);
++    void AutoLearn(u32 type, const u8* data, int len);
++    bool AutoKeep(const ENetPacket* pkt);
++    bool AutoTalks(const AutoHeardPeer& h) const;
++    bool AutoNear(const AutoHeardPeer& h, u32 now) const;
++    bool AutoMayLink(u32 addr, u32 now);
++    bool AutoHostingNow(u32 now) const;
++    bool AutoScanningNow(u32 now) const;
++    void AutoAddGgid(u32 ggid);
++    void AutoNoteGroup(const u8* frame, int len, u32 addr);
++    void AutoRelayBeacon(const u8* frame, int len, u64 timestamp);
++    void AutoHearRelay(const u8* data, int len, u32 addr);
++    bool AutoJoinByRelay(u32 type, const u8* frame, int len, u64 timestamp);
++    void AutoSendJoinHeld(ENetPeer* peer);
++    void AutoDropJoinHeld();
++    void AutoCheckCrossLinks(u32 now);
++
+     void ProcessDiscovery();
+ 
+     void HostUpdatePlayerList();

@@ -1,0 +1,24 @@
+# Which patch the changes to each upstream file go to (tools/source-tree.sh update).
+# "<patch file> <path prefix>", the first match wins.
+0001-build-options.patch CMakeLists.txt
+0001-build-options.patch src/CMakeLists.txt
+0002-arm-cpu-and-jit.patch src/ARMJIT
+0002-arm-cpu-and-jit.patch src/ARM.
+0002-arm-cpu-and-jit.patch src/CP15.cpp
+0002-arm-cpu-and-jit.patch src/JitBlock.h
+0002-arm-cpu-and-jit.patch src/TinyVector.h
+0002-arm-cpu-and-jit.patch src/dolphin/
+0003-video.patch src/GPU
+0004-system-and-dma.patch src/NDS.
+0004-system-and-dma.patch src/DMA.
+0005-audio-and-microphone.patch src/SPU.
+0005-audio-and-microphone.patch src/Mic.
+0006-cartridge.patch src/NDSCart
+0007-savestates-rtc-dsi.patch src/Savestate.
+0007-savestates-rtc-dsi.patch src/RTC.
+0007-savestates-rtc-dsi.patch src/CRC32.cpp
+0007-savestates-rtc-dsi.patch src/SPI.cpp
+0007-savestates-rtc-dsi.patch src/SPI.h
+0007-savestates-rtc-dsi.patch src/DSi.
+0008-local-wireless.patch src/net/
+0008-local-wireless.patch src/Wifi

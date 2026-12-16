@@ -1,0 +1,367 @@
+--- a/src/CRC32.cpp
++++ b/src/CRC32.cpp
+@@ -18,6 +18,12 @@
+ 
+ #include "CRC32.h"
+ 
++#include <stdint.h>
++#include <string.h>
++#if defined(__ARM_FEATURE_CRC32)
++#include <arm_acle.h>
++#endif
++
+ // http://www.codeproject.com/KB/recipes/crc32_large.aspx
+ 
+ namespace melonDS
+@@ -61,7 +67,23 @@
+ 
+     if (data)
+     {
+-        while (len--)
++#if defined(__ARM_FEATURE_CRC32)
++        // the ARMv8 CRC32 instructions use this same reflected polynomial:
++        // eight bytes per step once the pointer is aligned (the cartridge
++        // checksum of a savestate runs over the whole ARM9 binary)
++        while (len > 0 && ((uintptr_t)data & 7))
++        {
++            crc = __crc32b(crc, *data++);
++            len--;
++        }
++        for (; len >= 8; len -= 8, data += 8)
++        {
++            u64 word;
++            memcpy(&word, data, 8);
++            crc = __crc32d(crc, word);
++        }
++#endif
++        while (len-- > 0)
+             crc = (crc >> 8) ^ Crc32Table[(crc & 0xFF) ^ *data++];
+     }
+     else
+--- a/src/DSi.cpp
++++ b/src/DSi.cpp
+@@ -278,7 +278,7 @@
+     }
+     else
+     {
+-        SetScfgClock9(SCFG_Clock9);
++        LoadScfgClock9();
+         //SetScfgMC(SCFG_MC, 0xFFFF);
+ 
+         MBK[0][8] = 0;
+@@ -1130,7 +1130,7 @@
+ void DSi::StopDMAs(u32 cpu, u32 mode)
+ {
+     NDS::StopDMAs(cpu, mode);
+-    StopNDMAs(cpu, mode);
++    StopNDMAs(cpu, NDMAModes[mode]);
+ }
+ 
+ void DSi::CheckDMAs(u32 cpu, u32 mode)
+@@ -1413,6 +1413,24 @@
+     ARM9.UpdateRegionTimings(0x00000, 0x100000);
+ }
+ 
++// SCFG_CLK9 as a state has it: the ARM9 at the state's clock. NDS::DoSavestate
++// loaded the ARM9's timestamps in that clock's cycles already, so they keep
++// their values; SetScfgClock9 would count them in cycles of the clock the
++// console ran at before the load. A state of a game at 133 MHz loaded over the
++// DSi menu at 67 MHz (a DSiWare title's autosave, loaded behind the menu that
++// starts it) so had the ARM9 ahead of everything else by the time since the
++// state's boot: no CPU ran while the events caught up (the game stood, its
++// sound looping), and the frame they caught up in never ended. The ARM9's own
++// load took its region timings from the tables of the clock before; they are
++// made again for the state's.
++void DSi::LoadScfgClock9()
++{
++    ARM9ClockShift = (SCFG_Clock9 & (1<<0)) ? 2 : 1;
++    ARM9.UpdateRegionTimings(0x00000, 0x100000);
++    ARM9.RegionCodeCycles = ARM9.MemTimings[ARM9.R[15] >> 12][0];
++    ARM9.SettleAccessTiming();
++}
++
+ void DSi::SetScfgMC(u16 val, u16 mask)
+ {
+     u16 oldval = SCFG_MC;
+--- a/src/DSi.h
++++ b/src/DSi.h
+@@ -195,6 +195,7 @@
+     bool FullBIOSBoot;
+ 
+     void SetScfgClock9(u16 val);
++    void LoadScfgClock9();
+     void SetScfgMC(u16 val, u16 mask);
+ 
+     bool CheckIO9Access(u32 addr);
+--- a/src/RTC.cpp
++++ b/src/RTC.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include <string.h>
++#include <algorithm>
+ #include "NDS.h"
+ #include "RTC.h"
+ #include "Platform.h"
+@@ -516,16 +517,34 @@
+ 
+     // the RTC clock runs at 32768Hz
+     // cycles = 33513982 / 32768
+-    s32 sysclock = 33513982 + TimerError;
+-    s32 delay = sysclock >> 15;
+-    TimerError = sysclock & 0x7FFF;
++    // MELONDS_COARSE: while no RTC interrupt mode is on, the ticks up to the next one that
++    // does something (a second carry, the end of the minute carry flag) only count; one event
++    // stands for them all and lands where the last one would have
++    u32 ticks = 1;
++    if (NDS.CoarseMode(8) && !(State.StatusReg2 & 0x4F))
++    {
++        const u32 c = ClockCount & 0x7FFF;
++        const u32 toSecond = 0x8000 - c;
++        const u32 toFlagEnd = (c < 4) ? (4 - c) : (toSecond + 4);
++        ticks = std::min(std::min(toSecond, toFlagEnd), 2048u);
++    }
++    CoarseTicks = ticks;
++
++    s32 delay = 0;
++    for (u32 i = 0; i < ticks; i++)
++    {
++        s32 sysclock = 33513982 + TimerError;
++        delay += sysclock >> 15;
++        TimerError = sysclock & 0x7FFF;
++    }
+ 
+     NDS.ScheduleEvent(Event_RTC, !first, delay, 0, 0);
+ }
+ 
+ void RTC::ClockTimer(u32 param)
+ {
+-    ClockCount++;
++    ClockCount += CoarseTicks;
++    CoarseTicks = 1;
+ 
+     if (!(ClockCount & 0x7FFF))
+     {
+@@ -538,7 +557,10 @@
+         State.IRQFlag &= ~0x01;
+     }
+ 
+-    ProcessIRQ(1);
++    // with no INT1 mode and no INT2 alarm selected, a periodic tick changes
++    // nothing in ProcessIRQ()
++    if (State.StatusReg2 & 0x4F)
++        ProcessIRQ(1);
+ 
+     ScheduleTimer(false);
+ }
+--- a/src/RTC.h
++++ b/src/RTC.h
+@@ -83,6 +83,8 @@
+ 
+     s32 TimerError;
+     u32 ClockCount;
++    // MELONDS_COARSE: clock ticks the pending event stands for (1 otherwise)
++    u32 CoarseTicks = 1;
+ 
+     void ResetState();
+     void ScheduleTimer(bool first);
+--- a/src/SPI.cpp
++++ b/src/SPI.cpp
+@@ -383,6 +383,13 @@
+     file->Var16(&ConvResult);
+ }
+ 
++void TSC::GetTouchCoords(u16& x, u16& y) const
++{
++    const bool released = (NDS.KeyInput & (1 << (16+6))) != 0;
++    x = released ? 0 : (TouchX >> 4);
++    y = released ? 0xFFF : (TouchY >> 4);
++}
++
+ void TSC::SetTouchCoords(u16 x, u16 y)
+ {
+     // scr.x = (adc.x-adc.x1) * (scr.x2-scr.x1) / (adc.x2-adc.x1) + (scr.x1-1)
+@@ -428,8 +435,15 @@
+                 // if mic input was already started, this will keep it alive
+                 // after a certain time of no mic sampling, it will be stopped
+                 NDS.Mic.Start(Mic_NDS);
++                // the microphone advances with the sound samples: with batched sound
++                // events (MELONDS_SPU_BATCH) the ones due by now are made first (the
++                // sound itself comes out the same either way), and between two sound
++                // samples (1024 cycles, 1.45 microphone samples) the read takes the
++                // sample of this very moment, so a game reading at the microphone's
++                // own 47.6 kHz gets every sample once, none twice
++                NDS.SPU.CatchUp();
+ 
+-                u16 sample = (u16)NDS.Mic.ReadSample();
++                u16 sample = (u16)NDS.Mic.ReadSampleAt(NDS.SPU.SinceLastSample(NDS.ARM7Timestamp));
+ 
+                 // make it unsigned 12-bit
+                 sample ^= 0x8000;
+--- a/src/SPI.h
++++ b/src/SPI.h
+@@ -121,6 +121,9 @@
+     virtual void DoSavestate(Savestate* file) override;
+ 
+     virtual void SetTouchCoords(u16 x, u16 y);
++    // melonds-nano: the point SetTouchCoords was last given (y 0xFFF: released), so a frame's
++    // touch can be recorded and given again
++    void GetTouchCoords(u16& x, u16& y) const;
+ 
+     virtual void Write(u8 val) override;
+ 
+--- a/src/Savestate.cpp
++++ b/src/Savestate.cpp
+@@ -191,38 +191,7 @@
+     }
+ }
+ 
+-void Savestate::VarBool(bool* var)
+-{
+-    if (Saving)
+-    {
+-        u8 val = (u8)*var;
+-        Var8(&val);
+-    }
+-    else
+-    {
+-        u8 val;
+-        Var8(&val);
+-        *var = val != 0;
+-    }
+-}
+-
+-void Savestate::Bool32(bool* var)
+-{
+-    // for compatibility
+-    if (Saving)
+-    {
+-        u32 val = *var;
+-        Var32(&val);
+-    }
+-    else
+-    {
+-        u32 val;
+-        Var32(&val);
+-        *var = val != 0;
+-    }
+-}
+-
+-void Savestate::VarArray(void* data, u32 len)
++void Savestate::VarArrayChecked(void* data, u32 len)
+ {
+     if (Error || finished) return;
+ 
+--- a/src/Savestate.h
++++ b/src/Savestate.h
+@@ -25,7 +25,7 @@
+ #include "types.h"
+ 
+ #define SAVESTATE_MAJOR 14
+-#define SAVESTATE_MINOR 0
++#define SAVESTATE_MINOR 1
+ 
+ // bitmask for the savestate config word
+ enum
+@@ -53,30 +53,85 @@
+ 
+     void Section(const char* magic);
+ 
+-    void Var8(u8* var)
++    [[gnu::always_inline]] void Var8(u8* var)
+     {
+         VarArray(var, sizeof(*var));
+     }
+ 
+-    void Var16(u16* var)
++    [[gnu::always_inline]] void Var16(u16* var)
+     {
+         VarArray(var, sizeof(*var));
+     }
+ 
+-    void Var32(u32* var)
++    [[gnu::always_inline]] void Var32(u32* var)
+     {
+         VarArray(var, sizeof(*var));
+     }
+ 
+-    void Var64(u64* var)
++    [[gnu::always_inline]] void Var64(u64* var)
+     {
+         VarArray(var, sizeof(*var));
+     }
+ 
+-    void VarBool(bool* var);
+-    void Bool32(bool* var); // backwards compatibility (TODO remove)
+-
+-    void VarArray(void* data, u32 len);
++    // A block of a save that the caller copies in itself later (room is left for
++    // it in the buffer): only when the caller asked for it with AllowDeferred, and
++    // one block per save. Otherwise, or when the buffer has no room, it is saved
++    // like VarArray, so the bytes of the state are the same either way.
++    struct DeferredBlock
++    {
++        u32 Offset = 0;
++        const u8* Source = nullptr;
++        u32 Length = 0;
++    };
++    bool AllowDeferred = false;
++    // a save that leaves the renderer as it is (no reset after the save: the
++    // console state is unchanged by a save, so are the renderer's caches)
++    bool KeepRenderer = false;
++    DeferredBlock Deferred;
++    void DeferArray(const void* data, u32 len)
++    {
++        if (AllowDeferred && !Deferred.Source && Saving && !Error && !finished
++            && len <= buffer_length - buffer_offset)
++        {
++            Deferred.Offset = buffer_offset;
++            Deferred.Source = static_cast<const u8*>(data);
++            Deferred.Length = len;
++            buffer_offset += len;
++            return;
++        }
++        VarArray(const_cast<void*>(data), len);
++    }
++
++    // (these and VarArray are forced inline: the build profile has no saves in it,
++    // so the compiler would otherwise keep them as calls)
++    [[gnu::always_inline]] void VarBool(bool* var)
++    {
++        u8 val = Saving ? (u8)*var : 0;
++        Var8(&val);
++        if (!Saving)
++            *var = val != 0;
++    }
++    [[gnu::always_inline]] void Bool32(bool* var) // backwards compatibility (TODO remove)
++    {
++        u32 val = Saving ? (u32)*var : 0;
++        Var32(&val);
++        if (!Saving)
++            *var = val != 0;
++    }
++
++    [[gnu::always_inline]] void VarArray(void* data, u32 len)
++    {
++        // a save with room left is a plain copy, kept inline: a state holds some
++        // 200,000 small fields (the vertex and polygon RAM of the 3D engine), and
++        // the call with its checks cost more than the copy
++        if (Saving && !Error && !finished && len <= buffer_length - buffer_offset)
++        {
++            memcpy(buffer + buffer_offset, data, len);
++            buffer_offset += len;
++            return;
++        }
++        VarArrayChecked(data, len);
++    }
+ 
+     void Finish();
+ 
+@@ -115,6 +170,7 @@
+     }
+ 
+ private:
++    void VarArrayChecked(void* data, u32 len);
+     static constexpr u32 NO_SECTION = 0xffffffff;
+     void CloseCurrentSection();
+     bool Resize(u32 new_length);

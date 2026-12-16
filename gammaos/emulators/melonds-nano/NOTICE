@@ -1,0 +1,24 @@
+melonds-nano (GammaOS Next)
+===========================
+
+melonds-nano is melonDS with the GammaOS Vulkan renderer and DRM/KMS frontend, licensed
+under the GNU General Public License, version 3 or later (see LICENSE).
+
+
+RetroAchievements integration (rcheevos / rc_client)
+====================================================
+
+The RetroAchievements support in melonds-nano is built on rcheevos (the rc_client library)
+from RetroAchievements.org, kept in the shared GammaOS code at common/rcheevos
+(its own licence file is common/rcheevos/LICENSE) and compiled into the melonds-nano executable.
+rcheevos is used, unmodified, under the MIT License, kept verbatim in LICENSE.rcheevos.
+The MIT License is compatible with the GPLv3 that covers melonds-nano as a whole.
+
+
+ENet
+====
+
+Netplay (local wireless play between consoles) speaks through ENet 1.3.18, kept at
+frontend/enet and compiled into the melonds-nano executable. ENet is used, unmodified,
+under the MIT License, kept verbatim in frontend/enet/LICENSE.
+The MIT License is compatible with the GPLv3 that covers melonds-nano as a whole.
