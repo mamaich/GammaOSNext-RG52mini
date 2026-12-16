@@ -7448,7 +7448,7 @@
          surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
          update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
                                       sampler.Handle());
-@@ -815,35 +2404,622 @@
+@@ -815,35 +2404,637 @@
  }
  
  void RasterizerVulkan::FlushAll() {
@@ -7554,9 +7554,10 @@
 +                     lfb.address_left2, lfb.address_right1, lfb.address_right2, static_cast<u32>(lfb.active_fb));
 +        }
 +    }
++    // RG52 Mini: per game (GammaGameProp), and on by default for the games that need it.
 +    static const bool stereo_skip = [] {
 +        char v[PROP_VALUE_MAX] = {};
-+        __system_property_get("persist.gammaos.azahar_nano.stereo_skip", v);
++        GammaGameProp::GetOrTitleDefault("stereo_skip", v);
 +        return v[0] == '1';
 +    }();
 +    if (stereo_skip) {
@@ -7586,6 +7587,8 @@
 +            stereo_right_rt = t_in;
 +            stereo_right_w = config.input_width.Value();
 +            stereo_right_h = config.input_height.Value();
++            stereo_right_size =
++                stereo_right_w * stereo_right_h * Pica::BytesPerPixel(config.input_format);
 +            GammaStats::Add(GammaStats::TransfersBlocked);
 +            return false; // the right eye image is never displayed
 +        }
@@ -8054,6 +8057,18 @@
  }
  
  bool RasterizerVulkan::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
++    // RG52 Mini (from the dArkOS port's patch 013): stereo_skip leaves the right eye target's
++    // draws out, so a copy out of it copies an image nobody sees. Castlevania: Lords of Shadow -
++    // Mirror of Fate copies each eye's image into one texture for its post-processing; the right
++    // eye's copy (its source only the clear) went to the CPU, which first downloaded the left
++    // eye's copy from the GPU (a wait) and had it uploaded again, three times a frame.
++    if (stereo_right_rt != 0) {
++        const PAddr in = config.GetPhysicalInputAddress();
++        if (in >= stereo_right_rt && in < stereo_right_rt + stereo_right_size) {
++            GammaStats::Add(GammaStats::TransfersBlocked);
++            return true;
++        }
++    }
 +    if (GammaDump::d.active) {
 +        GammaDump::Note(fmt::format("texture copy {:08X} ({}x{}) -> {:08X} ({}x{})",
 +                                    config.GetPhysicalInputAddress(), config.input_width.Value(),
@@ -8071,7 +8086,7 @@
      return res_cache.AccelerateFill(config);
  }
  
-@@ -853,6 +3029,7 @@
+@@ -853,6 +3044,7 @@
      if (framebuffer_addr == 0) [[unlikely]] {
          return false;
      }
@@ -8079,7 +8094,7 @@
  
      VideoCore::SurfaceParams src_params;
      src_params.addr = framebuffer_addr;
-@@ -879,6 +3056,49 @@
+@@ -879,6 +3071,49 @@
          (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
  
      screen_info.image_view = src_surface.ImageView();
@@ -8129,7 +8144,7 @@
  
      return true;
  }
-@@ -932,11 +3152,47 @@
+@@ -932,11 +3167,47 @@
          u32 index = std::countr_zero(pica.lighting.lut_dirty);
          pica.lighting.lut_dirty &= ~(1 << index);
  
@@ -8178,7 +8193,7 @@
          fs_data.lighting_lut_offset[index / 4][index % 4] =
              static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
          fs_data_dirty = true;
-@@ -958,6 +3214,76 @@
+@@ -958,6 +3229,76 @@
      texture_lf_buffer.Commit(static_cast<u32>(bytes_used));
  }
  
@@ -8255,7 +8270,7 @@
  void RasterizerVulkan::SyncAndUploadLUTs() {
      const auto& proctex = pica.proctex;
      constexpr std::size_t max_size =
-@@ -1060,9 +3386,30 @@
+@@ -1060,9 +3401,30 @@
      }
  
      if (sync_vs_pica || invalidate) {
@@ -8289,7 +8304,7 @@
          pipeline_cache.UpdateRange(0, offset + used_bytes);
          pica.vs_setup.uniforms_dirty = false;
          used_bytes += uniform_size_aligned_vs_pica;
-@@ -1076,6 +3423,8 @@
+@@ -1076,6 +3438,8 @@
  }
  
  void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
@@ -8461,7 +8476,7 @@
  
      /// Setup the fixed attribute emulation in vulkan
      void SetupFixedAttribs();
-@@ -121,6 +220,141 @@
+@@ -121,6 +220,142 @@
      RenderManager& renderpass_cache;
      DescriptorUpdateQueue& update_queue;
      PipelineCache pipeline_cache;
@@ -8528,6 +8543,7 @@
 +    PAddr stereo_right_rt = 0;      // GammaOS: right eye target of interleaved stereo games
 +    PAddr last_left_src = 0;
 +    u32 stereo_right_w = 0, stereo_right_h = 0; // size of the right eye target        // GammaOS: last surface transferred to a left framebuffer
++    u32 stereo_right_size = 0;      // RG52 Mini: its bytes, for the texture copies out of it
 +    bool eye_draws_after_left = false;
 +
 +public:
@@ -8603,7 +8619,7 @@
      TextureRuntime runtime;
      RasterizerCache res_cache;
  
-@@ -132,12 +366,37 @@
+@@ -132,12 +367,37 @@
      PipelineInfo pipeline_info{};
  
      StreamBuffer stream_buffer;     ///< Vertex+Index buffer
@@ -10680,7 +10696,7 @@
      }
 --- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
 +++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
-@@ -2,7 +2,15 @@
+@@ -2,8 +2,17 @@
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
  
@@ -10694,9 +10710,11 @@
 +#include "video_core/renderer_vulkan/vk_gammaos_stats.h"
 +#include "video_core/renderer_vulkan/vk_gammaos_gpu_timer.h"
  
++#include <cstdlib>
  #include <limits>
  #include <span>
-@@ -163,11 +171,128 @@
+ #include <string>
+@@ -163,11 +172,138 @@
      };
  }
  
@@ -10712,6 +10730,16 @@
 +// surface, so the ring keeps 32 MiB when they are on.
 +u64 UploadBufferSize() {
 +    static const u64 size = [] {
++        // RG52 Mini: persist.gammaos.azahar_nano.upload_mb (16..512) overrides it, read once
++        char v[PROP_VALUE_MAX] = {};
++        if (__system_property_get("persist.gammaos.azahar_nano.upload_mb", v) > 0) {
++            const long mb = std::strtol(v, nullptr, 10);
++            if (mb >= 16 && mb <= 512) {
++                LOG_INFO(Render_Vulkan, "upload ring {} MiB (upload_mb)", mb);
++                return static_cast<u64>(mb) * 1_MiB;
++            }
++            LOG_WARNING(Render_Vulkan, "upload_mb={} is out of range 16..512", v);
++        }
 +        const u64 ram = Common::GammaOS::PhysicalRamMiB();
 +        if (ram != 0 && ram < 1536) {
 +            return Settings::values.custom_textures.GetValue()
@@ -10827,7 +10855,7 @@
  void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::Format format,
                      vk::SampleCountFlagBits samples, vk::ImageUsageFlags usage,
                      vk::ImageCreateFlags flags, vk::ImageAspectFlags aspect, bool need_format_list,
-@@ -185,6 +310,25 @@
+@@ -185,6 +321,25 @@
      this->levels = levels;
      this->layers = is_cube_map ? 6 : 1;
  
@@ -10853,7 +10881,7 @@
      const std::array format_list = {
          vk::Format::eR8G8B8A8Unorm,
          vk::Format::eR32Uint,
-@@ -226,6 +370,7 @@
+@@ -226,6 +381,7 @@
      }
  
      image = vk::Image{unsafe_image};
@@ -10861,7 +10889,7 @@
  
      const vk::ImageViewCreateInfo view_info = {
          .image = image,
-@@ -251,8 +396,46 @@
+@@ -251,8 +407,46 @@
      }
  }
  
@@ -10908,7 +10936,7 @@
  
      // Image views
      if (auto view = image_views[ViewType::Sample]) {
-@@ -291,15 +474,44 @@
+@@ -291,15 +485,44 @@
                                 u32 num_swapchain_images_)
      : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
        blit_helper{instance, scheduler, renderpass_cache, update_queue},
@@ -10957,7 +10985,7 @@
  
  VideoCore::StagingData TextureRuntime::FindStaging(u32 size, bool upload) {
      StreamBuffer& buffer = upload ? upload_buffer : download_buffer;
-@@ -322,12 +534,58 @@
+@@ -322,12 +545,58 @@
      return scheduler.GetMasterSemaphore()->KnownGpuTick();
  }
  
@@ -11016,7 +11044,7 @@
      const PixelFormat src_format = source.pixel_format;
      const PixelFormat dst_format = dest.pixel_format;
      ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
-@@ -349,7 +607,14 @@
+@@ -349,7 +618,14 @@
  }
  
  bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
@@ -11031,7 +11059,7 @@
  
      const RecordParams params = {
          .aspect = surface.Aspect(),
-@@ -361,7 +626,8 @@
+@@ -361,7 +637,8 @@
      // MSAA images should always use a render-pass to clear both the MSAA texture and the regular
      // texture at the same time
  
@@ -11041,7 +11069,7 @@
          scheduler.Record([params, clear](vk::CommandBuffer cmdbuf) {
              const vk::ImageSubresourceRange range = {
                  .aspectMask = params.aspect,
-@@ -413,12 +679,25 @@
+@@ -413,12 +690,25 @@
          return true;
      }
  
@@ -11069,7 +11097,7 @@
      const bool is_color = surface.type != VideoCore::SurfaceType::Depth &&
                            surface.type != VideoCore::SurfaceType::DepthStencil;
  
-@@ -438,7 +717,7 @@
+@@ -438,7 +728,7 @@
      const vk::Framebuffer framebuffer =
          surface.Framebuffer((surface.GetSampleCount() > 1) ? Type::MultiSampled : Type::Current);
  
@@ -11078,7 +11106,7 @@
          const vk::AccessFlags access_flag =
              is_color ? vk::AccessFlagBits::eColorAttachmentRead |
                             vk::AccessFlagBits::eColorAttachmentWrite
-@@ -502,12 +781,37 @@
+@@ -502,12 +792,37 @@
  
          cmdbuf.pipelineBarrier(pipeline_flags, params.pipeline_flags,
                                 vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
@@ -11116,7 +11144,7 @@
  
      const RecordParams params = {
          .aspect = source.Aspect(),
-@@ -609,6 +913,23 @@
+@@ -609,6 +924,23 @@
  
  bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                    const VideoCore::TextureBlit& blit) {
@@ -11140,7 +11168,7 @@
      const bool is_depth_stencil = source.type == VideoCore::SurfaceType::DepthStencil;
      const auto& depth_traits = instance.GetTraits(source.pixel_format);
      if (is_depth_stencil && !depth_traits.blit_support) {
-@@ -616,6 +937,14 @@
+@@ -616,6 +948,14 @@
      }
  
      renderpass_cache.EndRendering();
@@ -11155,7 +11183,7 @@
  
      // Must resolve images first
      // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
-@@ -626,9 +955,18 @@
+@@ -626,9 +966,18 @@
          blit_helper.ResolveTexture(dest);
      }
  
@@ -11175,7 +11203,7 @@
          .pipeline_flags = source.PipelineStageFlags() | dest.PipelineStageFlags(),
          .src_access = source.AccessFlags(),
          .dst_access = dest.AccessFlags(),
-@@ -727,12 +1065,14 @@
+@@ -727,12 +1076,14 @@
  }
  
  void TextureRuntime::GenerateMipmaps(Surface& surface) {
@@ -11190,7 +11218,7 @@
  
      auto [width, height] = surface.RealExtent();
      const u32 levels = surface.levels;
-@@ -780,60 +1120,47 @@
+@@ -780,60 +1131,53 @@
          is_mutable = true;
      }
  
@@ -11254,6 +11282,12 @@
 +        CreateImage(handles[Type::Scaled], GetScaledWidth(), GetScaledHeight(), true);
          raw_images.emplace_back(handles[Type::Scaled].image);
      }
++    if (!storage_capable) {
++        // GammaOS: traits.usage already carries eStorage for RGBA8 (Instance::DetermineTraits),
++        // so the deferred path has to take it out, or libmali gives the target no AFBC. Every
++        // storage view comes after EnsureStorage, which recreates the image with eStorage.
++        usage &= ~vk::ImageUsageFlagBits::eStorage;
++    }
  
      // Upscaled+MSAA image
      if (sample_count > 1) {
@@ -11274,7 +11308,7 @@
      scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
          std::array<vk::ImageMemoryBarrier, 4> barriers;
          MakeInitBarriers(aspect, raw_images, barriers);
-@@ -870,7 +1197,7 @@
+@@ -870,7 +1214,7 @@
                                 false, debug_name);
      raw_images.emplace_back(handles[Type::Base].image);
  
@@ -11283,7 +11317,7 @@
          handles[Type::Scaled].Create(mat->width, mat->height, levels, texture_type,
                                       vk::Format::eR8G8B8A8Unorm, vk::SampleCountFlagBits::e1,
                                       traits.usage, flags, traits.aspect, false, debug_name);
-@@ -880,7 +1207,7 @@
+@@ -880,7 +1224,7 @@
          handles[Type::MultiSampled].Create(
              GetScaledWidth(), GetScaledHeight(), levels, texture_type, format,
              vk::SampleCountFlagBits(sample_count), traits.usage, flags, traits.aspect, false,
@@ -11292,7 +11326,7 @@
          raw_images.emplace_back(handles[Type::MultiSampled].image);
      }
      if (has_normal) {
-@@ -890,9 +1217,10 @@
+@@ -890,9 +1234,10 @@
          raw_images.emplace_back(handles[Type::Custom].image);
      }
  
@@ -11304,7 +11338,7 @@
      scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
          std::array<vk::ImageMemoryBarrier, 4> barriers;
          MakeInitBarriers(aspect, raw_images, barriers);
-@@ -906,9 +1234,49 @@
+@@ -906,9 +1251,49 @@
      material = mat;
  }
  
@@ -11354,7 +11388,7 @@
  
      const RecordParams params = {
          .aspect = Aspect(),
-@@ -979,17 +1347,21 @@
+@@ -979,17 +1364,21 @@
  
      runtime.upload_buffer.Commit(staging.size);
  
@@ -11380,7 +11414,7 @@
              BlitScale(blit, true);
          }
      }
-@@ -1003,6 +1375,12 @@
+@@ -1003,6 +1392,12 @@
  
      const auto upload = [&](Type type, VideoCore::CustomTexture* texture) {
          const u32 custom_size = static_cast<u32>(texture->data.size());
@@ -11393,7 +11427,7 @@
          const RecordParams params = {
              .aspect = vk::ImageAspectFlagBits::eColor,
              .pipeline_flags = PipelineStageFlags(),
-@@ -1070,23 +1448,26 @@
+@@ -1070,23 +1465,26 @@
  
  void Surface::Download(const VideoCore::BufferTextureCopy& download,
                         const VideoCore::StagingData& staging) {
@@ -11422,7 +11456,7 @@
              .dst_rect = download.texture_rect,
          };
  
-@@ -1154,63 +1535,91 @@
+@@ -1154,63 +1552,91 @@
          });
  }
  
@@ -11563,7 +11597,7 @@
                            aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
              std::array<vk::ImageMemoryBarrier, 1> barriers;
              MakeInitBarriers(aspect, 1, raw_images, barriers);
-@@ -1219,6 +1628,34 @@
+@@ -1219,6 +1645,34 @@
                                     vk::DependencyFlagBits::eByRegion, {}, {}, barriers);
          });
      }
@@ -11598,7 +11632,7 @@
  }
  
  u32 Surface::GetInternalBytesPerPixel() const {
-@@ -1271,7 +1708,12 @@
+@@ -1271,7 +1725,12 @@
          copy_layout = vk::ImageLayout::eUndefined;
      }
  
@@ -11611,7 +11645,7 @@
  
      const RecordParams params = {
          .aspect = Aspect(),
-@@ -1362,6 +1804,115 @@
+@@ -1362,6 +1821,115 @@
      return copy_handle.image_views[ViewType::Sample];
  }
  
@@ -11727,7 +11761,7 @@
  vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
      auto& handle = handles[type == Type::Current ? current : type];
      if (auto image_view = handle.image_views[view_type]) {
-@@ -1434,18 +1985,37 @@
+@@ -1434,18 +2002,37 @@
      return handle.framebuffer;
  }
  
@@ -11770,7 +11804,7 @@
          const std::array source_offsets = {
              vk::Offset3D{static_cast<s32>(blit.src_rect.left),
                           static_cast<s32>(blit.src_rect.bottom), 0},
-@@ -1540,8 +2110,8 @@
+@@ -1540,8 +2127,8 @@
  
  Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferParams& params,
                           Surface* color, Surface* depth)
@@ -11781,7 +11815,7 @@
        sample_count{color ? color->sample_count : (depth ? depth->sample_count : u8(1u))} {
      auto& renderpass_cache = runtime.GetRenderpassCache();
      if (shadow_rendering && !color) {
-@@ -1612,7 +2182,16 @@
+@@ -1612,7 +2199,16 @@
  }
  
  Framebuffer::~Framebuffer() {
@@ -11799,7 +11833,7 @@
          instance.GetDevice().destroyFramebuffer(framebuffer);
      }
  }
-@@ -1644,7 +2223,22 @@
+@@ -1644,7 +2240,22 @@
      // are only recommended (not enforced) to follow the mag/min filter in such cases.
      // Adreno drivers are an example of this, as they force linear filtering when using
      // anisotropic filtering.

@@ -442,14 +442,25 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
     LoadConfig();
 
     SCOPE_EXIT({ s_session_api = -1; });
+
+    // RG52 Mini: a single panel (no secondary surface) gets no secondary window. One built
+    // around a null surface made the Vulkan renderer create a present window for it and abort
+    // ("Presentation not supported on this platform"); every user of secondary_window checks
+    // it for null, and both screens then go to the primary window's layout.
+    const bool has_secondary = s_secondary_surface != nullptr;
+    if (!has_secondary) {
+        LOG_INFO(Frontend, "no secondary surface: one window, both screens in its layout");
+    }
     const auto graphics_api = Settings::GetWorkingGraphicsAPI();
     switch (graphics_api) {
 #ifdef ENABLE_OPENGL
     case Settings::GraphicsAPI::OpenGL: {
         window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_surface, false);
         EGLContext* shared_context = window->GetEGLContext();
-        secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_secondary_surface,
-                                                                      true, shared_context);
+        if (has_secondary) {
+            secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(
+                system, s_secondary_surface, true, shared_context);
+        }
         s_session_api = static_cast<int>(Settings::GraphicsAPI::OpenGL);
         break;
     }
@@ -457,8 +468,10 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
 #ifdef ENABLE_VULKAN
     case Settings::GraphicsAPI::Vulkan:
         window = std::make_unique<EmuWindow_Android_Vulkan>(s_surface, vulkan_library, false);
-        secondary_window =
-            std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface, vulkan_library, true);
+        if (has_secondary) {
+            secondary_window = std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface,
+                                                                          vulkan_library, true);
+        }
         s_session_api = static_cast<int>(Settings::GraphicsAPI::Vulkan);
         break;
 #endif
@@ -466,13 +479,17 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
         LOG_CRITICAL(Frontend, "Unsupported graphics API {}, using the default", graphics_api);
 #ifdef ENABLE_VULKAN
         window = std::make_unique<EmuWindow_Android_Vulkan>(s_surface, vulkan_library, false);
-        secondary_window =
-            std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface, vulkan_library, true);
+        if (has_secondary) {
+            secondary_window = std::make_unique<EmuWindow_Android_Vulkan>(s_secondary_surface,
+                                                                          vulkan_library, true);
+        }
         s_session_api = static_cast<int>(Settings::GraphicsAPI::Vulkan);
 #else
         window = std::make_unique<EmuWindow_Android_OpenGL>(system, s_surface, false);
-        secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(
-            system, s_secondary_surface, true, window->GetEGLContext());
+        if (has_secondary) {
+            secondary_window = std::make_unique<EmuWindow_Android_OpenGL>(
+                system, s_secondary_surface, true, window->GetEGLContext());
+        }
         s_session_api = static_cast<int>(Settings::GraphicsAPI::OpenGL);
 #endif
         break;
@@ -791,6 +808,20 @@ void azn_set_user_folder(const char* dir) {
         FileUtil::UpdateUserPath(path, full);
     }
     __android_log_print(ANDROID_LOG_INFO, AZN_TAG, "user folder %s", dir);
+}
+
+// RG52 Mini: the cheats folder on its own (ROMs/cheats/3ds/azahar, shared with dArkOS's
+// RetroArch Azahar core on a dual-boot card); azn_set_user_folder points it at
+// <user folder>/cheats, so this comes after it. Same '!' rule for an absolute path.
+void azn_set_cheats_folder(const char* dir) {
+    if (!dir || !*dir) return;
+    std::string full = std::string(dir);
+    while (full.size() > 1 && full.back() == '/') full.pop_back();
+    full += "/";
+    if (full[0] == '/') full = "!" + full;
+    FileUtil::CreateFullPath(full);
+    FileUtil::UpdateUserPath(FileUtil::UserPath::CheatsDir, full);
+    __android_log_print(ANDROID_LOG_INFO, AZN_TAG, "cheats folder %s", dir);
 }
 
 void azn_set_present_mode(int vsync, int swapchain_extra_images) {

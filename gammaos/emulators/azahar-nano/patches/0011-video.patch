@@ -2046,7 +2046,7 @@
  
  constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                          ErrorSummary::InvalidArgument,
-@@ -143,23 +1967,531 @@
+@@ -143,23 +1967,532 @@
  }
  
  void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
@@ -2447,9 +2447,10 @@
 +    }
 +    // persist.gammaos.azahar_nano.async_gpu_flush_lag=N: CacheFlush lets N jobs stay in flight
 +    // instead of waiting for the whole queue (0 = wait for everything, the safe default).
++    // RG52 Mini: per game (GammaGameProp), and set by default for the games that need it.
 +    static const int flush_lag = [] {
 +        char v[PROP_VALUE_MAX] = {};
-+        __system_property_get("persist.gammaos.azahar_nano.async_gpu_flush_lag", v);
++        GammaGameProp::GetOrTitleDefault("async_gpu_flush_lag", v);
 +        // (default 4: a cache flush that waited for the whole queue made the emulation thread
 +        // and the GPU worker take turns, twelve times a frame in the Pokemon demo on the RG DS:
 +        // 40 ms a frame where 33.4 was due; with four jobs left in flight 33.8)
@@ -2580,7 +2581,7 @@
      using Service::GSP::CommandId;
      auto& regs = impl->pica.regs;
      Result result = ResultSuccess;
-@@ -174,7 +2506,8 @@
+@@ -174,7 +2507,8 @@
  
          // TODO(Subv): These memory accesses should not go through the application's memory mapping.
          // They should go through the GSP module's memory mapping.
@@ -2590,7 +2591,7 @@
          impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                 command.dma_request.source_address, command.dma_request.size);
  
-@@ -303,6 +2636,814 @@
+@@ -303,6 +2637,814 @@
  }
  
  void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
@@ -3405,7 +3406,7 @@
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -334,6 +3475,15 @@
+@@ -334,6 +3476,15 @@
      framebuffer.stride = info.stride;
      framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
      framebuffer.active_fb = info.shown_fb & 0xFF;
@@ -3421,7 +3422,7 @@
  
      // Notify debugger about the buffer swap.
      if (impl->debug_context) {
-@@ -341,46 +3491,184 @@
+@@ -341,46 +3492,184 @@
      }
  
      if (screen_id == 0) {
@@ -3615,7 +3616,7 @@
          impl->pica.regs_lcd[index] = data;
          break;
      }
-@@ -389,8 +3677,10 @@
+@@ -389,8 +3678,10 @@
          const u32 offset = addr - VADDR_GPU;
          const u32 index = offset / sizeof(u32);
  
@@ -3628,7 +3629,7 @@
          impl->pica.regs.reg_array[index] = data;
  
          // Handle registers that trigger GPU actions
-@@ -405,10 +3695,18 @@
+@@ -405,10 +3696,18 @@
              MemoryTransfer();
              break;
          case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
@@ -3649,7 +3650,7 @@
              break;
          default:
              break;
-@@ -416,7 +3714,8 @@
+@@ -416,7 +3715,8 @@
          break;
      }
      default:
@@ -3659,7 +3660,7 @@
      }
  }
  
-@@ -443,6 +3742,7 @@
+@@ -443,6 +3743,7 @@
  #endif
  
  void GPU::ApplyPerProgramSettings(u64 program_ID) {
@@ -3667,7 +3668,7 @@
      auto hack = Common::Hacks::hack_manager.GetHack(
          Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
      bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
-@@ -459,6 +3759,20 @@
+@@ -459,6 +3760,20 @@
              break;
          }
      }
@@ -3688,7 +3689,7 @@
      impl->rasterizer->SetAccurateMul(use_accurate_mul);
  }
  
-@@ -473,21 +3787,32 @@
+@@ -473,21 +3788,32 @@
  
      // Forward command list processing to the PICA core.
      const PAddr addr = config.GetPhysicalAddress(index);
@@ -3732,7 +3733,7 @@
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,10 +3821,50 @@
+@@ -496,10 +3822,50 @@
      if (!config.trigger) {
          return;
      }
@@ -3786,7 +3787,7 @@
      }
  
      // Treat fill as texture transfer from VRAM
-@@ -516,11 +3881,6 @@
+@@ -516,11 +3882,6 @@
              impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
          }
      }
@@ -3798,7 +3799,7 @@
  }
  
  void GPU::MemoryTransfer() {
-@@ -529,7 +3889,45 @@
+@@ -529,7 +3890,45 @@
      if (!config.trigger.Value()) {
          return;
      }
@@ -3844,7 +3845,7 @@
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +3936,76 @@
+@@ -538,8 +3937,76 @@
      }
  
      u64 delay{};
@@ -3922,7 +3923,7 @@
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -548,34 +4014,232 @@
+@@ -548,34 +4015,232 @@
              config.texture_copy.size);
      } else {
          if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
@@ -4159,7 +4160,7 @@
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +4247,9 @@
+@@ -583,6 +4248,9 @@
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -4169,7 +4170,7 @@
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +4270,9 @@
+@@ -603,9 +4271,9 @@
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -4181,7 +4182,7 @@
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +4282,7 @@
+@@ -615,6 +4283,7 @@
  }
  
  void GPU::ReleaseRenderer() {
@@ -4189,7 +4190,7 @@
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +4292,11 @@
+@@ -624,7 +4293,11 @@
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {
@@ -8105,7 +8106,7 @@
  } // namespace VideoCore
 --- a/src/video_core/right_eye_disabler.cpp
 +++ b/src/video_core/right_eye_disabler.cpp
-@@ -2,13 +2,30 @@
+@@ -2,13 +2,47 @@
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
  
@@ -8115,10 +8116,27 @@
  #include "right_eye_disabler.h"
  #include "video_core/gpu.h"
  #include "video_core/gpu_impl.h"
++#include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
 +#include "video_core/renderer_vulkan/vk_gammaos_stats.h"
  
  namespace VideoCore {
 -bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size) {
++// RG52 Mini: on the Mali-G52 the right eye of Castlevania: Mirror of Fate costs more than the
++// left: rendering it, as the target rule below does, takes the intro from 18 fps to 7.5, and
++// eye_lists=1 only cuts its last lists (7.5 as well). The timing rule cuts the bulk of it; the
++// bright frames in its intro are the game's own flash (a 7-frame fade, there with both eyes
++// rendered too). eye_rule=timing (the game's default in kTitleDefaults) keeps that rule; any
++// other value, frame for one, runs the target rule. Read once per session, at the first
++// command list of the title.
++bool RightEyeDisabler::TimingRule() {
++    static const bool timing = [] {
++        char v[PROP_VALUE_MAX] = {};
++        GammaGameProp::GetOrTitleDefault("eye_rule", v);
++        return std::strcmp(v, "timing") == 0;
++    }();
++    return timing;
++}
++
 +static bool s_eye_log = false;
 +#define EYELOG(...) do { if (s_eye_log) LOG_INFO(HW_GPU, __VA_ARGS__); } while (0)
 +bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size, const u32* words) {
@@ -8137,7 +8155,7 @@
      if (!enabled || !enable_for_frame)
          return true;
  
-@@ -20,14 +37,56 @@
+@@ -20,14 +54,56 @@
      }
      cmd_queue_trigger_happened = true;
  
@@ -8156,7 +8174,7 @@
 +    // full speed to 37 fps at 63 percent (the game then runs 2.6 times the lists per shown
 +    // frame and doubles its texture copies). persist.gammaos.azahar_nano.eye_lists=1 cuts them
 +    // anyway, for experiments.
-+    if (DistinctRightTarget()) {
++    if (!TimingRule() && DistinctRightTarget()) {
 +        static const bool cut_lists = [] {
 +            char v[PROP_VALUE_MAX] = {};
 +            __system_property_get("persist.gammaos.azahar_nano.eye_lists", v);
@@ -8174,7 +8192,7 @@
 +    }
 +    // GammaOS: targets that swap eyes between frames: no list can be told apart, and the timing
 +    // rule would cut a left eye now and then. Render everything; the right transfers are cut.
-+    if (TargetsAlternate()) {
++    if (!TimingRule() && TargetsAlternate()) {
 +        cmd_trigger_blocked = false;
 +        return true;
 +    }
@@ -8197,7 +8215,7 @@
              return false;
          }
      }
-@@ -35,10 +94,98 @@
+@@ -35,10 +111,100 @@
      cmd_trigger_blocked = false;
      return true;
  }
@@ -8282,15 +8300,17 @@
 +    }
 +    // A transfer into the right framebuffer is never shown: cut it whatever the target pattern.
 +    // The lists behind it are only cut when the target is unambiguous (see the trigger rule).
-+    // With distinct eye targets that includes a right framebuffer the registers named a moment ago.
-+    if (size >= 400 && (RightFramebuffer(dst_address) ||
-+                        (DistinctRightTarget() && RecentRightFramebuffer(dst_address)))) {
++    // RG52 Mini: not under eye_rule=timing, which decides the transfers as before. With
++    // distinct eye targets that includes a right framebuffer the registers named a moment ago.
++    if (!TimingRule() && size >= 400 &&
++        (RightFramebuffer(dst_address) ||
++         (DistinctRightTarget() && RecentRightFramebuffer(dst_address)))) {
 +        if (cmd_queue_trigger_happened)
 +            display_tranfer_happened = true;
 +        GS::Add(GS::TransfersBlocked);
 +        return false;
 +    }
-+    if (DistinctRightTarget() || TargetsAlternate()) {
++    if (!TimingRule() && (DistinctRightTarget() || TargetsAlternate())) {
 +        if (cmd_queue_trigger_happened)
 +            display_tranfer_happened = true;
 +        return true;
@@ -8298,7 +8318,7 @@
      if (size >= 400 && !top_screen_blocked) {
          if (top_screen_drawn && src_address == top_screen_buf) {
              top_screen_transfered = true;
-@@ -46,6 +193,7 @@
+@@ -46,6 +212,7 @@
  
          if (src_address == top_screen_buf && cmd_trigger_blocked) {
              top_screen_blocked = true;
@@ -8306,7 +8326,7 @@
              return false;
          }
      }
-@@ -57,8 +205,17 @@
+@@ -57,8 +224,17 @@
  void RightEyeDisabler::ReportEndFrame() {
      if (!enabled)
          return;
@@ -8347,7 +8367,7 @@
  
      void ReportEndFrame();
  
-@@ -33,6 +34,40 @@
+@@ -33,6 +34,43 @@
      bool cmd_trigger_blocked = false;
      PAddr top_screen_buf = 0;
  
@@ -8384,6 +8404,9 @@
 +    bool RecentRightFramebuffer(PAddr dst) const;
 +    bool RightFramebuffer(PAddr dst) const;
 +    bool TitleHasRightEye() const;
++    // RG52 Mini: eye_rule=timing keeps the timing rule alone, without the target learning
++    // above (see right_eye_disabler.cpp).
++    static bool TimingRule();
 +
      bool cmd_queue_trigger_happened = false;
      bool display_tranfer_happened = false;
