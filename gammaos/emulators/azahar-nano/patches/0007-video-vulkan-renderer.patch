@@ -11218,7 +11218,7 @@
  
      auto [width, height] = surface.RealExtent();
      const u32 levels = surface.levels;
-@@ -780,60 +1131,53 @@
+@@ -780,60 +1131,47 @@
          is_mutable = true;
      }
  
@@ -11282,12 +11282,6 @@
 +        CreateImage(handles[Type::Scaled], GetScaledWidth(), GetScaledHeight(), true);
          raw_images.emplace_back(handles[Type::Scaled].image);
      }
-+    if (!storage_capable) {
-+        // GammaOS: traits.usage already carries eStorage for RGBA8 (Instance::DetermineTraits),
-+        // so the deferred path has to take it out, or libmali gives the target no AFBC. Every
-+        // storage view comes after EnsureStorage, which recreates the image with eStorage.
-+        usage &= ~vk::ImageUsageFlagBits::eStorage;
-+    }
  
      // Upscaled+MSAA image
      if (sample_count > 1) {
@@ -11308,7 +11302,7 @@
      scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
          std::array<vk::ImageMemoryBarrier, 4> barriers;
          MakeInitBarriers(aspect, raw_images, barriers);
-@@ -870,7 +1214,7 @@
+@@ -870,7 +1208,7 @@
                                 false, debug_name);
      raw_images.emplace_back(handles[Type::Base].image);
  
@@ -11317,7 +11311,7 @@
          handles[Type::Scaled].Create(mat->width, mat->height, levels, texture_type,
                                       vk::Format::eR8G8B8A8Unorm, vk::SampleCountFlagBits::e1,
                                       traits.usage, flags, traits.aspect, false, debug_name);
-@@ -880,7 +1224,7 @@
+@@ -880,7 +1218,7 @@
          handles[Type::MultiSampled].Create(
              GetScaledWidth(), GetScaledHeight(), levels, texture_type, format,
              vk::SampleCountFlagBits(sample_count), traits.usage, flags, traits.aspect, false,
@@ -11326,7 +11320,7 @@
          raw_images.emplace_back(handles[Type::MultiSampled].image);
      }
      if (has_normal) {
-@@ -890,9 +1234,10 @@
+@@ -890,9 +1228,10 @@
          raw_images.emplace_back(handles[Type::Custom].image);
      }
  
@@ -11338,7 +11332,7 @@
      scheduler.Record([raw_images, aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
          std::array<vk::ImageMemoryBarrier, 4> barriers;
          MakeInitBarriers(aspect, raw_images, barriers);
-@@ -906,9 +1251,49 @@
+@@ -906,9 +1245,56 @@
      material = mat;
  }
  
@@ -11357,6 +11351,13 @@
 +    }
 +    // Ensure color formats have the color attachment bit set for framebuffers
 +    auto usage = traits.usage;
++    if (!storage_capable) {
++        // RG52 Mini (found by the dArkOS port, its patch 029): traits.usage already carries
++        // eStorage for RGBA8 (Instance::DetermineTraits), so an image that is not storage capable
++        // has to have it taken out, or libmali gives the target no AFBC. Every storage view comes
++        // after EnsureStorage, which recreates the image with eStorage.
++        usage &= ~vk::ImageUsageFlagBits::eStorage;
++    }
 +    if ((traits.aspect & vk::ImageAspectFlagBits::eColor) != vk::ImageAspectFlags{}) {
 +        usage |= vk::ImageUsageFlagBits::eColorAttachment;
 +    }
@@ -11388,7 +11389,7 @@
  
      const RecordParams params = {
          .aspect = Aspect(),
-@@ -979,17 +1364,21 @@
+@@ -979,17 +1365,21 @@
  
      runtime.upload_buffer.Commit(staging.size);
  
@@ -11414,7 +11415,7 @@
              BlitScale(blit, true);
          }
      }
-@@ -1003,6 +1392,12 @@
+@@ -1003,6 +1393,12 @@
  
      const auto upload = [&](Type type, VideoCore::CustomTexture* texture) {
          const u32 custom_size = static_cast<u32>(texture->data.size());
@@ -11427,7 +11428,7 @@
          const RecordParams params = {
              .aspect = vk::ImageAspectFlagBits::eColor,
              .pipeline_flags = PipelineStageFlags(),
-@@ -1070,23 +1465,26 @@
+@@ -1070,23 +1466,26 @@
  
  void Surface::Download(const VideoCore::BufferTextureCopy& download,
                         const VideoCore::StagingData& staging) {
@@ -11456,7 +11457,7 @@
              .dst_rect = download.texture_rect,
          };
  
-@@ -1154,63 +1552,91 @@
+@@ -1154,63 +1553,91 @@
          });
  }
  
@@ -11597,7 +11598,7 @@
                            aspect = traits.aspect](vk::CommandBuffer cmdbuf) {
              std::array<vk::ImageMemoryBarrier, 1> barriers;
              MakeInitBarriers(aspect, 1, raw_images, barriers);
-@@ -1219,6 +1645,34 @@
+@@ -1219,6 +1646,34 @@
                                     vk::DependencyFlagBits::eByRegion, {}, {}, barriers);
          });
      }
@@ -11632,7 +11633,7 @@
  }
  
  u32 Surface::GetInternalBytesPerPixel() const {
-@@ -1271,7 +1725,12 @@
+@@ -1271,7 +1726,12 @@
          copy_layout = vk::ImageLayout::eUndefined;
      }
  
@@ -11645,7 +11646,7 @@
  
      const RecordParams params = {
          .aspect = Aspect(),
-@@ -1362,6 +1821,115 @@
+@@ -1362,6 +1822,115 @@
      return copy_handle.image_views[ViewType::Sample];
  }
  
@@ -11761,7 +11762,7 @@
  vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
      auto& handle = handles[type == Type::Current ? current : type];
      if (auto image_view = handle.image_views[view_type]) {
-@@ -1434,18 +2002,37 @@
+@@ -1434,18 +2003,37 @@
      return handle.framebuffer;
  }
  
@@ -11804,7 +11805,7 @@
          const std::array source_offsets = {
              vk::Offset3D{static_cast<s32>(blit.src_rect.left),
                           static_cast<s32>(blit.src_rect.bottom), 0},
-@@ -1540,8 +2127,8 @@
+@@ -1540,8 +2128,8 @@
  
  Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferParams& params,
                           Surface* color, Surface* depth)
@@ -11815,7 +11816,7 @@
        sample_count{color ? color->sample_count : (depth ? depth->sample_count : u8(1u))} {
      auto& renderpass_cache = runtime.GetRenderpassCache();
      if (shadow_rendering && !color) {
-@@ -1612,7 +2199,16 @@
+@@ -1612,7 +2200,16 @@
  }
  
  Framebuffer::~Framebuffer() {
@@ -11833,7 +11834,7 @@
          instance.GetDevice().destroyFramebuffer(framebuffer);
      }
  }
-@@ -1644,7 +2240,22 @@
+@@ -1644,7 +2241,22 @@
      // are only recommended (not enforced) to follow the mag/min filter in such cases.
      // Adreno drivers are an example of this, as they force linear filtering when using
      // anisotropic filtering.
