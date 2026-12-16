@@ -35,7 +35,20 @@ SRC=${1:-}
 [ -f "$SRC/manifest.json" ] || { echo "нет $SRC/manifest.json" >&2; exit 1; }
 
 echo "== устройство"
+# К adb бывают подключены и чужие устройства (ТВ-приставка в той же сети): без выбранного
+# устройства пакет мог уйти не туда. Нужен ANDROID_SERIAL (или единственное устройство) и
+# процессор RK3562.
+if [ -z "${ANDROID_SERIAL:-}" ] && [ "$("$ADB" devices | grep -c -w device)" != 1 ]; then
+    echo "!! к adb подключено не одно устройство: задайте ANDROID_SERIAL" >&2
+    "$ADB" devices -l >&2
+    exit 1
+fi
 "$ADB" wait-for-device
+PLAT=$("$ADB" shell getprop ro.board.platform | tr -d '\r')
+case "$PLAT" in
+    rk3562*) ;;
+    *) echo "!! ro.board.platform=$PLAT: это не RG52 Mini (RK3562), прошивка отменена" >&2; exit 1 ;;
+esac
 "$ADB" shell id | grep -q 'uid=0' || { echo "!! adb shell не root" >&2; exit 1; }
 
 # Свойство, по которому флешер сверяет совместимость пакета. В сборках до
