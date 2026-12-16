@@ -156,7 +156,12 @@ inline bool verdictSaysRegistered(const char* value, const std::string& expected
 
 // True when the home has found this console registered. Cheap enough to call every frame: the
 // properties are read again at most once a second.
+// GammaOS Next for RG52 Mini: the home there checks no license and publishes no verdict (its
+// sources are the last open ones), so no program has a badge to show.
+constexpr bool kNoLicenseCheck = true;
+
 inline bool registered() {
+    if (kNoLicenseCheck) return true;
     static time_t last = 0;
     static bool verdict = true;
     struct timespec now;
