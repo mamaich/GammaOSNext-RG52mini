@@ -476,6 +476,13 @@ void sessionDone() {
     azahar_nano::gpuBusReleaseNow();
     if (gSessionDoneSent.exchange(true)) return;
     property_set(kSessionDoneProp, "1");
+    // RG52 Mini: a session from normal Android (AzaharSf, host=app) has the launcher under
+    // it. Starting the home here brought gammaos-nano up, and with it the boot animation over
+    // Android (the logo on a black screen); the rc starts nothing for such a session either
+    if (gHostApp) {
+        property_set("sys.gammaos.azahar_nano.session", "0");
+        return;
+    }
     // Also do the work of azahar-nano.rc's session_done action: a session started with
     // ctl.start early in boot can end before init enables property triggers, and the
     // home would only come back when the queued trigger fires. Same steps as the rc
