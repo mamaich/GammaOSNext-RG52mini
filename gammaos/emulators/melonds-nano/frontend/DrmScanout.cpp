@@ -249,7 +249,21 @@ int MountDegrees(int port)
     // port 0 is SurfaceFlinger's primary, the others persist.gsf.rot.<port>
     std::string v;
     if (port <= 0)
+    {
         v = GetProp("ro.surface_flinger.primary_display_orientation");
+        // RG52 Mini: the panel is an ORIENTATION_90 install like the Duo Lite's top panel, but
+        // it sits the other way round in the case: the picture came out upside down. The device
+        // says so (ro.gammaos.azahar_nano.top_turn=180, read by azahar-nano for the same panel);
+        // persist.gammaos.melonds_nano.mount_turn overrides it for tests
+        std::string turn = GetProp("persist.gammaos.melonds_nano.mount_turn");
+        if (turn.empty())
+            turn = GetProp("ro.gammaos.azahar_nano.top_turn");
+        if (atoi(turn.c_str()) == 180)
+        {
+            const int base = toDeg(v);
+            return (base + 180) % 360;
+        }
+    }
     else
     {
         v = GetProp("persist.gsf.rot." + std::to_string(port));
@@ -435,6 +449,9 @@ bool DrmScanout::Init(int topIndex, bool allowSmart)
         topIndex = PrimaryIdx;
     TopIdx = (topIndex == 1) ? 1 : 0;
 
+    // (one physical panel: the two logical panels share its CRTC, nothing to keep in step)
+    if (Single)
+        allowSmart = true;
     // a plane per panel: both Cluster (one buffer, panels in step) or, as a
     // fallback that shows the screens out of step, whatever scans linear
     std::vector<uint32_t> claimed;
@@ -670,12 +687,112 @@ bool DrmScanout::FindPanels()
         Panels.push_back(p);
     }
 
+    if (Panels.size() == 1)
+    {
+        // One panel: two logical panels on it (SinglePhysical()). Each is a 4:3 part as tall
+        // as the panel's short side, in the panel's own scan orientation; the planes place
+        // them (SingleRect()).
+        DrmPanel& p0 = Panels[0];
+        Single = true;
+        PhysW = p0.Width;
+        PhysH = p0.Height;
+        const bool quarter = p0.QuarterTurn();
+        const uint32_t uw = quarter ? PhysH : PhysW, uh = quarter ? PhysW : PhysH;   // upright
+        uint32_t lw = std::min(uw, uh * 4 / 3);
+        lw &= ~3u;
+        const uint32_t lh = lw * 3 / 4;
+        p0.Width = quarter ? lh : lw;
+        p0.Height = quarter ? lw : lh;
+        p0.ScanW = p0.Width;
+        p0.ScanH = p0.Height;
+        DrmPanel p1 = p0;
+        p1.Plane = 0;
+        Panels.push_back(p1);
+        const std::string turn = GetProp("persist.gammaos.melonds_nano.single_layout", "0");
+        const std::string shown = GetProp("persist.gammaos.melonds_nano.single_shown", "0");
+        SLayout = atoi(turn.c_str()) == 1 ? 1 : 0;
+        SShown = atoi(shown.c_str()) == 1 ? 1 : 0;
+        PairCheck = false;
+        fprintf(stderr, "drm: one panel %s %ux%u (mount %d): two logical %ux%u panels on it, layout %s, "
+                        "DS %s screen shown\n", p0.ConnName.c_str(), PhysW, PhysH, p0.MountDeg, p0.Width, p0.Height,
+                SLayout.load() ? "side by side" : "one screen", SShown.load() ? "bottom" : "top");
+        return true;
+    }
     if (Panels.size() != 2)
     {
         fprintf(stderr, "drm: found %zu connected panels, need two\n", Panels.size());
         return false;
     }
     return true;
+}
+
+bool DrmScanout::PanelVisible(int i) const
+{
+    if (!Single)
+        return true;
+    if (SLayout.load() == 1)
+        return true;
+    // one screen: the shown DS screen's panel
+    const int want = SShown.load() == 1 ? BottomPanel() : TopPanel();
+    return i == want;
+}
+
+void DrmScanout::SingleRect(int i, uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const
+{
+    const DrmPanel& p = Panels[0];
+    const bool quarter = p.QuarterTurn();
+    const uint32_t uw = quarter ? PhysH : PhysW, uh = quarter ? PhysW : PhysH;   // the panel upright
+    const uint32_t lw = quarter ? p.Height : p.Width, lh = quarter ? p.Width : p.Height;   // a part upright
+    uint32_t rx, ry, rw, rh;    // upright rectangle
+    if (SLayout.load() == 1)
+    {
+        // side by side: half the width each, 4:3, in the middle top to bottom
+        rw = uw / 2;
+        rh = rw * 3 / 4;
+        if (rh > uh)
+        {
+            rh = uh;
+            rw = rh * 4 / 3;
+        }
+        rw &= ~1u;
+        rh &= ~1u;
+        const bool topLeft = SShown.load() == 0;
+        const bool left = (i == TopPanel()) == topLeft;
+        rx = left ? uw / 2 - rw : uw / 2;
+        ry = (uh - rh) / 2;
+    }
+    else
+    {
+        rw = lw;
+        rh = lh;
+        rx = (uw - rw) / 2;
+        ry = (uh - rh) / 2;
+    }
+    // upright to the panel as it scans (the GPU pass turned the picture by the mount; the
+    // picture's top runs along the first column for 90, along the last for 270)
+    switch (p.Quarters())
+    {
+        case 1: x = ry; y = uw - rx - rw; w = rh; h = rw; break;
+        case 2: x = uw - rx - rw; y = uh - ry - rh; w = rw; h = rh; break;
+        case 3: x = uh - ry - rh; y = rx; w = rh; h = rw; break;
+        default: x = rx; y = ry; w = rw; h = rh; break;
+    }
+    if (getenv("MELONDS_NANO_SINGLE_FLIPX"))
+        y = (quarter ? PhysH : PhysW) - y - h;
+}
+
+void DrmScanout::SetSingleLayout(int layout, int shown)
+{
+    std::lock_guard<std::mutex> commitLock(CommitMu);
+    SLayout = layout == 1 ? 1 : 0;
+    SShown = shown == 1 ? 1 : 0;
+    Configured = false;
+    for (DrmPanel& p : Panels)
+        p.CurSrcW = p.CurSrcH = 0;
+    fprintf(stderr, "drm: one panel: layout %s, %s: the next flip places the planes\n",
+            SLayout.load() ? "side by side" : "one screen",
+            SLayout.load() ? (SShown.load() ? "bottom screen on the left" : "top screen on the left")
+                           : (SShown.load() ? "DS bottom screen shown" : "DS top screen shown"));
 }
 
 bool DrmScanout::PickPlane(DrmPanel& p, bool wantCluster, std::vector<uint32_t>& claimed)
@@ -1092,6 +1209,18 @@ int DrmScanout::Commit(const Job& job, bool config, bool test, uint32_t fbForTes
     for (int i = 0; i < (int)Panels.size(); i++)
     {
         DrmPanel& p = Panels[i];
+        // one physical panel: the plane of a screen the layout does not show is off
+        // (configuration) and left alone (flips)
+        const bool hidden = Single && !PanelVisible(i);
+        if (hidden && config)
+        {
+            beginObj(p.Plane);
+            add(p.PFbId, 0);
+            add(p.PCrtcId, 0);
+            endObj();
+        }
+        if (!hidden)
+        {
         beginObj(p.Plane);
         add(p.PFbId, fb);
         if (!config && p.PInFence && job.FenceFd >= 0)
@@ -1108,11 +1237,14 @@ int DrmScanout::Commit(const Job& job, bool config, bool test, uint32_t fbForTes
         }
         if (config)
         {
+            uint32_t cx = 0, cy = 0, cw = p.Width, ch = p.Height;
+            if (Single)
+                SingleRect(i, cx, cy, cw, ch);
             add(p.PCrtcId, p.CrtcId);
-            add(p.PCrtcX, 0);
-            add(p.PCrtcY, 0);
-            add(p.PCrtcW, p.Width);
-            add(p.PCrtcH, p.Height);
+            add(p.PCrtcX, cx);
+            add(p.PCrtcY, cy);
+            add(p.PCrtcW, cw);
+            add(p.PCrtcH, ch);
             add(p.PSrcX, 0);
             add(p.PSrcY, (uint64_t)PanelRow(i) << 16);
             add(p.PSrcW, (uint64_t)srcW << 16);
@@ -1124,7 +1256,10 @@ int DrmScanout::Commit(const Job& job, bool config, bool test, uint32_t fbForTes
             if (p.PRotation) add(p.PRotation, DRM_MODE_ROTATE_0);
         }
         endObj();
-        if (config && (!p.CrtcActive || ForceModeset) && p.PCrtcActive && p.PCrtcModeId && p.PConnCrtcId)
+        }
+        // (one physical panel: its CRTC and connector once, with logical panel 0)
+        if (config && (!Single || i == 0) && (!p.CrtcActive || ForceModeset) && p.PCrtcActive && p.PCrtcModeId &&
+            p.PConnCrtcId)
         {
             if (!ModeBlob[i])
             {
@@ -1811,6 +1946,17 @@ int DrmScanout::ParseFlipEvents(const char* buf, ssize_t n, FlipResult& res, int
                 idx = (got + flips) < 2 ? (got + flips) : 1;    // no CRTC id in the event: arrival order
             int64_t us = (int64_t)v->tv_sec * 1000000LL + v->tv_usec;
             uint32_t seq = v->sequence;
+            if (Single)
+            {
+                // one CRTC, one event: the flip of both logical panels
+                res.FlipUs[0] = res.FlipUs[1] = us;
+                res.Seq[0] = res.Seq[1] = seq;
+                NoteVblank(0, us, seq);
+                NoteVblank(1, us, seq);
+                flips += 2;
+                off += e->length;
+                continue;
+            }
             if (idx < 2)
             {
                 // a stamp that did not move since the last flip of this panel (two in a

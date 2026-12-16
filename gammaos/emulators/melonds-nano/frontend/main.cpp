@@ -3870,6 +3870,9 @@ static int RunGame(int argc, char** argv)
 
     // ---- input ----
     MelonNano::InputThread input;
+    // (one physical panel: Back shows the other DS screen or both side by side, Home is the
+    // menu and exit, see InputThread::SetSinglePanelKeys())
+    input.SetSinglePanelKeys(drm.SinglePhysical());
     {
         // the lower panel's digitizer sits on the panel that shows the DS bottom screen without
         // the swap; swapped, the game takes the upper panel's digitizer when there is one
@@ -7911,6 +7914,20 @@ static int RunGame(int argc, char** argv)
             pauseArmed = true;
         }
         MelonNano::InputSample in = input.Sample();
+        // one physical panel: a short Back shows the other DS screen (side by side: the screens
+        // change sides), a long one switches between one screen and both side by side; the
+        // choice is kept for the next game
+        if ((in.ScreenToggles || in.LayoutToggles) && drm.SinglePhysical()) [[unlikely]]
+        {
+            int layout = drm.SingleLayout(), shown = drm.SingleShown();
+            if (in.LayoutToggles & 1)
+                layout ^= 1;
+            if (in.ScreenToggles & 1)
+                shown ^= 1;
+            drm.SetSingleLayout(layout, shown);
+            MelonNano::SetProp("persist.gammaos.melonds_nano.single_layout", layout ? "1" : "0");
+            MelonNano::SetProp("persist.gammaos.melonds_nano.single_shown", shown ? "1" : "0");
+        }
         // (no fast forward in a session: this console's time must run as the other's)
         if (MelonNano::Netplay::Active() || dualOn)
         {

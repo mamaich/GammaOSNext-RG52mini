@@ -1,4 +1,2 @@
-__pycache__/
-*.pyc
-# the work folder of a build outside a GammaOS tree
-/.build/
+prebuilt/
+.build/

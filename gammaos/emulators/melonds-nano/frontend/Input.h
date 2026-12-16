@@ -79,6 +79,10 @@ struct InputSample
     bool Exit = false;
     // a short press of Back, Mode or Home since the last sample
     bool MenuToggle = false;
+    // one physical panel (SetSinglePanelKeys()): short presses of Back (the other DS screen)
+    // and long ones (one screen / side by side) since the last sample
+    int ScreenToggles = 0;
+    int LayoutToggles = 0;
     // a test hook waits in TakeHooks()
     bool Hook = false;
     // presses of the fast forward shortcut (R2 unless bound elsewhere) since
@@ -180,6 +184,11 @@ public:
     void SetTouchPanel(uint32_t panelW, uint32_t panelH, int mountDeg, bool touch);
     // how long Back is held to exit, in microseconds
     int64_t BackHoldUs() const;
+    // One physical panel shows the DS screens (DrmScanout::SinglePhysical()): Back and Home
+    // are two keys then. Back: a short press shows the other DS screen, a long one switches
+    // between one screen and both side by side. Home (and Mode, the Guide): a short press is
+    // the menu, a long one exits, what Back does with two panels. Before Start()
+    void SetSinglePanelKeys(bool on) { SplitKeys = on; }
 
 private:
     struct Node
@@ -207,6 +216,7 @@ private:
         int Follow = -1;            // slot the stylus follows, -1 = none
         bool BtnTouch = false;
         bool BackDown = false;
+        bool HomeDown = false;      // Home, Mode, the Guide: one physical panel only (SplitKeys)
         // the kernel dropped events of this node (SYN_DROPPED: our queue
         // overflowed): the rest of that packet is skipped and the node's
         // whole state read back at its end (Resync())
@@ -260,6 +270,12 @@ private:
     bool BackDownAll = false;   // Back, Mode or Home down on any node
     int64_t BackSinceUs = 0;
     bool BackLongFired = false;
+    // one physical panel (SetSinglePanelKeys()): Home on its own, Back's presses counted
+    bool SplitKeys = false;
+    bool HomeDownAll = false;
+    int64_t HomeSinceUs = 0;
+    bool HomeLongFired = false;
+    int ScreenToggles = 0, LayoutToggles = 0;
     int MenuToggles = 0;        // short presses not sampled yet
     // each shortcut: its controls are all down, its presses not sampled yet (not
     // counted while the menu is open), its last release (event time, for the bounce

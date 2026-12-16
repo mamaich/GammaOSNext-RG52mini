@@ -345,8 +345,14 @@ void InputThread::HandlePad(Node& n, uint16_t type, uint16_t code, int32_t value
             case BTN_DPAD_RIGHT: bit = kRight; break;
             case BTN_MODE:
             case KEY_ALL_APPLICATIONS:  // the Guide button remapped by gammapad (see Input.h)
-            case KEY_BACK:
             case KEY_HOMEPAGE:
+                // (one physical panel: Home is a key of its own, see SetSinglePanelKeys())
+                if (SplitKeys)
+                    n.HomeDown = value != 0;
+                else
+                    n.BackDown = value != 0;
+                return;
+            case KEY_BACK:
                 n.BackDown = value != 0;
                 return;
             default:
@@ -513,6 +519,7 @@ void InputThread::Resync(Node& n)
         n.Held = n.AxisHeld = 0;
         n.HatX = n.HatY = 0;
         n.BackDown = false;
+        n.HomeDown = false;
         for (const uint16_t code : kPadKeys)
             if (TestBit(keys, code))
                 HandlePad(n, EV_KEY, code, 1);
@@ -596,12 +603,13 @@ void InputThread::UserIsThere()
 void InputThread::Publish(int64_t eventUs)
 {
     uint32_t ctl = 0;
-    bool down = false, back = false, upDown = false;
+    bool down = false, back = false, home = false, upDown = false;
     float fx = 0, fy = 0, ux = 0, uy = 0;
     for (const Node& n : Nodes)
     {
         ctl |= n.Held | n.AxisHeld;
         back = back || n.BackDown;
+        home = home || n.HomeDown;
         if (n.Touch && n.Upper && n.Down && !upDown)
         {
             // the upper panel's digitizer: its own range (already in TX, TY), then
@@ -691,12 +699,29 @@ void InputThread::Publish(int64_t eventUs)
     }
     else if (!back && BackDownAll)
     {
-        // released before the hold time: the menu
+        // released before the hold time: the menu (one physical panel: the other DS screen)
         if (!BackLongFired)
-            MenuToggles++;
+        {
+            if (SplitKeys)
+                ScreenToggles++;
+            else
+                MenuToggles++;
+        }
         BackSinceUs = 0;
     }
     BackDownAll = back;
+    if (home && !HomeDownAll)
+    {
+        HomeSinceUs = NowUs();
+        HomeLongFired = false;
+    }
+    else if (!home && HomeDownAll)
+    {
+        if (!HomeLongFired)
+            MenuToggles++;
+        HomeSinceUs = 0;
+    }
+    HomeDownAll = home;
     // the shortcuts: a press is the moment the last control of its combo goes down
     // (a press made while the menu is open is the menu's, not a shortcut; one
     // right after a release is that press bouncing, see Input.h)
@@ -728,6 +753,15 @@ void InputThread::CheckBackHold()
     if (BackSinceUs && !BackLongFired && NowUs() - BackSinceUs >= sBackHoldUs.load(std::memory_order_relaxed))
     {
         BackLongFired = true;
+        // (one physical panel: a long Back switches the layout, a long Home exits)
+        if (SplitKeys)
+            LayoutToggles++;
+        else
+            ExitReq = true;
+    }
+    if (HomeSinceUs && !HomeLongFired && NowUs() - HomeSinceUs >= sBackHoldUs.load(std::memory_order_relaxed))
+    {
+        HomeLongFired = true;
         ExitReq = true;
     }
 }
@@ -893,6 +927,9 @@ InputSample InputThread::Sample()
         MenuToggles--;
         s.MenuToggle = true;
     }
+    s.ScreenToggles = ScreenToggles;
+    s.LayoutToggles = LayoutToggles;
+    ScreenToggles = LayoutToggles = 0;
     s.Hook = !Hooks.empty();
     for (int k = 0; k < InputMap::kNumHotkeys; k++)
     {

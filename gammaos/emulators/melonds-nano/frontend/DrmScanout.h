@@ -368,6 +368,20 @@ public:
     // relights done (the stats)
     int Relights() const { return NumRelights; }
 
+    // ---- one physical panel (RG52 Mini and other single screen consoles) ----
+    // Init found a single connected panel. It is used as two logical panels on its one CRTC,
+    // a plane each, so everything else still sees a DS top and a DS bottom panel. A logical
+    // panel is a 4:3 part (the DS screen's own shape, as tall as the panel's short side); the
+    // planes put the parts on the panel by the layout: one screen (the shown one in the
+    // middle, the other plane off) or both side by side, each scaled by its plane.
+    bool SinglePhysical() const { return Single; }
+    // layout: 0 one screen, 1 side by side. shown: which DS screen one screen mode shows
+    // (0 top, 1 bottom); side by side, 1 puts the bottom screen on the left. The next
+    // frame's commit places the planes again (no modeset)
+    void SetSingleLayout(int layout, int shown);
+    int SingleLayout() const { return SLayout.load(); }
+    int SingleShown() const { return SShown.load(); }
+
     // ---- the display layout changed at run time (main.cpp, applyDisplay) ----
     // Each panel's part of the buffer becomes w x h (0, 0: the panel size,
     // see SetScanSize()) and panel topIndex shows the DS top screen; the next
@@ -397,6 +411,14 @@ private:
     std::atomic<uint64_t> NumFollowSkipped {0};
 
     bool FindPanels();
+    // one physical panel (see SinglePhysical()): its size as it scans and the layout
+    bool Single = false;
+    uint32_t PhysW = 0, PhysH = 0;
+    std::atomic<int> SLayout {0}, SShown {0};
+    // logical panel i has its plane on the panel with the current layout
+    bool PanelVisible(int i) const;
+    // where logical panel i's plane goes on the panel (CRTC coordinates, as it scans)
+    void SingleRect(int i, uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const;
     bool PickPlane(DrmPanel& p, bool wantCluster, std::vector<uint32_t>& claimed);
     // the other plane of the plane's source pipe (Qualcomm SDE smart DMA), 0: none
     uint32_t SmartPartner(uint32_t plane);
