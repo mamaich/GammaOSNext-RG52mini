@@ -52,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1820,6 +1821,10 @@ bool MenuGfx::Init(Context& ctx, DrmScanout& drm, bool screensSwapped, const std
     std::string dir = assetDir;
     if (const char* e = getenv("MELONDS_NANO_MENU_ASSETS"); e && e[0])
         dir = e;
+    // (tests: sys.gammaos.melonds_nano.menu_assets=<dir> as the environment, for the
+    // service init starts, as azahar-nano and retroarch-nano read theirs)
+    if (char v[PROP_VALUE_MAX] = {}; __system_property_get("sys.gammaos.melonds_nano.menu_assets", v) > 0)
+        dir = v;
     if (dir.empty())
         dir = "/system/etc/melonds-nano/menu";
     if (!I.Find(dir))

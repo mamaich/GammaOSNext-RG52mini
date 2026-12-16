@@ -293,7 +293,10 @@ void Load()
         code = CodeOfLocale(loc);
     }
     const char* dirEnv = getenv("MELONDS_NANO_MENU_ASSETS");
-    const std::string dir = dirEnv && dirEnv[0] ? std::string(dirEnv) + "/lang" : std::string(kLangDir);
+    std::string dir = dirEnv && dirEnv[0] ? std::string(dirEnv) + "/lang" : std::string(kLangDir);
+    // (tests: the property MenuGfx::Init() reads too)
+    if (const std::string p = GetProp("sys.gammaos.melonds_nano.menu_assets"); !p.empty())
+        dir = p + "/lang";
     if (code != "en")
     {
         const std::string path = dir + "/" + code + ".json";

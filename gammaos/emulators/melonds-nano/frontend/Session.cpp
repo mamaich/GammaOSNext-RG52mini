@@ -327,6 +327,16 @@ void End()
     SetProp("sys.gammaos.melonds_nano.session", "0");
     SetProp("sys.gammaos.nano.native_session", "0");
     SetProp("sys.gammaos.nano.drm_active", "0");
+    // RG52 Mini: a session started from normal Android (host=app, MelonDsSf) has the
+    // launcher under it already. Starting the home here brought gammaos-nano up, which
+    // started the boot animation over Android and left it there (a black screen with
+    // the logo); the rc starts nothing for such a session either
+    if (GetProp("sys.gammaos.melonds_nano.host") == "app")
+    {
+        SetProp("sys.gammaos.melonds_nano.session_done", "1");
+        __android_log_write(ANDROID_LOG_INFO, "melonds-nano", "session: done, back to Android (host app)");
+        return;
+    }
     // the rc sets force_drm before it starts the home; keep that order
     if (GetPropBool("persist.gammaos.nano.drm_home_resume", false))
         SetProp("sys.gammaos.nano.force_drm", "1");
