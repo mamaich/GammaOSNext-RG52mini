@@ -410,6 +410,11 @@ PRODUCT_PACKAGES += \
 #     Mali-G52 не собирает программы шейдеров ядра для GLES, игра не рисует ни кадра;
 #   ro.gammaos.azahar_nano.resolution_factor=1 - внутреннее разрешение при первом
 #     запуске Native (1x), у апстрима 2x (решение владельца 19.10.2026);
+#   ro.gammaos.azahar_nano.default.nce=0 - NCE в 1.0.9 (код игры прямо на процессоре, а не
+#     через рекомпилятор) по умолчанию выключен: на Cortex-A53 он быстрее всего на 3-8 %
+#     (замер dArkOS 17.12.2026: Castlevania, SM3DL), берёт лишнее ядро под вспомогательный
+#     процесс и ломает ремейк Luigi's Mansion. Включить можно в меню эмулятора (Native CPU),
+#     для всех игр или для одной;
 #   ro.gammaos.nano.sleep_panels_off=false - на сон в домашнем экране nano и в drastic-nano
 #     панель не выключается (апстрим 38c57255de4/f0e49ef952a гасит CRTC и поднимает его на
 #     пробуждении modeset-ом): на первой ревизии платы панель после быстрого выкл/вкл может
@@ -420,6 +425,7 @@ PRODUCT_PRODUCT_PROPERTIES += \
     ro.gammaos.azahar_nano.resolution_factor=1 \
     ro.gammaos.azahar_nano.top_turn=180 \
     ro.gammaos.azahar_nano.gles=false \
+    ro.gammaos.azahar_nano.default.nce=0 \
     ro.gammaos.nano.sleep_panels_off=false \
     ro.gammaos.hdmi_shares_panel_port=true \
     ro.gammaos.hdmi_unplug_rescue=rg52_hdmi_nano
