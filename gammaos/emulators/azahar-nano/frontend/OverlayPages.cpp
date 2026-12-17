@@ -1439,7 +1439,7 @@ void Overlay::buildAdvancedPages() {
         // The native CPU core (the game's code run on the console's own CPU): on unless 0. The
         // clock row is its fallback for a game whose timing goes wrong with it.
         // Default names what this game runs with when the row is unset: off for the titles NCE
-        // breaks (settings::nceTitleDefault), else on.
+        // breaks, else the console's default (settings::nceTitleDefault), else on.
         {
             const bool off = settings::nceDefault() == "0";
             Row r = propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",

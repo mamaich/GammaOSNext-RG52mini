@@ -300,7 +300,7 @@ const char* asyncGpuTitleDefault(uint64_t title) {
     return "";
 }
 
-const char* nceTitleDefault(uint64_t title) {
+std::string nceTitleDefault(uint64_t title) {
     static const uint64_t kNoNce[] = {
         0x00040000001D1900ull,   // Luigi's Mansion, America
         0x00040000001D1A00ull,   // Luigi's Mansion, Europe (the release this was seen with)
@@ -309,7 +309,9 @@ const char* nceTitleDefault(uint64_t title) {
     };
     for (uint64_t t : kNoNce)
         if (title == t) return "0";
-    return "";
+    char v[PROPERTY_VALUE_MAX] = {};
+    property_get("ro.gammaos.azahar_nano.default.nce", v, "");
+    return v;
 }
 
 std::string nceDefault() {
