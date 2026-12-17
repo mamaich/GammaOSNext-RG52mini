@@ -156,6 +156,9 @@ PRODUCT_COPY_FILES += \
 # root: config, nand, system files, shader cache) and /sdcard/azahar-nano (saves, states).
 # The GammaOS Turnip Vulkan driver (github.com/TheGammaSqueeze/gammaos-turnip, adreno-610)
 # ships as a bundled adrenotools package, the default on the Adreno 610 (GpuDriverPkg.h).
+# RG52 Mini: malisx2 (Mesa Vulkan for Mali over kbase, github.com/mamaich/malisx2-rg52mini,
+# built with LTO for Android by its tools) ships the same way and is the default on the
+# RK3562; "System" in the in-game menu (GPU Driver) keeps the vendor libmali.
 # RG52 Mini: upstream 1e2a57ae1ba moved this block to base.mk, which this product does not
 # inherit (the 3DS emulator and its cheat database were gone from the image); kept here too.
 PRODUCT_PACKAGES += azahar-nano azahar-nano-cheats
@@ -167,7 +170,9 @@ PRODUCT_COPY_FILES += \
     gammaos/emulators/azahar-nano/prebuilt/libgsl_alloc_hook.so:system/lib64/libgsl_alloc_hook.so \
     gammaos/emulators/azahar-nano/prebuilt/libhook_impl.so:system/lib64/libhook_impl.so \
     gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/gammaos-turnip-adreno-610/meta.json:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/meta.json \
-    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so
+    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so \
+    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/malisx2-rg52mini/meta.json:system/etc/azahar-nano/gpu_drivers/malisx2-rg52mini/meta.json \
+    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/malisx2-rg52mini/libvulkan_malisx2.so:system/etc/azahar-nano/gpu_drivers/malisx2-rg52mini/libvulkan_malisx2.so
 
 # drastic-nano is the default DS emulator of the nano home. Upstream sets this in base.mk
 # (5fcdffc1a4e, "so all variants get it"), which this product does not inherit, so a DS ROM

@@ -180,21 +180,39 @@ std::string bundledRoot() {
 }
 
 std::string defaultPackage() {
-    // The driver built for the chip, bundled with the system: GammaOS Turnip on the
-    // Adreno 610 (faster than the vendor driver on the 3DS core's heavy passes).
-    std::string model = readFile("/sys/class/kgsl/kgsl-3d0/gpu_model");
+    // The driver built for the chip, bundled with the system:
+    //  - GammaOS Turnip on the Adreno 610 (faster than the vendor driver on the 3DS core's
+    //    heavy passes), told by the KGSL gpu_model;
+    //  - malisx2 (Mesa's Vulkan for Mali over the vendor kbase kernel driver,
+    //    github.com/mamaich/malisx2-rg52mini) on the RK3562's Mali-G52 (RG52 Mini), told by
+    //    the board platform. Against the vendor libmali in normal Android on 17.12.2026: Luigi's
+    //    Mansion 2 uncapped 37 percent faster, Super Mario 3D Land 21; Castlevania: Mirror of
+    //    Fate at full speed 3 percent slower; some 100 MB more memory.
+    // The player's "System" choice (persist.gammaos.azahar_nano.gpu_driver=system) is the
+    // vendor driver.
     struct Entry {
-        const char* modelPrefix;
+        const char* prefix;
         const char* package;
     };
-    static constexpr Entry kDefaults[] = {
+    const std::string model = readFile("/sys/class/kgsl/kgsl-3d0/gpu_model");
+    static constexpr Entry kByModel[] = {
         {"Adreno610", "gammaos-turnip-adreno-610"},
     };
-    for (const Entry& e : kDefaults) {
-        if (model.rfind(e.modelPrefix, 0) != 0) continue;
-        const std::string dir = bundledRoot() + "/gpu_drivers/" + e.package;
+    char platform[PROPERTY_VALUE_MAX] = {};
+    property_get("ro.board.platform", platform, "");
+    static constexpr Entry kByPlatform[] = {
+        {"rk3562", "malisx2-rg52mini"},
+    };
+    const auto bundled = [](const char* package) {
+        const std::string dir = bundledRoot() + "/gpu_drivers/" + package;
         const std::string lib = libraryName(dir);
-        if (!lib.empty() && isFile(dir + "/" + lib)) return e.package;
+        return !lib.empty() && isFile(dir + "/" + lib);
+    };
+    for (const Entry& e : kByModel) {
+        if (model.rfind(e.prefix, 0) == 0 && bundled(e.package)) return e.package;
+    }
+    for (const Entry& e : kByPlatform) {
+        if (std::strcmp(platform, e.prefix) == 0 && bundled(e.package)) return e.package;
     }
     return "";
 }

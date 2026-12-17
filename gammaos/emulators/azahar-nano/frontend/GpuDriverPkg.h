@@ -29,8 +29,9 @@ std::vector<std::string> listPackages(const std::string& root);
 // sys.gammaos.azahar_nano.bundled_root points it elsewhere (cleared at reboot).
 std::string bundledRoot();
 
-// The bundled package made for this device's GPU (from the KGSL gpu_model), empty
-// when there is none: the system driver is the default then.
+// The bundled package made for this device's GPU (the KGSL gpu_model: Turnip on the Adreno
+// 610; the board platform: malisx2 on the RK3562), empty when there is none: the system
+// driver is the default then.
 std::string defaultPackage();
 
 // The user's packages and the bundled ones, without duplicates, sorted.
