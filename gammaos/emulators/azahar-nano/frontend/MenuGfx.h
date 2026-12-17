@@ -463,8 +463,11 @@ public:
     // the window's size, so the game's buffer is no longer needed. nullptr: no
     // picture (the panel shows black behind the menu, or the game where the
     // window is composed over it). The top panel's picture also makes the
-    // glass's blur grid
-    bool Freeze(MenuPanel p, AHardwareBuffer* game);
+    // glass's blur grid.
+    // RG52 Mini: transform is the buffer's NATIVE_WINDOW_TRANSFORM_* as its queue was told
+    // (SurfaceFlinger turns the buffer by it onto the panel: a pre-rotated Vulkan frame); 0
+    // for the DRM presenter's frames, which are scanned out as they are.
+    bool Freeze(MenuPanel p, AHardwareBuffer* game, uint32_t transform = 0);
     // the frozen pictures and the grid freed (the menu closed)
     void Unfreeze();
     bool Frozen(MenuPanel p) const;

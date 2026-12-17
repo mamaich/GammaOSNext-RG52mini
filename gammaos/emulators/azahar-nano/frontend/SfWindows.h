@@ -35,6 +35,7 @@ struct SfPanel {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t layerStack = 0;
+    uint32_t lastTransform = 0;   // RG52 Mini: of the frame shownGameFrame gave last
 };
 
 class SfWindows {
@@ -61,6 +62,13 @@ public:
     // The HUD's window on a panel: an alpha blended layer the panel's size.
     ANativeWindow* hudWindow(int idx, uint32_t* w, uint32_t* h);
     void setHudActive(int idx, bool active);
+    // RG52 Mini: the game's frame the panel shows (the last one the core queued), its GPU work
+    // finished, acquired for the caller (AHardwareBuffer_release after use); nullptr when the
+    // core has queued none. The menu layer is opaque, so the in-game menu freezes this one
+    // behind its drawer, as with the DRM presenter. Its NATIVE_WINDOW_TRANSFORM_* (how
+    // SurfaceFlinger turns it onto the panel) is then lastFrameTransform().
+    struct AHardwareBuffer* shownGameFrame(int idx);
+    uint32_t lastFrameTransform(int idx) const;
 
 private:
     bool createPanel(const android::PhysicalDisplayId& id, SfPanel* out);

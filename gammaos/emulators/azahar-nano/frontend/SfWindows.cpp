@@ -5,8 +5,12 @@
 #include <cstring>
 #include <unistd.h>
 
+#include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <binder/ProcessState.h>
+#include <gui/IGraphicBufferProducer.h>
+#include <ui/Fence.h>
+#include <ui/GraphicBuffer.h>
 #include <cutils/properties.h>
 #include <gui/ISurfaceComposer.h>
 #include <log/log.h>
@@ -172,6 +176,34 @@ int SfWindows::create() {
 ANativeWindow* SfWindows::window(int idx) const {
     if (idx < 0 || idx >= (int)mPanels.size()) return nullptr;
     return mPanels[idx].surface.get();
+}
+
+AHardwareBuffer* SfWindows::shownGameFrame(int idx) {
+    if (idx < 0 || idx >= (int)mPanels.size()) return nullptr;
+    SfPanel& p = mPanels[idx];
+    p.lastTransform = 0;
+    if (p.surface == nullptr) return nullptr;
+    const sp<IGraphicBufferProducer> producer = p.surface->getIGraphicBufferProducer();
+    if (producer == nullptr) return nullptr;
+    sp<GraphicBuffer> gb;
+    sp<Fence> fence;
+    Rect crop;
+    uint32_t transform = 0;
+    if (producer->getLastQueuedBuffer(&gb, &fence, &crop, &transform) != NO_ERROR || gb == nullptr) {
+        ALOGW("SF: panel %d has no queued game frame for the menu", idx);
+        return nullptr;
+    }
+    // (the core's last frame may still be drawn by the GPU)
+    if (fence != nullptr && fence->isValid() && fence->wait(200) != OK) ALOGW("SF: a game frame's fence did not signal");
+    AHardwareBuffer* ahb = gb->toAHardwareBuffer();
+    if (ahb) AHardwareBuffer_acquire(ahb);
+    p.lastTransform = transform;
+    return ahb;
+}
+
+uint32_t SfWindows::lastFrameTransform(int idx) const {
+    if (idx < 0 || idx >= (int)mPanels.size()) return 0;
+    return mPanels[idx].lastTransform;
 }
 
 sp<SurfaceControl> SfWindows::createLayer(const SfPanel& p, const char* name, int format,

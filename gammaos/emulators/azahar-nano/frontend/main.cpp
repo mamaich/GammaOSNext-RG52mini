@@ -2998,6 +2998,14 @@ int main(int argc, char** argv) {
         // the frozen game behind the drawer: the frames the panels show (the DRM presenter's;
         // SurfaceFlinger composes the menu over the game itself)
         if (drmActive) oa.shownGameFrame = [](int panel) { return sDrm ? sDrm->shownGameFrame(panel) : nullptr; };
+        // RG52 Mini: the menu layer is opaque on SurfaceFlinger too (SfWindows::overlayWindow),
+        // so without a frozen picture the panel showed black beside the drawer (a session from
+        // normal Android always runs this backend): the core's last queued frame, turned the
+        // way SurfaceFlinger turns it.
+        else {
+            oa.shownGameFrame = [](int panel) { return sSf ? sSf->shownGameFrame(panel) : nullptr; };
+            oa.shownGameTransform = [](int panel) { return sSf ? sSf->lastFrameTransform(panel) : 0u; };
+        }
         oa.framePeriodNs = [] { return sDrm ? sDrm->measuredPeriodNs(0) : 0.0; };
         // a presentation change (screen shader, AA, layout) shown behind the open menu: the paused
         // core draws its frame again, which the presenter keeps for the menu to freeze

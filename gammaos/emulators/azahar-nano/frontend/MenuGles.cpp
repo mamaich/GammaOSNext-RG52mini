@@ -781,7 +781,7 @@ uint32_t MenuGles::Impl::Col(const Panel& p, uint32_t rgb, float alpha) const
            ((uint32_t)(c[2] * 255.0f + 0.5f) << 16) | ((uint32_t)(a * 255.0f + 0.5f) << 24);
 }
 
-bool MenuGles::Freeze(MenuPanel mp, AHardwareBuffer* game)
+bool MenuGles::Freeze(MenuPanel mp, AHardwareBuffer* game, uint32_t transform)
 {
     Impl& I = *P;
     Impl::Panel& p = I.Panels[(int)mp];
@@ -832,7 +832,23 @@ bool MenuGles::Freeze(MenuPanel mp, AHardwareBuffer* game)
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, ext);
         glUniform1i(I.Ext.Tex, 0);
-        const float quad[16] = {-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0};
+        float quad[16] = {-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0};
+        // RG52 Mini: a buffer SurfaceFlinger turns onto the panel (transform): each corner
+        // takes the buffer point the transform brings there. Flips come first, then the turn
+        // by 90 degrees clockwise (NATIVE_WINDOW_TRANSFORM_*), so the way back undoes the
+        // turn first.
+        if ((transform & 7u) != 0)
+        {
+            for (int v = 0; v < 4; v++)
+            {
+                float x = quad[v * 4 + 2], y = quad[v * 4 + 3];
+                if (transform & 4u) { const float t = x; x = y; y = 1.0f - t; }
+                if (transform & 1u) x = 1.0f - x;
+                if (transform & 2u) y = 1.0f - y;
+                quad[v * 4 + 2] = x;
+                quad[v * 4 + 3] = y;
+            }
+        }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
@@ -855,8 +871,8 @@ bool MenuGles::Freeze(MenuPanel mp, AHardwareBuffer* game)
     glFinish();
     AHardwareBuffer_Desc desc {};
     AHardwareBuffer_describe(game, &desc);
-    ALOGI("menu: panel %d game frame %ux%u format %u usage 0x%llx, copy sample %u %u %u", (int)mp, desc.width, desc.height,
-          desc.format, (unsigned long long)desc.usage, sum[0] / 8, sum[1] / 8, sum[2] / 8);
+    ALOGI("menu: panel %d game frame %ux%u format %u usage 0x%llx transform %u, copy sample %u %u %u", (int)mp, desc.width,
+          desc.height, desc.format, (unsigned long long)desc.usage, transform, sum[0] / 8, sum[1] / 8, sum[2] / 8);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
     glDeleteTextures(1, &ext);
     eglDestroyImageKHR(dpy, img);

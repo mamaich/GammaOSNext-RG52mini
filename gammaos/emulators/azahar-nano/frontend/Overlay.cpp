@@ -289,6 +289,7 @@ void Overlay::open() {
         if (mGrab[p]) AHardwareBuffer_release(mGrab[p]);
         mGrab[p] = nullptr;
         if (mA.shownGameFrame && (p == 0 || mHaveBottom)) mGrab[p] = mA.shownGameFrame(p);
+        mGrabTf[p] = mGrab[p] && mA.shownGameTransform ? mA.shownGameTransform(p) : 0;
     }
     mFreezePending = true;
     // the capture switches (tests): the motion N times slower, the menu in colour N, the GPU
@@ -1254,7 +1255,8 @@ void Overlay::refreeze() {
         mRefreezeSerial[p] = s;
         AHardwareBuffer* g = mA.shownGameFrame ? mA.shownGameFrame(p) : nullptr;
         if (!g) continue;
-        mMenu.Freeze(p == 0 ? MenuPanel::Top : MenuPanel::Bottom, g);
+        mMenu.Freeze(p == 0 ? MenuPanel::Top : MenuPanel::Bottom, g,
+                     mA.shownGameTransform ? mA.shownGameTransform(p) : 0);
         AHardwareBuffer_release(g);
         ALOGI("menu: panel %d frozen again after a presentation change", p);
     }
@@ -1307,8 +1309,8 @@ void Overlay::renderFrame() {
         if (loadArt()) {
             mMenu.SetColorMatrix(MenuPanel::Top, mCm[0]);
             mMenu.SetColorMatrix(MenuPanel::Bottom, mCm[1]);
-            mMenu.Freeze(MenuPanel::Top, mGrab[0]);
-            if (mHaveBottom) mMenu.Freeze(MenuPanel::Bottom, mGrab[1]);
+            mMenu.Freeze(MenuPanel::Top, mGrab[0], mGrabTf[0]);
+            if (mHaveBottom) mMenu.Freeze(MenuPanel::Bottom, mGrab[1], mGrabTf[1]);
             // the slot pictures: both panels' pictures at 160 across
             const MenuUnits& t = mMenu.Units(MenuPanel::Top);
             const MenuUnits& b = mMenu.Units(MenuPanel::Bottom);

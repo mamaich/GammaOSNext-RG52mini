@@ -202,6 +202,9 @@ struct OverlayActions {
     // after use); nullptr when the panel shows no game frame (the presenter has none, or the
     // backend composes the menu over the game).
     std::function<AHardwareBuffer*(int panel)> shownGameFrame;
+    // RG52 Mini: the NATIVE_WINDOW_TRANSFORM_* of the frame shownGameFrame gave last (absent:
+    // 0, the frame is scanned out as it is). SurfaceFlinger turns a pre-rotated Vulkan frame.
+    std::function<uint32_t(int panel)> shownGameTransform;
     // A save-state slot's file (the core's own name for it), "" when unknown.
     std::function<std::string(int slot)> statePath;
     // The top panel's refresh period (ns), 0 when not measured yet.
@@ -740,6 +743,7 @@ private:
     bool mMenuTried = false, mMenuOk = false;
     float mCm[2][12] = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
     AHardwareBuffer* mGrab[2] = {nullptr, nullptr};    // the game's frames to freeze
+    uint32_t mGrabTf[2] = {0, 0};                      // RG52 Mini: their transforms
     // a setting changed how the game is presented: the core's redraw awaited (seconds left) and
     // the panels' frame counts when it was asked for
     float mRefreezeLeft = 0;
