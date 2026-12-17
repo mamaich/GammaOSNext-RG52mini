@@ -175,7 +175,7 @@ inline void setDrasticNanoRomPath(const std::string& romPath) {
     writePathFile("/data/system/nano_drastic_nano_rom.txt", romPath);
 }
 
-// azahar-nano ROM path (the native 3DS core, frameworks/base/cmds/azahar-nano): read by
+// azahar-nano ROM path (the native 3DS core, gammaos/emulators/azahar-nano): read by
 // the binary at start when it is launched without an argument.
 inline void setAzaharNanoRomPath(const std::string& romPath) {
     writePathFile("/data/system/nano_azahar_nano_rom.txt", romPath);

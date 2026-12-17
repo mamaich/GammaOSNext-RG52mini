@@ -397,7 +397,7 @@ PRODUCT_PACKAGES += \
 #     по умолчанию 1 - только верхний, нижний уходит на вторую панель);
 #   ro.gammaos.hdmi_shares_panel_port=true - HDMI (мост rk628) делит со встроенным
 #     экраном единственный видеопорт: с подключённым HDMI сеанс идёт через
-#     SurfaceFlinger на телевизор (frameworks/base/cmds/azahar-nano, SfWindows.cpp);
+#     SurfaceFlinger на телевизор (gammaos/emulators/azahar-nano/frontend, SfWindows.cpp);
 #     вставили или вынули HDMI посреди игры - эмулятор сохраняет игру в служебный слот 11 и
 #     перезапускается на новом выводе (main.cpp, kHdmiSlot);
 #   ro.gammaos.hdmi_unplug_rescue=rg52_hdmi_nano - служба, которой azahar-nano при таком

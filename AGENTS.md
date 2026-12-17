@@ -91,9 +91,9 @@
   `/system/product/overlay/<Пакет>__lineage_tv_arm64_bvN__auto_generated_rro_product.apk`.
 - `gammaos-nano` собирать через `m gammaos-nano` после `lunch`: прямой ninja не
   видит правок `Android.bp`.
-- Ядро эмулятора 3DS (`libazahar-nano-core.so`) — отдельная сборка
-  `gammaos/emulators/azahar-nano/gammaos/build-core.sh`; в выпусках
-  `AZAHAR_NANO_SKIP_BUILD=1` берёт готовые библиотеки из git.
+- Эмуляторы nano (`gammaos/emulators/azahar-nano`, `drastic-nano`, `melonds-nano`) лежат
+  в git собранными, в своих `prebuilt/`. Пересобираются они своими `build.sh` с NDK (см.
+  `BUILDING.md` в каждом), сборка образа их не трогает.
 - **Пока идёт сборка, не делай операций git в этом дереве** (checkout, reset,
   cherry-pick, stash): однажды это подменило файлы прямо под сборкой.
 - Сборка идёт часы. Запускай её отвязанно от сессии агента (`nohup setsid …`),

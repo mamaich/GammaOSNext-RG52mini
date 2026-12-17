@@ -150,8 +150,9 @@ PRODUCT_COPY_FILES += \
 
 # azahar-nano: the native 3DS core (Azahar azahar-2126 built with the NDK behind a C ABI)
 # and the adrenotools hook libraries for custom GPU drivers live directly in /system/lib64
-# (the system binary's linker namespace does not permit subdirectories). The frontend is
-# the azahar-nano Soong binary; its user data lives in /data/system/azahar-nano (private
+# (the system binary's linker namespace does not permit subdirectories). The frontend
+# (azahar-nano) and the libraries are built with the NDK by gammaos/emulators/azahar-nano/build.sh
+# and committed in its prebuilt/; its user data lives in /data/system/azahar-nano (private
 # root: config, nand, system files, shader cache) and /sdcard/azahar-nano (saves, states).
 # The GammaOS Turnip Vulkan driver (github.com/TheGammaSqueeze/gammaos-turnip, adreno-610)
 # ships as a bundled adrenotools package, the default on the Adreno 610 (GpuDriverPkg.h).
@@ -159,14 +160,14 @@ PRODUCT_COPY_FILES += \
 # inherit (the 3DS emulator and its cheat database were gone from the image); kept here too.
 PRODUCT_PACKAGES += azahar-nano azahar-nano-cheats
 PRODUCT_COPY_FILES += \
-    gammaos/emulators/azahar-nano-lib/libazahar-nano-core.so:system/lib64/libazahar-nano-core.so \
-    gammaos/emulators/azahar-nano-lib/libc++_shared.so:system/lib64/libc++_shared.so \
-    gammaos/emulators/azahar-nano-lib/libmain_hook.so:system/lib64/libmain_hook.so \
-    gammaos/emulators/azahar-nano-lib/libfile_redirect_hook.so:system/lib64/libfile_redirect_hook.so \
-    gammaos/emulators/azahar-nano-lib/libgsl_alloc_hook.so:system/lib64/libgsl_alloc_hook.so \
-    gammaos/emulators/azahar-nano-lib/libhook_impl.so:system/lib64/libhook_impl.so \
-    gammaos/emulators/azahar-nano-lib/gpu_drivers/gammaos-turnip-adreno-610/meta.json:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/meta.json \
-    gammaos/emulators/azahar-nano-lib/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so
+    gammaos/emulators/azahar-nano/prebuilt/libazahar-nano-core.so:system/lib64/libazahar-nano-core.so \
+    gammaos/emulators/azahar-nano/prebuilt/libc++_shared.so:system/lib64/libc++_shared.so \
+    gammaos/emulators/azahar-nano/prebuilt/libmain_hook.so:system/lib64/libmain_hook.so \
+    gammaos/emulators/azahar-nano/prebuilt/libfile_redirect_hook.so:system/lib64/libfile_redirect_hook.so \
+    gammaos/emulators/azahar-nano/prebuilt/libgsl_alloc_hook.so:system/lib64/libgsl_alloc_hook.so \
+    gammaos/emulators/azahar-nano/prebuilt/libhook_impl.so:system/lib64/libhook_impl.so \
+    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/gammaos-turnip-adreno-610/meta.json:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/meta.json \
+    gammaos/emulators/azahar-nano/prebuilt/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so:system/etc/azahar-nano/gpu_drivers/gammaos-turnip-adreno-610/vulkan.gammaos.so
 
 # drastic-nano is the default DS emulator of the nano home. Upstream sets this in base.mk
 # (5fcdffc1a4e, "so all variants get it"), which this product does not inherit, so a DS ROM
