@@ -1438,10 +1438,17 @@ void Overlay::buildAdvancedPages() {
             nullptr, Apply::Launch));
         // The native CPU core (the game's code run on the console's own CPU): on unless 0. The
         // clock row is its fallback for a game whose timing goes wrong with it.
-        pg.rows.push_back(propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",
-            {{"Default (On)", ""}, {"On", "1"}, {"Off", "0"}},
-            T("Runs the game's code directly on this console's CPU, the fastest way. Turn it off for one game if it runs slowly or hangs"),
-            nullptr, Apply::Launch));
+        // Default names what this game runs with when the row is unset: off for the titles NCE
+        // breaks (settings::nceTitleDefault), else on.
+        {
+            const bool off = settings::nceDefault() == "0";
+            Row r = propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",
+                {{F("Default (%s)", T(off ? "Off" : "On")), ""}, {T("On"), "1"}, {T("Off"), "0"}},
+                T("Runs the game's code directly on this console's CPU, the fastest way. Turn it off for one game if it runs slowly or hangs"),
+                nullptr, Apply::Launch);
+            r.rawChoices = true;
+            pg.rows.push_back(r);
+        }
         pg.rows.push_back(propChoice("Native Clock Reads", "persist.gammaos.azahar_nano.nce_clock", "",
             {{"Default (On)", ""}, {"On", "1"}, {"Off", "0"}},
             T("Answers the game's clock reads inside the native CPU core. Turn it off if a game shows few frames while the speed reads 100%"),

@@ -77,6 +77,14 @@ bool isPinnedTitle(uint64_t title);
 // Monster Hunter XX: its hunter flickered dark with the interrupts raised at submit (mode 3),
 // and is steady with all GPU work on the thread and the interrupts in their place (mode 2).
 const char* asyncGpuTitleDefault(uint64_t title);
+// Native CPU (NCE) for a title while its row is unset, "" for the core's default (on).
+// Luigi's Mansion (the 2018 remake, every region): under NCE it lays its GPU buffers out at
+// address 0 and writes through a null pointer 2356 times in the first seconds, then the screen
+// stays black; the recompiler runs it. Seen on RG52 Mini (GammaOS Next t50 and dArkOS, 17.12.2026).
+const char* nceTitleDefault(uint64_t title);
+// nceTitleDefault for the running game (setTitle): what the menu's Native CPU row names as its
+// default.
+std::string nceDefault();
 std::vector<uint64_t> pinnedTitles();
 // What this game launches with: its own value when one is set, else frameSkipDefault for the
 // titles that need it, else the global setting, else the console's default.

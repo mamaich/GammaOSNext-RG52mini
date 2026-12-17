@@ -2514,6 +2514,10 @@ int main(int argc, char** argv) {
             if (v.empty() && strcmp(key, "async_gpu") == 0) {
                 v = azahar_nano::settings::asyncGpuTitleDefault(azahar_nano::romTitleId(rom));
             }
+            // (unset: NCE off for the titles it breaks)
+            if (v.empty() && strcmp(key, "nce") == 0) {
+                v = azahar_nano::settings::nceTitleDefault(azahar_nano::romTitleId(rom));
+            }
             if (v.empty() && strcmp(key, "async_gpu") == 0) {
                 char global[PROPERTY_VALUE_MAX] = {};
                 // (the core's default is 3 on every chip)

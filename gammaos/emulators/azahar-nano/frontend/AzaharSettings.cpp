@@ -300,6 +300,27 @@ const char* asyncGpuTitleDefault(uint64_t title) {
     return "";
 }
 
+const char* nceTitleDefault(uint64_t title) {
+    static const uint64_t kNoNce[] = {
+        0x00040000001D1900ull,   // Luigi's Mansion, America
+        0x00040000001D1A00ull,   // Luigi's Mansion, Europe (the release this was seen with)
+        0x00040000001D1800ull,   // Luigi Mansion, Japan
+        0x00040000001D4F00ull,   // Luigi's Mansion, Korea
+    };
+    for (uint64_t t : kNoNce)
+        if (title == t) return "0";
+    return "";
+}
+
+std::string nceDefault() {
+    uint64_t title;
+    {
+        std::lock_guard<std::mutex> lk(gMu);
+        title = gTitle;
+    }
+    return nceTitleDefault(title);
+}
+
 bool isPinnedTitle(uint64_t title) {
     for (uint64_t t : kFrameSkipTitles)
         if (title == t) return true;
