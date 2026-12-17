@@ -144,9 +144,9 @@ PRODUCT_COPY_FILES += \
 # default shaders. drastic-nano seeds its private data root from here at launch; saves,
 # save states and user shaders live on /sdcard/drastic-nano.
 PRODUCT_COPY_FILES += \
-    $(call find-copy-subdir-files,*,gammaos/emulators/drastic-nano,system/etc/drastic-nano) \
-    gammaos/emulators/drastic-nano-lib/libdrastic_arm64.so:system/lib64/libdrastic_arm64.so \
-    gammaos/emulators/drastic-nano-lib/libdrastic_cpu.so:system/lib64/libdrastic_cpu.so
+    $(call find-copy-subdir-files,*,gammaos/emulators/drastic-nano/data,system/etc/drastic-nano) \
+    gammaos/emulators/drastic-nano/prebuilt/libdrastic_arm64.so:system/lib64/libdrastic_arm64.so \
+    gammaos/emulators/drastic-nano/prebuilt/libdrastic_cpu.so:system/lib64/libdrastic_cpu.so
 
 # azahar-nano: the native 3DS core (Azahar azahar-2126 built with the NDK behind a C ABI)
 # and the adrenotools hook libraries for custom GPU drivers live directly in /system/lib64
