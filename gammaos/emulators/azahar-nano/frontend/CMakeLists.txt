@@ -39,6 +39,8 @@ add_executable(azahar-nano
     SwapBoost.cpp
     AzaharSettings.cpp
     CheatDb.cpp
+    # RG52 Mini: the right stick as the touch cursor
+    TouchCursor.cpp
     # shared with the home: the display colour transform, and its 3DS ROM reader for the
     # game's SMDH title (RomTitle.cpp)
     "${NANO_COMMON}/src/NanoColorMatrix.cpp"

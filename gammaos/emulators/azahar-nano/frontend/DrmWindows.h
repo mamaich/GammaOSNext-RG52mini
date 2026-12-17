@@ -53,7 +53,6 @@ struct DrmPanel {
     uint64_t bufUsage = 0;
     bool loggedUbwc = false;
     uint32_t retirePlaneId = 0, retireFbProp = 0, retireCrtcProp = 0;   // plane to switch off
-    int failedFlips = 0;   // refused commits in a row (a re-light after the second)
     float renderScale = 1.0f;
     // Two verified game buffer sizes: plain, and the one used while an LCD shader is on
     // (at least 3 output pixels per emulated pixel). setLcdOutput() switches between them.
@@ -150,6 +149,10 @@ struct DrmPanel {
     bool geometrySet = false;
     uint32_t srcW = 0, srcH = 0;
     uint64_t latCount = 0;
+    int64_t recommitNs = 0;   // RG52 Mini: the last time recommit() brought the panel back
+    // RG52 Mini: HDMI holds the panel's video port, no commits until it goes (hdmiOnPort).
+    bool hdmiYield = false;
+    int64_t hdmiCheckNs = 0;
     // Frame-ready (GPU fence signalled) -> scanout wait of each shown frame since the last
     // takeReadyWaits(), for the frontend's timing steer. Guarded by mu.
     std::shared_ptr<std::vector<int32_t>> readyWaitsUs = std::make_shared<std::vector<int32_t>>();
@@ -261,12 +264,6 @@ public:
     // Live switch between the plain and LCD buffer sizes; true when the size changed (the
     // game's window must then be told it was resized).
     bool setLcdOutput(int idx, bool on);
-    // Device sleep: every CRTC off (the DSI panel sleeps, the DP bridge powers down) and no
-    // commits until panelsOn() re-lights them from the first commit's modeset. A blank frame
-    // with the backlight at 0 left both pipes scanning the last image.
-    void panelsOff();
-    bool panelsOn();   // false while a panel refused (the DP bridge needs a moment): call again
-    bool panelsAreOff() const { return mPanelsOff.load(); }
     // Mean interval between consecutive page flips (ns), 0 until measured.
     double measuredPeriodNs(int idx) const { return mPanels[idx].measuredPeriodNs->load(); }
 
@@ -292,7 +289,14 @@ private:
     bool testScaledScanout(DrmPanel& p, uint32_t w, uint32_t h, const DrmPanel* retire = nullptr);
     bool switchToScalingPlane(DrmPanel& p);
     bool flip(DrmPanel& p, android::BufferItem& item);
-    bool recoverPanel(DrmPanel& p, uint32_t fb, uint32_t w, uint32_t h);
+    // RG52 Mini: modeset()'s takeover again for one panel, after the composer had the CRTC
+    // (screen off and on). Presenter thread only; skipped while the screen is off.
+    bool recommit(DrmPanel& p, const char* why);
+    // RG52 Mini: HDMI shares the DSI panel's video port (ro.gammaos.hdmi_shares_panel_port).
+    // While it is connected the composer drives the port for the TV and the presenter keeps off
+    // it (no flips, no recommit) until the frontend restarts the session on HDMI (main.cpp,
+    // kHdmiSlot). Read twice a second, `force` reads it now. True while HDMI holds the port.
+    bool hdmiOnPort(DrmPanel& p, bool force);
     void eventLoop();
     void panelLoop(int idx);
     void teLoop(int idx);
@@ -323,8 +327,8 @@ private:
     void adaptQueue(int64_t now);
     static constexpr size_t kMaxReady = 3;   // acquired, not yet flipped frames per panel
     std::vector<uint32_t> mBlackFbs;
-    std::atomic<bool> mPanelsOff{false};
     bool mMinimalFlips = true;
+    bool mHdmiSharesPort = false;
     bool mReserveScalerForFirst = false;   // two panels: the scaling pipe goes to the first (top)
     int mTraceLeft = 0;
 };

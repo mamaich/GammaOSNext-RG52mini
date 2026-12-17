@@ -1035,6 +1035,11 @@ void Overlay::buildPages(bool withCheats) {
             {{"Off", "0"}, {"On", "1"}},
             T("On: the left stick presses the d-pad and the d-pad moves the circle pad (the menu keeps the d-pad)"),
             [this](const std::string& v) { if (mA.setStickDpadSwap) mA.setStickDpadSwap(v == "1"); }));
+        // RG52 Mini: no touchscreen - the right stick moves a cursor over the bottom screen.
+        pg.rows.push_back(propChoice("Right Stick", "persist.gammaos.azahar_nano.right_stick", "auto",
+            {{"Auto", "auto"}, {"Touch Cursor", "cursor"}, {"C-Stick + Cursor", "both"}, {"C-Stick", "cstick"}},
+            T("Touch Cursor: the stick moves a pointer over the bottom screen, R3 touches it, Back + R3 fast forwards. Auto: the cursor without a touchscreen"),
+            [this](const std::string& v) { if (mA.setRightStick) mA.setRightStick(v); }));
         pg.rows.push_back(pageRow("Button Mapping", kPageMapping,
             T("Which button of the console presses each 3DS button, opens the menu and toggles fast forward")));
         // The console's lid (a hall switch the frontend can hold, whatever the console is): the
@@ -1058,9 +1063,12 @@ void Overlay::buildPages(bool withCheats) {
         // menu: init applies each property as it changes (init.gammaos_power.rc,
         // init.gammaos_fan.rc). Performance also starts its clock service directly so picking
         // the current mode re-applies it. Both are the device's, for every game.
+        // RG52 Mini: every mode of rg52-perf.sh, as in the nano menu (overclock is ours; the
+        // 3D Games mode is gone, rg52-gpucap.sh does its work in stock, max and overclock).
         pg.rows.push_back(propChoice("Performance mode", "persist.gammaos.performance_mode", "max",
-            {{"Max", "max"}, {"Stock", "stock"}, {"Powersave", "powersave"}},
-            T("CPU and GPU clocks: Max for full speed, Powersave for battery. For every game"),
+            {{"Max", "max"}, {"Stock", "stock"}, {"Powersave", "powersave"},
+             {"Overclock", "overclock"}},
+            T("CPU and GPU clocks: Max for full speed, Overclock above it, Powersave for battery. For every game"),
             [this](const std::string& v) {
                 if (mA.setProp) mA.setProp("ctl.start", ("setclock_" + v).c_str());
             }));
@@ -1109,6 +1117,17 @@ void Overlay::buildPages(bool withCheats) {
             "persist.gammaos.azahar_nano.light_max", "0",
             {{"All", "0"}, {"1 light", "1"}, {"2 lights", "2"}, {"4 lights", "4"}},
             T("Emulate only the first lights of a scene: much faster in heavily lit games, rooms lit by the dropped lights go dark. Applies the next time a game starts")));
+        // RG52 Mini: the stereo switches the dArkOS port put in its core options (its patch
+        // 013). Auto (unset) leaves them to the core's defaults by title ID
+        // (vk_gammaos_game_prop.h: on for Castlevania: Lords of Shadow - Mirror of Fate).
+        pg.rows.push_back(propChoice("Stereo Draw Skip",
+            "persist.gammaos.azahar_nano.stereo_skip", "",
+            {{"Auto", ""}, {"Off", "0"}, {"On", "1"}},
+            T("Leaves out the right eye in games that draw both eyes draw by draw (Castlevania: Mirror of Fate, Metroid: Samus Returns): much faster with 3D off. Auto turns it on for the games known to need it. Applies the next time a game starts")));
+        pg.rows.push_back(propChoice("GPU Flush Lag",
+            "persist.gammaos.azahar_nano.async_gpu_flush_lag", "",
+            {{"Auto", ""}, {"Off", "0"}, {"8 jobs", "8"}, {"24 jobs", "24"}},
+            T("Lets the GPU stay jobs behind at the game's cache flushes instead of waiting for it: faster in games that flush often (Castlevania: Mirror of Fate). Auto sets 24 for the games known to need it. Applies the next time a game starts")));
         // The renderer takes this when the game boots (the Vulkan rasterizer latches it).
         pg.rows.push_back(configToggle("Async Shader Compilation", "Renderer", "async_shader_compilation",
             T("Compile shaders in the background (may show artefacts briefly)"), Apply::Restart));

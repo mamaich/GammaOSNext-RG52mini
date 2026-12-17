@@ -13,6 +13,8 @@ service azahar-nano /system/bin/azahar-nano
 
 # Start trigger: gammaos-nano writes the ROM path to
 # /data/system/nano_azahar_nano_rom.txt, then sets this property to 1.
+# RG52 Mini: every start clears sys.gammaos.azahar_nano.quit - a session killed outright (the
+# low memory killer) never took its quit, and the next one would have read it at once.
 # nano also starts the service directly with ctl.start (handled by init before
 # property triggers are enabled), setting session_done=0, session=1 and
 # native_session=1 itself first. This property is only used once
@@ -20,6 +22,8 @@ service azahar-nano /system/bin/azahar-nano
 # time where its `stop gammaos-nano` would kill a home started in the meantime.
 on property:sys.gammaos.azahar_nano.start=1
     setprop sys.gammaos.azahar_nano.start 0
+    setprop sys.gammaos.azahar_nano.host nano
+    setprop sys.gammaos.azahar_nano.quit 0
     setprop sys.gammaos.azahar_nano.session_done 0
     setprop sys.gammaos.nano.native_session 1
     stop gammaos-nano
@@ -29,6 +33,20 @@ on property:sys.gammaos.azahar_nano.start=1
 # Debug start without touching the home (SurfaceFlinger backend only).
 on property:sys.gammaos.azahar_nano.start_sf=1
     setprop sys.gammaos.azahar_nano.start_sf 0
+    setprop sys.gammaos.azahar_nano.host nano
+    setprop sys.gammaos.azahar_nano.quit 0
+    setprop sys.gammaos.azahar_nano.session_done 0
+    setprop sys.gammaos.azahar_nano.session 1
+    start azahar-nano
+
+# RG52 Mini: start from normal Android - Daijishō launches the AzaharSf host activity, which
+# writes the ROM path and sets this. The home is not touched (SurfaceFlinger keeps the panel,
+# the session uses the SurfaceFlinger backend) and nothing is brought up when the session
+# ends: AzaharSf finishes and the launcher under it comes back.
+on property:sys.gammaos.azahar_nano.start_app=1
+    setprop sys.gammaos.azahar_nano.start_app 0
+    setprop sys.gammaos.azahar_nano.host app
+    setprop sys.gammaos.azahar_nano.quit 0
     setprop sys.gammaos.azahar_nano.session_done 0
     start azahar-nano
 
@@ -70,8 +88,14 @@ service azahar-nano-swap-restore /system/bin/azahar-nano --swap-restore
 on property:init.svc.azahar-nano=stopped && property:sys.gammaos.azahar_nano.swap_restore=1
     start azahar-nano-swap-restore
 
-on property:sys.gammaos.azahar_nano.session_done=1 && property:persist.gammaos.nano.drm_home_resume=1
+# The home comes back only after a session nano started (host=nano); after one from Android
+# (host=app) the launcher is already there under AzaharSf.
+on property:sys.gammaos.azahar_nano.session_done=1 && property:persist.gammaos.nano.drm_home_resume=1 && property:sys.gammaos.azahar_nano.host=nano
     setprop sys.gammaos.nano.force_drm 1
+
+on property:sys.gammaos.azahar_nano.session_done=1 && property:sys.gammaos.azahar_nano.host=nano
+    setprop service.bootanim.exit 0
+    start gammaos-nano
 
 # session is cleared FIRST: azahar-nano exits right after setting session_done, and
 # the watchdog above keys on session=1 when the service stops, so clearing it
@@ -82,5 +106,3 @@ on property:sys.gammaos.azahar_nano.session_done=1
     setprop sys.gammaos.azahar_nano.session 0
     setprop sys.gammaos.nano.native_session 0
     setprop sys.gammaos.azahar_nano.session_done 0
-    setprop service.bootanim.exit 0
-    start gammaos-nano

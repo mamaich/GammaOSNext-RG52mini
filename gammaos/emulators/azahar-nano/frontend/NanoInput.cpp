@@ -181,6 +181,8 @@ void NanoInput::scan() {
         }
         ALOGI("input node %s '%s' pad=%d touch=%d panel=%d", p.c_str(), name, n.pad, n.touch,
               n.panel);
+        // RG52 Mini: gammapad's touchscreen (mouse and screen map modes) is no digitizer.
+        if (n.touch && strcmp(name, "GammaOS Virtual Touchscreen") != 0) mHasTouch = true;
         mNodes.push_back(n);
     }
     closedir(d);
@@ -251,6 +253,22 @@ void NanoInput::applyMap() {
 namespace {
 constexpr int kDirButton[4] = {AZN_DPAD_LEFT, AZN_DPAD_RIGHT, AZN_DPAD_UP, AZN_DPAD_DOWN};
 } // namespace
+
+void NanoInput::setRightStickMode(int mode) {
+    if (mode < kRightStickCStick || mode > kRightStickBoth) mode = kRightStickCStick;
+    // The C-stick no longer follows the stick: leave it centred, not at the last deflection.
+    if (mode == kRightStickCursor && mRightStick.exchange(mode) != kRightStickCursor) {
+        if (mCb.joystick) mCb.joystick(AZN_STICK_C, 0.0f, 0.0f);
+    }
+    mRightStick = mode;
+}
+
+// RG52 Mini: the right stick feeds the C-stick, the touch cursor or both (setRightStickMode).
+void NanoInput::rightStick() {
+    const int mode = mRightStick.load();
+    if (mode != kRightStickCStick && mCb.cursorStick) mCb.cursorStick(mRx, mRy);
+    if (mode != kRightStickCursor && mCb.joystick) mCb.joystick(AZN_STICK_C, mRx, -mRy);
+}
 
 // The swap applies while the menu is closed. A change (menu opened or closed, the option
 // switched) first releases whatever was held under the old mapping, so nothing sticks.
@@ -451,6 +469,19 @@ void NanoInput::handlePad(Node& n, uint16_t type, uint16_t code, int32_t value) 
         default:
             return;
         }
+        // RG52 Mini: with the right stick as the touch cursor R3 is the touch whatever the
+        // mapping gives it, and Back + R3 toggles fast forward instead. A capture for the
+        // Button Mapping page still takes R3.
+        if (phys == padmap::kR3 && mRightStick.load() != kRightStickCStick &&
+            !mCapture.load(std::memory_order_relaxed)) {
+            if (pressed && consumeBackHeld()) {
+                if (mCb.fastForwardToggle) mCb.fastForwardToggle();
+            } else if (pressed || mR3Touch) {
+                mR3Touch = pressed;
+                if (mCb.cursorPress) mCb.cursorPress(pressed);
+            }
+            return;
+        }
         physEvent(phys, pressed);
         return;
     }
@@ -461,25 +492,24 @@ void NanoInput::handlePad(Node& n, uint16_t type, uint16_t code, int32_t value) 
     switch (code) {
     case ABS_X: mLx = norm; leftStick(); break;
     case ABS_Y: mLy = norm; leftStick(); break;
+    // Some pads report the triggers on ABS_Z / ABS_RZ. RG52 Mini: gammapad's pad ("Xbox
+    // Wireless Controller") has its right stick there (signed range) and the triggers on
+    // ABS_BRAKE / ABS_GAS; read as triggers, the stick pressed ZL and ZR and never moved the
+    // C-stick or the touch cursor. Z / RZ are triggers only when their range starts at 0.
     case ABS_RX:
     case ABS_Z:
-        // Some pads report the left trigger on ABS_Z; the Xbox layout (the gammapad virtual
-        // pad on the RP Duo Lite: X, Y, Z, RZ, GAS, BRAKE) puts the right stick there with the
-        // triggers on GAS / BRAKE. A trigger runs 0..max, a stick axis is signed: a signed
-        // ABS_Z is the right stick (the C-stick, and the Circle Pad Pro the core emulates from
-        // it), whatever other axes the pad has.
         if (code == ABS_Z && !n.hasAbs[ABS_RX] && n.absMin[ABS_Z] >= 0) {
             trigger(n, 0, unit);
             break;
         }
-        mRx = norm; logCStick(); if (mCb.joystick) mCb.joystick(AZN_STICK_C, mRx, -mRy); break;
+        mRx = norm; logCStick(); rightStick(); break;
     case ABS_RY:
     case ABS_RZ:
         if (code == ABS_RZ && !n.hasAbs[ABS_RY] && n.absMin[ABS_RZ] >= 0) {
             trigger(n, 1, unit);
             break;
         }
-        mRy = norm; logCStick(); if (mCb.joystick) mCb.joystick(AZN_STICK_C, mRx, -mRy); break;
+        mRy = norm; logCStick(); rightStick(); break;
     case ABS_BRAKE: trigger(n, 0, unit); break;
     case ABS_GAS: trigger(n, 1, unit); break;
     case ABS_HAT0X:

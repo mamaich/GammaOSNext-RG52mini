@@ -60,6 +60,7 @@
 #include "MenuLang.h"
 #include "RomName.h"
 #include "Hud.h"
+#include "TouchCursor.h"
 #include "Brightness.h"
 #include "GpuBusHold.h"
 #include "NanoBacklight.h"
@@ -77,6 +78,9 @@ constexpr const char* kSessionDoneProp = "sys.gammaos.azahar_nano.session_done";
 constexpr const char* kCoreLibDefault = "/system/lib64/libazahar-nano-core.so";
 constexpr const char* kUserDirDefault = "/data/system/azahar-nano";   // private root
 constexpr const char* kDataDirDefault = "/sdcard/azahar-nano";        // relocatable user folder
+// RG52 Mini: the cheats folder shared with dArkOS on a dual-boot card (its RetroArch Azahar core
+// reads and writes the same <TID>.txt and custom/); persist.gammaos.azahar_nano.cheats_dir.
+constexpr const char* kCheatsDirDefault = "/sdcard/ROMs/cheats/3ds/azahar";
 // How long a ROM that is not readable yet is waited for (a launch early in boot, an SD card
 // still mounting), the same as drastic-nano.
 constexpr int kRomWaitMs = 45000;
@@ -150,6 +154,7 @@ struct CoreApi {
     int (*content_app_path)(uint64_t, char*, int, uint32_t*) = nullptr;   // optional (newer cores)
     int (*rom_smdh)(const char*, uint8_t*, int) = nullptr;
     void (*set_user_folder)(const char*) = nullptr;
+    void (*set_cheats_folder)(const char*) = nullptr;      // optional (newer cores)
     void (*set_profile)(const char*, int, int) = nullptr;   // optional (older cores)
     void (*set_language)(int) = nullptr;                  // optional (older cores)
     void (*set_config_overrides)(const char*) = nullptr;   // optional (older cores)
@@ -201,6 +206,7 @@ int sCaps = 0;
 // The DRM panels were sized for the internal resolution at launch (native output).
 bool sNativeOutput = false;
 uint64_t gCheatTitleId = 0;               // the running ROM's title id (cheat files)
+std::string gCheatsDir;                   // where <TID>.txt and custom/ live (CheatDb.h)
 int gCheatCustomCount = 0;                // the user's own cheats lead the merged cheat file
 
 // Dynamic resolution (persist.gammaos.azahar_nano.dynres=1): while the game cannot hold full
@@ -314,6 +320,24 @@ constexpr int kLowMemorySlot = 10;
 azahar_nano::OverlayActions sOa;
 std::atomic<bool> gExitRequested{false};
 std::atomic<bool> gSessionDoneSent{false};
+// RG52 Mini: сеанс запущен из обычного Android (Daijishō через AzaharSf,
+// sys.gammaos.azahar_nano.host=app), а не из оболочки nano. Экран держит SurfaceFlinger,
+// подсветкой и яркостью управляет Android.
+bool gHostApp = false;
+
+// RG52 Mini: жив ли процесс прокладки AzaharSf, номер которого она пишет в
+// sys.gammaos.azahar_nano.host_pid перед запуском сеанса. Без номера (прокладка без этой
+// записи) считаем живым. Имя сверяем, чтобы не принять за неё процесс, получивший тот же номер.
+bool hostAlive() {
+    char v[PROPERTY_VALUE_MAX] = {};
+    property_get("sys.gammaos.azahar_nano.host_pid", v, "");
+    const int pid = atoi(v);
+    if (pid <= 0) return true;
+    std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
+    std::string name;
+    std::getline(f, name, '\0');
+    return name == "com.gammaos.azaharsf";
+}
 
 template <typename T>
 bool sym(T& out, const char* name) {
@@ -368,6 +392,7 @@ bool loadCore(const std::string& path) {
     sym(gCore.cheat_set_enabled, "azn_cheat_set_enabled");
     sym(gCore.cheats_save, "azn_cheats_save");
     sym(gCore.cheats_reload, "azn_cheats_reload");
+    sym(gCore.set_cheats_folder, "azn_set_cheats_folder");
     ok &= sym(gCore.is_running, "azn_is_running");
     ok &= sym(gCore.button, "azn_button");
     ok &= sym(gCore.joystick, "azn_joystick");
@@ -1141,14 +1166,37 @@ void pushConfigOverrides() {
     }
 }
 
+// RG52 Mini: подключён ли HDMI (sysfs DRM, card*-HDMI-A-*/status) - как nanoHdmiConnected().
+bool hdmiConnected() {
+    DIR* d = opendir("/sys/class/drm");
+    if (d == nullptr) return false;
+    bool connected = false;
+    while (dirent* e = readdir(d)) {
+        if (strstr(e->d_name, "-HDMI-A-") == nullptr) continue;
+        std::ifstream f(std::string("/sys/class/drm/") + e->d_name + "/status");
+        std::string s;
+        if (f >> s && s == "connected") {
+            connected = true;
+            break;
+        }
+    }
+    closedir(d);
+    return connected;
+}
+
 // Re-assert the user's clock policy (persist.gammaos.performance_mode) through the
 // vendor setclock_* services, exactly like drastic-nano: the boot trigger can race
 // or never fire when the home was stopped, and this session then ran on the
 // powersave governor at 650 MHz (measured: 2-9 fps instead of 60).
 void retriggerPowerProfile() {
     const std::string mode = prop("persist.gammaos.performance_mode", "max");
+    // RG52 Mini: у rg52-perf.sh ещё режимы 3d_game и overclock со своими службами
+    // setclock_<режим> (device/rg52mini/rg52-perf.rc); без них сеанс сбрасывал их на max.
+    // 3d_game из меню убран, оставшееся значение rg52-perf.sh применяет как stock.
     const char* svc = mode == "stock" ? "setclock_stock"
-                    : mode == "powersave" ? "setclock_powersave" : "setclock_max";
+                    : mode == "powersave" ? "setclock_powersave"
+                    : mode == "3d_game" ? "setclock_3d_game"
+                    : mode == "overclock" ? "setclock_overclock" : "setclock_max";
     property_set("ctl.start", svc);
     ALOGI("power profile %s (mode=%s)", svc, mode.c_str());
 }
@@ -1577,6 +1625,14 @@ constexpr ConfigSeed kConfigSeeds[] = {
 
 std::string seedValue(const ConfigSeed& sd) {
     if (const char* model = modelConfigDefault(sd.section, sd.key)) return model;
+    // RG52 Mini: one screen and no touchscreen - the device gives the layout that shows both
+    // 3DS screens at once and its internal resolution (Native, the owner's choice of
+    // 19.10.2026: faster on the Mali-G52): ro.gammaos.azahar_nano.layout_option and
+    // ro.gammaos.azahar_nano.resolution_factor.
+    if (strcmp(sd.key, "layout_option") == 0 || strcmp(sd.key, "resolution_factor") == 0) {
+        char v[PROPERTY_VALUE_MAX] = {};
+        if (property_get((std::string("ro.gammaos.azahar_nano.") + sd.key).c_str(), v, "") > 0) return v;
+    }
     return sd.value ? std::string(sd.value) : defaultResolutionText();
 }
 
@@ -1710,6 +1766,52 @@ std::atomic<bool> gSleepPaused{false};
 enum : int { kShortcutSave = 1, kShortcutLoad = 2, kShortcutLayout = 4 };
 std::atomic<int> gShortcuts{0};
 std::atomic<int64_t> gSavingSinceNs{0};   // a save state was requested at this time (HUD "Saving" notice)
+
+// RG52 Mini: HDMI делит видеопорт со встроенным экраном, и вывод (DRM на встроенный экран или
+// SurfaceFlinger на HDMI) выбирается при запуске. Вставили или вынули HDMI посреди игры - игра
+// сохраняется в служебный слот, эмулятор перезапускается тем же процессом (exec: init, nano и
+// прокладка AzaharSf видят тот же сеанс) и загружает слот уже на новом выводе.
+constexpr int kHdmiSlot = 11;   // последний слот ядра (SaveStateSlotCount); в меню слоты 1..10
+constexpr char kHdmiResumeEnv[] = "AZAHAR_NANO_HDMI_RESUME";
+bool gHdmiWatch = false;        // сеанс следит за HDMI (общий порт)
+bool gHdmiAtStart = false;      // HDMI при запуске - по нему выбран вывод
+bool gHdmiResume = false;       // запуск после такого перезапуска: загрузить слот
+bool gHdmiRestart = false;      // слот записан, после выхода ядра - exec
+
+std::string hdmiSlotPath() {
+    char name[40];
+    snprintf(name, sizeof(name), "/%016llX.%02d.cst", (unsigned long long)gCheatTitleId, kHdmiSlot);
+    return sStatesDir + name;
+}
+
+// Дескрипторы не переходят в новый образ (DRM, binder, ввод он открывает сам).
+void restartForHdmi(const std::string& rom) {
+    // Вынули HDMI: если HWC его так и не отпустил (видеопорт остался за «телевизором»,
+    // встроенный экран чёрный - так бывает, когда разъём меняли, пока экраном владел DRM-вывод),
+    // лечит служба устройства (ro.gammaos.hdmi_unplug_rescue, у RG52 rg52_hdmi_nano; когда HWC
+    // справился сам, она выходит). Лечение действует, только пока экран ничей: старый вывод
+    // уже закрыт, новый ещё не открыт.
+    const std::string rescue = prop("ro.gammaos.hdmi_unplug_rescue", "");
+    if (!gHostApp && !rescue.empty() && !hdmiConnected()) {
+        const std::string state = "init.svc." + rescue;
+        property_set("ctl.start", rescue.c_str());
+        for (int i = 0; i < 20 && prop(state.c_str(), "") != "running"; i++) usleep(100 * 1000);
+        for (int i = 0; i < 300 && prop(state.c_str(), "") == "running"; i++) usleep(100 * 1000);
+        ALOGI("HDMI restart: %s finished", rescue.c_str());
+    }
+    ALOGI("HDMI restart: starting again on the new output");
+    if (DIR* d = opendir("/proc/self/fd")) {
+        while (dirent* e = readdir(d)) {
+            const int fd = atoi(e->d_name);
+            if (fd > 2 && fd != dirfd(d)) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+        closedir(d);
+    }
+    setenv(kHdmiResumeEnv, "1", 1);
+    fflush(nullptr);
+    execl("/proc/self/exe", "azahar-nano", rom.c_str(), (char*)nullptr);
+    ALOGE("HDMI restart: exec failed: %s", strerror(errno));
+}
 
 bool shaderCacheRebuilding() {
     return gCore.shader_cache_rebuilding && gCore.shader_cache_rebuilding() != 0;
@@ -2221,6 +2323,45 @@ static void exportMaliEnv() {
           getenv("MALI_DFC_ALLOW_PILOTS"));
 }
 
+// RG52 Mini: deadline pacing (persist.gammaos.azahar_nano.drm_deadline, DRM path) lands the
+// swaps of a game that keeps up one panel period apart, but a game that cannot keep up pays
+// for it: Castlevania: Mirror of Fate (GPU-bound, ~17 fps) ran 4% faster without it (three
+// alternating pairs, 25.10.2026), the idea from the dArkOS port. So it goes off after 5 s in a
+// row below 90% speed and back on after 5 s at 98% or more. Speed, not the game's frame rate:
+// a 30 fps game at full speed must keep it. persist.gammaos.azahar_nano.deadline_auto=0 leaves
+// it as configured.
+static bool gDeadlineAuto = false;
+
+static void deadlineAutoTick(double speed, bool menuOpen) {
+    static bool on = true;
+    static int slow = 0, fast = 0;
+    if (!gDeadlineAuto || !gCore.set_deadline_pacing) return;
+    const int pending = gCore.compiles_pending ? gCore.compiles_pending() : 0;
+    // Not a game speed reading (as in dynResTick), or the device sleeping.
+    if (menuOpen || sFastForward || gLoadScreenOn || gSleepPaused || pending > 0 ||
+        speed < 0.05 || speed > 1.5) {
+        slow = fast = 0;
+        return;
+    }
+    if (on) {
+        slow = speed < 0.90 ? slow + 1 : 0;
+        if (slow >= 5) {
+            on = false;
+            slow = 0;
+            gCore.set_deadline_pacing(0);
+            ALOGI("pacing: speed %.0f%%, below 90%% for 5 s: deadline pacing off", speed * 100.0);
+        }
+    } else {
+        fast = speed >= 0.98 ? fast + 1 : 0;
+        if (fast >= 5) {
+            on = true;
+            fast = 0;
+            gCore.set_deadline_pacing(1);
+            ALOGI("pacing: speed %.0f%% for 5 s: deadline pacing back on", speed * 100.0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     // (init, after an emulator killed in a Netplay session without a router: azahar-nano.rc)
     if (argc > 1 && !strcmp(argv[1], "--net-restore")) {
@@ -2353,7 +2494,9 @@ int main(int argc, char** argv) {
             {"light_max", "0"}, {"no_shadow_map", "0"}, {"async_gpu", ""}, {"fs_grid", "5"}, {"same_panel", "1"},
             {"cover_skip", "1"},    {"depth_first", "0"},
             {"hybrid", "1"},    {"pipe_workers", "2"},  {"hold_incomplete", "6"},
-            {"frameskip", ""},  {"frameskip_blend", ""}, {"nce", ""}, {"nce_clock", ""}};
+            {"frameskip", ""},  {"frameskip_blend", ""}, {"nce", ""}, {"nce_clock", ""},
+            // RG52 Mini: the stereo switches (empty: the core's defaults by title ID)
+            {"stereo_skip", ""}, {"async_gpu_flush_lag", ""}};
         std::string published;
         for (const auto& [key, def] : kCoreProps) {
             const std::string name = std::string("persist.gammaos.azahar_nano.") + key;
@@ -2376,7 +2519,25 @@ int main(int argc, char** argv) {
     }
     // DRM direct by default (the presenter that paces both panels at 60 flips a second);
     // the SurfaceFlinger backend takes over below when the DRM panels do not come up.
-    const std::string backend = prop("persist.gammaos.azahar_nano.backend", "drm");
+    std::string backend = prop("persist.gammaos.azahar_nano.backend", "drm");
+    gHostApp = prop("sys.gammaos.azahar_nano.host", "") == "app";
+    if (gHostApp) {
+        ALOGI("started from Android (AzaharSf): SurfaceFlinger backend");
+        backend = "sf";
+    }
+    // RG52 Mini: встроенный экран и HDMI сидят на одном видеопорту (мост rk628), и пока HDMI
+    // подключён, встроенный экран погашен. DRM-вывод занял бы порт под встроенный экран,
+    // поэтому с HDMI сеанс идёт через SurfaceFlinger - на телевизор (SfWindows).
+    if (property_get_bool("ro.gammaos.hdmi_shares_panel_port", false)) {
+        gHdmiWatch = prop("persist.gammaos.azahar_nano.hdmi_restart", "1") == "1";
+        gHdmiAtStart = hdmiConnected();
+        if (backend == "drm" && gHdmiAtStart) {
+            ALOGI("HDMI connected on the panel's video port: SurfaceFlinger backend");
+            backend = "sf";
+        }
+    }
+    gHdmiResume = getenv(kHdmiResumeEnv) != nullptr;
+    unsetenv(kHdmiResumeEnv);
     ALOGI("rom=%s core=%s user=%s backend=%s", rom.c_str(), coreLib.c_str(), userDir.c_str(),
           backend.c_str());
 
@@ -2410,6 +2571,17 @@ int main(int argc, char** argv) {
         gCore.set_user_folder(dataDir.c_str());
     }
     ALOGI("private root %s, user folder %s", userDir.c_str(), dataDir.c_str());
+    // RG52 Mini: cheats in the folder shared with dArkOS (kCheatsDirDefault). A core without
+    // azn_set_cheats_folder keeps <user folder>/cheats, and CheatDb follows it there.
+    gCheatsDir = dataDir + "/cheats";
+    if (gCore.set_cheats_folder) {
+        const std::string shared = prop("persist.gammaos.azahar_nano.cheats_dir", kCheatsDirDefault);
+        if (!shared.empty()) {
+            gCore.set_cheats_folder(shared.c_str());
+            gCheatsDir = shared;
+        }
+    }
+    ALOGI("cheats folder %s", gCheatsDir.c_str());
     sShaderRoot = userDir + "/shaders/vulkan";
     sPrivateRoot = userDir;
     sSessionDataDir = dataDir;
@@ -2602,6 +2774,7 @@ int main(int argc, char** argv) {
         panels = drm.create();
         if (panels == 0) ALOGE("DRM backend failed, falling back to SurfaceFlinger");
     }
+    sf.setWaitExternal(gHdmiAtStart);
     if (panels == 0) panels = sf.create();
     const bool drmActive = useDrm && drm.count() > 0;
     if (panels == 0) {
@@ -2630,10 +2803,12 @@ int main(int argc, char** argv) {
     // A DRM top panel that is physically landscape but scans out portrait (the
     // Duo Lite DSI, install rotation 90) gets the layout rendered upright. The
     // SurfaceFlinger backend hands the core the already-rotated logical window.
+    static int sCoreUpright = -1;   // RG52 Mini: what the touch cursor lays out (-1: config.ini)
     if (drmActive) {
         const bool upright = drm.isPortrait(0) &&
                              prop("persist.gammaos.azahar_nano.drm_upright", "1") == "1";
         gCore.set_upright(upright ? 1 : 0);
+        sCoreUpright = upright ? 1 : 0;
         // A top panel mounted upside down (persist.gsf.rot.<port>=180, the RG DS) whose
         // plane does not rotate: the core draws the primary window turned, the way the
         // home turns its own frames there.
@@ -2652,7 +2827,11 @@ int main(int argc, char** argv) {
         gCore.set_present_mode(fifo ? 1 : 0, extra);
         // Even swap cadence: the scanout presenter shows one frame per vblank, so
         // the emulator's swaps must land one frame period apart.
-        gCore.set_deadline_pacing(prop("persist.gammaos.azahar_nano.drm_deadline", "1") == "1" ? 1 : 0);
+        {
+            const bool deadline = prop("persist.gammaos.azahar_nano.drm_deadline", "1") == "1";
+            gCore.set_deadline_pacing(deadline ? 1 : 0);
+            gDeadlineAuto = deadline && prop("persist.gammaos.azahar_nano.deadline_auto", "1") == "1";
+        }
         // Pace to the panel's exact refresh (the DSI runs 59.8 Hz, not 60): one
         // emulated frame per real vblank, so no frame is dropped every few seconds.
         // The mode timings are nominal (the DSI reports 60.000 while it flips at
@@ -2680,6 +2859,10 @@ int main(int argc, char** argv) {
     static azahar_nano::DrmWindows* sDrm = nullptr;
     static azahar_nano::SfWindows* sSf = nullptr;
     static bool sOverlayReady = false;
+    // RG52 Mini: the touch cursor on the right stick (TouchCursor.h) and the hook that applies
+    // persist.gammaos.azahar_nano.right_stick (set up with the input below).
+    static azahar_nano::TouchCursor sCursor;
+    static std::function<void(const std::string&)> sApplyRightStick;
     {
         if (drmActive) {
             sDrm = &drm;
@@ -2776,6 +2959,7 @@ int main(int argc, char** argv) {
                 sInput->setStickDpadSwap(
                     azahar_nano::settings::getBool("persist.gammaos.azahar_nano.stick_dpad_swap", false));
             }
+            if (sApplyRightStick) sApplyRightStick(prop("persist.gammaos.azahar_nano.right_stick", "auto"));
             // The screen shaders by the rule, which reads the override's shaders, resolution
             // and scaled screens.
             applyScreenShaders();
@@ -2802,6 +2986,7 @@ int main(int argc, char** argv) {
         oa.lidSwitch = [] { return sInput && sInput->lidSwitchOnly(); };
         oa.setLidDelay = [](bool on) { if (sInput) sInput->setLidDelay(on); };
         oa.setStickDpadSwap = [](bool on) { if (sInput) sInput->setStickDpadSwap(on); };
+        oa.setRightStick = [](const std::string& v) { if (sApplyRightStick) sApplyRightStick(v); };
         oa.setPanelOverlay = [](int panel, bool on) { gSetOverlayActive(panel, on); };
         // the frozen game behind the drawer: the frames the panels show (the DRM presenter's;
         // SurfaceFlinger composes the menu over the game itself)
@@ -2952,8 +3137,8 @@ int main(int argc, char** argv) {
         }
         // Cheats: the core keeps the list; the files around it are CheatDb's (the user's own
         // cheats come first in the merged file, so the first customCount indices are theirs).
-        static std::string sDataDir;
-        sDataDir = dataDir;
+        static std::string sCheatsDir;
+        sCheatsDir = gCheatsDir;
         if (gCore.cheat_count && gCore.cheat_get && gCore.cheat_set_enabled && gCore.cheats_save &&
             gCore.cheats_reload) {
             oa.cheatCount = [] { return gCore.cheat_count(); };
@@ -2972,15 +3157,15 @@ int main(int argc, char** argv) {
             oa.cheatAddCustom = [](const std::string& name, const std::string& code, std::string* err) {
                 // the core's enabled marks go to the file first, so the re-merge keeps them
                 gCore.cheats_save();
-                if (!azahar_nano::cheatdb::addCustom(sDataDir, gCheatTitleId, name, code, err)) return false;
-                gCheatCustomCount = azahar_nano::cheatdb::prepare(sDataDir, gCheatTitleId);
+                if (!azahar_nano::cheatdb::addCustom(sCheatsDir, gCheatTitleId, name, code, err)) return false;
+                gCheatCustomCount = azahar_nano::cheatdb::prepare(sCheatsDir, gCheatTitleId);
                 gCore.cheats_reload();
                 return true;
             };
             oa.cheatRemoveCustom = [](int customIndex) {
                 gCore.cheats_save();
-                if (!azahar_nano::cheatdb::removeCustom(sDataDir, gCheatTitleId, customIndex)) return false;
-                gCheatCustomCount = azahar_nano::cheatdb::prepare(sDataDir, gCheatTitleId);
+                if (!azahar_nano::cheatdb::removeCustom(sCheatsDir, gCheatTitleId, customIndex)) return false;
+                gCheatCustomCount = azahar_nano::cheatdb::prepare(sCheatsDir, gCheatTitleId);
                 gCore.cheats_reload();
                 return true;
             };
@@ -2990,9 +3175,9 @@ int main(int argc, char** argv) {
                 snprintf(tid, sizeof(tid), "%016llX", (unsigned long long)gCheatTitleId);
                 // shown in the form the user's file manager uses, not the backing path
                 return "Title " + std::string(tid) + ": your cheats in " +
-                       nano_storage::appPath(azahar_nano::cheatdb::customFile(sDataDir, gCheatTitleId)) +
+                       nano_storage::appPath(azahar_nano::cheatdb::customFile(sCheatsDir, gCheatTitleId)) +
                        ", the merged list in " +
-                       nano_storage::appPath(azahar_nano::cheatdb::cheatFile(sDataDir, gCheatTitleId)) +
+                       nano_storage::appPath(azahar_nano::cheatdb::cheatFile(sCheatsDir, gCheatTitleId)) +
                        ", the database " +
                        azahar_nano::cheatdb::databasePath();
             };
@@ -3194,6 +3379,7 @@ int main(int argc, char** argv) {
         }
         ALOGI("menu open");
         if (gStallScreenOn.exchange(false)) ALOGI("stall screen closed for the menu");
+        sCursor.release();   // RG52 Mini: no touch stays down behind the menu
         gCore.pause(true);
         // (the menu's thread puts its windows on the panels before its first frame)
         overlay.open();
@@ -3215,6 +3401,52 @@ int main(int argc, char** argv) {
     icb.lid = [](bool closed) {
         ALOGI("lid %s -> shell %s", closed ? "closed" : "open", closed ? "closed" : "open");
         if (gCore.setShellOpen) gCore.setShellOpen(closed ? 0 : 1);
+    };
+    // RG52 Mini: the right stick as the touch cursor. Nothing moves or touches behind the menu
+    // or the loading screen.
+    icb.cursorStick = [](float x, float y) {
+        if (overlay.isOpen() || gLoadScreenOn) sCursor.setStick(0.0f, 0.0f);
+        else sCursor.setStick(x, y);
+    };
+    icb.cursorPress = [](bool p) {
+        if (p && (overlay.isOpen() || gLoadScreenOn)) return;
+        sCursor.setPressed(p);
+    };
+    // persist.gammaos.azahar_nano.right_stick: auto (the cursor when no touchscreen was found),
+    // cursor, both (cursor and C-stick) or cstick.
+    sApplyRightStick = [](const std::string& v) {
+        int mode = azahar_nano::kRightStickCStick;
+        if (v == "cursor") mode = azahar_nano::kRightStickCursor;
+        else if (v == "both") mode = azahar_nano::kRightStickBoth;
+        else if (v != "cstick" && !(sInput && sInput->hasTouchscreen())) mode = azahar_nano::kRightStickCursor;
+        // An upright window is turned back by the cursor. A panel mounted turned by 180 degrees
+        // needs nothing more: the core draws the window turned (azn_set_primary_turn) and the
+        // HUD draws turned too, so both cancel the mount and the player sees the upright layout.
+        if (mode != azahar_nano::kRightStickCStick && !sCursor.running()) {
+            azahar_nano::TouchCursor::Hooks h;
+            h.touch = [](float x, float y, bool p) { gCore.touch(x, y, p); };
+            h.touchMoved = [](float x, float y) { gCore.touch_moved(x, y); };
+            // The core's window is the panel times its render scale (toWindow above).
+            h.sizes = [](uint32_t* ww, uint32_t* wh, uint32_t* pw, uint32_t* ph) {
+                const float k = sDrm ? sDrm->renderScale(0) : 1.0f;
+                *pw = sPanelW[0];
+                *ph = sPanelH[0];
+                *ww = (uint32_t)std::lround(sPanelW[0] * k);
+                *wh = (uint32_t)std::lround(sPanelH[0] * k);
+            };
+            h.config = [](const char* s, const char* k) { return configGet(s, k); };
+            h.upright = [] {
+                return sCoreUpright >= 0 ? sCoreUpright == 1
+                                         : configGet("Layout", "upright_screen") == "true";
+            };
+            if (!sCursor.start(gCore.handle, h)) mode = azahar_nano::kRightStickCStick;
+        } else if (mode == azahar_nano::kRightStickCStick) {
+            sCursor.stop();
+        }
+        if (sInput) sInput->setRightStickMode(mode);
+        ALOGI("right stick: %s -> %s", v.c_str(),
+              mode == azahar_nano::kRightStickCursor ? "touch cursor"
+              : mode == azahar_nano::kRightStickBoth ? "C-stick and touch cursor" : "C-stick");
     };
     // The sleep and the wake of a held lid switch go through the home's sleep services
     // (sys.gammaos.nano.dosleep / dowake: init sends PowerManager the sleep or the wake key),
@@ -3240,6 +3472,7 @@ int main(int argc, char** argv) {
     icb.captured = [](int phys) { overlay.onCapture(phys); };
     input.setLidDelay(azahar_nano::settings::getBool("persist.gammaos.azahar_nano.phys_lid_close", true));
     input.start(icb, bottom != nullptr, bottom ? 1 : 0);
+    sApplyRightStick(prop("persist.gammaos.azahar_nano.right_stick", "auto"));
 
     // Core performance stats every 2 s while running (persist.gammaos.azahar_nano.perf_log=1
     // or always during bring-up).
@@ -3267,6 +3500,7 @@ int main(int argc, char** argv) {
             const bool off = strcmp(v, "off") == 0;
             if (off && !asleep) {
                 asleep = true;
+                sCursor.release();   // RG52 Mini: no touch stays down through the sleep
                 pausedForSleep = !overlay.isOpen();
                 if (pausedForSleep) {
                     gSleepPaused = true;
@@ -3283,21 +3517,16 @@ int main(int argc, char** argv) {
                         prop("persist.gammaos.azahar_nano.sleep_sink_swap", "0") == "1";
                 if (sinkSwapped) gCore.sleep(true);
                 if (sInput) sInput->setParked(true);   // a Back held under the sleep must not exit
-                android::nanobl::nanoBacklightSet(0);
-                if (sDrm) sDrm->panelsOff();           // the pipes too: a blank frame still scans
+                // Из Android подсветку гасит и возвращает сам Android, а уровень nano
+                // (persist.gammaos.nano.brightness) сбил бы яркость системы.
+                if (!gHostApp) android::nanobl::nanoBacklightSet(0);
                 android::nano_session_hw::releaseClusterCores();   // the cores may sleep with the device
                 android::nano_session_hw::dpClkRestore();
                 ALOGI("sleep: screen off, core %s, backlights off",
                       pausedForSleep ? "paused" : "left as the menu has it");
             } else if (!off && asleep) {
                 asleep = false;
-                if (sDrm && sDrm->panelsAreOff()) {
-                    // the DP bridge needs a moment after its power-down: retry for up to 3 s
-                    int tries = 12;   // 3 s at 250 ms
-                    while (!sDrm->panelsOn() && --tries > 0) usleep(250 * 1000);
-                    if (sDrm->panelsAreOff()) ALOGW("sleep: a panel did not come back after the sleep");
-                }
-                android::nanobl::nanoBacklightSet(azahar_nano::brightnessLevel());
+                if (!gHostApp) android::nanobl::nanoBacklightSet(azahar_nano::brightnessLevel());
                 if (sInput) sInput->setParked(false);
                 android::nano_session_hw::holdClusterCores("sys.gammaos.azahar_nano.core_ctl_hold");
                 if (sinkSwapped) gCore.sleep(false);
@@ -3321,9 +3550,72 @@ int main(int argc, char** argv) {
         uint64_t lastFlips = 0;
         int64_t lastFlipNs = 0;
         float blitFps = 0.0f;
+        int hostGone = 0;
         while (!gExitRequested) {
             for (int i = 0; i < 10 && !gExitRequested; i++) {
                 usleep(100 * 1000);
+                // sys.gammaos.azahar_nano.quit=1: leave through the normal exit path (the
+                // save of the running state and session_done), as long-press Back does.
+                // AzaharSf sets it when its activity goes away mid-session.
+                // RG52 Mini: only once the game runs. Before that gCore.stop() does nothing,
+                // the game would start anyway and this thread would stop watching; a quit
+                // set while the game loads waits for it. A stale one from a killed session
+                // is cleared by azahar-nano.rc when the next session starts.
+                if (gCore.is_running() && prop("sys.gammaos.azahar_nano.quit", "") == "1") {
+                    property_set("sys.gammaos.azahar_nano.quit", "");
+                    ALOGI("quit requested");
+                    gExitRequested = true;
+                    if (gCore.stop) gCore.stop();   // the core runs until told, as in onTerm
+                    break;
+                }
+                // RG52 Mini: перезапуск при смене HDMI (см. kHdmiSlot). После перезапуска -
+                // загрузка слота через секунду после старта игры.
+                if (gHdmiResume && gCore.is_running()) {
+                    static int sWait = 0;
+                    if (++sWait >= 10) {
+                        gHdmiResume = false;
+                        ALOGI("HDMI restart: loading slot %d", kHdmiSlot);
+                        if (sOa.loadState) sOa.loadState(kHdmiSlot);
+                    }
+                }
+                if (gHdmiWatch && !gHdmiResume && gCheatTitleId && gCore.is_running() &&
+                    !gSleepPaused) {
+                    static int sPoll = 0, sChanged = 0;
+                    if (++sPoll >= 5) {
+                        sPoll = 0;
+                        sChanged = hdmiConnected() != gHdmiAtStart ? sChanged + 1 : 0;
+                    }
+                    // 1,5 с подряд в новом состоянии: дребезг разъёма игру не перезапускает.
+                    if (sChanged >= 3) {
+                        sChanged = 0;
+                        ALOGI("HDMI %s mid-game: saving to slot %d to restart on the new output",
+                              gHdmiAtStart ? "disconnected" : "connected", kHdmiSlot);
+                        // Новый файл слота (ядро пишет его под временным именем и
+                        // переименовывает) - знак, что сохранение готово.
+                        const std::string path = hdmiSlotPath();
+                        unlink(path.c_str());
+                        if (overlay.isOpen()) overlay.close();
+                        gSetOverlayActive(0, false);
+                        gCore.pause(false);
+                        gDynResSettle = 5;
+                        gCore.save_state(kHdmiSlot);
+                        bool saved = false;
+                        for (int t = 0; t < 300 && !gExitRequested && !saved; t++) {
+                            usleep(100 * 1000);
+                            saved = access(path.c_str(), F_OK) == 0;
+                        }
+                        if (saved) {
+                            gHdmiRestart = true;
+                            gExitRequested = true;
+                            if (gCore.stop) gCore.stop();
+                            break;
+                        }
+                        // Без сохранения не перезапускаем: игра идёт дальше, как есть.
+                        ALOGE("HDMI restart: slot %d was not written, staying on this output",
+                              kHdmiSlot);
+                        gHdmiWatch = false;
+                    }
+                }
                 dynResFast();
                 {
                     static bool sFirst = true;
@@ -3594,6 +3886,20 @@ int main(int argc, char** argv) {
                     gCore.stop();
                 }
             }
+            // RG52 Mini: сеанс из Android держит прокладка AzaharSf. Если её процесс убит
+            // (обновление пакета, нехватка памяти), onDestroy с quit не приходит, и слой игры
+            // остался бы поверх лаунчера, а клавиши уходили бы ему. Два промаха подряд
+            // (около 2 с) - выход тем же путём, что и quit; как и quit, только когда игра уже
+            // идёт (до этого gCore.stop() ничего не делает).
+            if (gHostApp && !gExitRequested && gCore.is_running()) {
+                if (hostAlive()) {
+                    hostGone = 0;
+                } else if (++hostGone >= 2) {
+                    ALOGW("host AzaharSf is gone, quitting");
+                    gExitRequested = true;
+                    if (gCore.stop) gCore.stop();
+                }
+            }
             if (gExitRequested || !gCore.is_running()) continue;
             // Pace the emulator to the top panel's real refresh: one emulated frame
             // per vblank, so no frame is dropped or repeated every few seconds.
@@ -3815,6 +4121,7 @@ int main(int argc, char** argv) {
                 sHudStatsSeq++;
             }
             dynResTick(st.emulation_speed, overlay.isOpen());
+            deadlineAutoTick(st.emulation_speed, overlay.isOpen());
         }
     });
 
@@ -3833,6 +4140,7 @@ int main(int argc, char** argv) {
         HudScreen hudScreen;
         uint32_t lastRegions = 0;
         uint64_t lastSeq = ~0ull;
+        uint64_t lastCursorSeq = ~0ull;
         // The volume slider: Android changes the level from the volume keys and publishes it
         // (persist.gammaos.nano.volume / volmax) also while a game holds the panels; a change
         // shows the home's slider for a second and a half. One look at the property's serial
@@ -4031,15 +4339,18 @@ int main(int argc, char** argv) {
                 if (volPct >= 0 && (now >= volUntilNs || !live)) volPct = -1;
             }
             const bool volume = volPct >= 0;
-            const bool want = fps || frameRow || ff || toast > 0.0f || saving > 0.0f || stateFail > 0.0f || badge || volume;
+            // RG52 Mini: the touch cursor goes anywhere, so the whole HUD shows while it does.
+            const azahar_nano::TouchCursor::State cur = sCursor.state();
+            const bool cursorOn = live && cur.visible && cur.winW && cur.winH;
+            const bool want = fps || frameRow || ff || toast > 0.0f || saving > 0.0f || stateFail > 0.0f || badge || volume || cursorOn;
             // (the badge goes anywhere on the panel: both strips, which is the whole HUD)
-            const uint32_t regions = badge ? azahar_nano::kHudTop | azahar_nano::kHudBottom
+            const uint32_t regions = badge || cursorOn ? azahar_nano::kHudTop | azahar_nano::kHudBottom
                                      : (fps || frameRow || ff || volume ? azahar_nano::kHudTop : 0u) |
                                        (toast > 0.0f || saving > 0.0f || stateFail > 0.0f ? azahar_nano::kHudBottom : 0u);
             const uint64_t seq = sHudStatsSeq.load();
             const bool animating = toast > 0.0f || saving > 0.0f || stateFail > 0.0f || badge;
             if (want && (animating || seq != lastSeq || regions != lastRegions || volPct != lastVolPct || !hudOn ||
-                         frameNo != lastFrameNo)) {
+                         frameNo != lastFrameNo || (cursorOn && cur.seq != lastCursorSeq))) {
                 lastFrameNo = frameNo;
                 azahar_nano::Hud::Frame f;
                 f.fps = fps;
@@ -4070,6 +4381,14 @@ int main(int argc, char** argv) {
                                                : 0u;
                     sDrm->setHudStrip(0, strip);
                 }
+                if (cursorOn) {
+                    f.cursor = true;
+                    f.cursorPressed = cur.pressed;
+                    f.cursorX = cur.x / (float)cur.winW;
+                    f.cursorY = cur.y / (float)cur.winH;
+                    f.cursorR = cur.radius / (float)cur.winW;
+                }
+                lastCursorSeq = cur.seq;
                 const uint32_t reach = hud.render(f);
                 sHudLastReach = reach;
                 if (sDrm) {
@@ -4120,7 +4439,8 @@ int main(int argc, char** argv) {
                 bottomOn = false;
             }
             // (the badge moves every frame the panel shows; the notices at half that)
-            usleep(badge || frameRow ? 16 * 1000 : animating || gStallScreenOn ? 33 * 1000 : 100 * 1000);
+            // RG52 Mini: the touch cursor follows the stick at the panel rate too.
+            usleep(badge || frameRow || sCursor.running() ? 16 * 1000 : animating || gStallScreenOn ? 33 * 1000 : 100 * 1000);
         }
     });
 
@@ -4134,7 +4454,7 @@ int main(int argc, char** argv) {
     // The cheat file the core loads at boot: the user's own cheats + the database.
     if (gCore.rom_title_id) {
         gCheatTitleId = gCore.rom_title_id(rom.c_str());
-        if (gCheatTitleId) gCheatCustomCount = azahar_nano::cheatdb::prepare(dataDir, gCheatTitleId);
+        if (gCheatTitleId) gCheatCustomCount = azahar_nano::cheatdb::prepare(gCheatsDir, gCheatTitleId);
         else ALOGW("cheats: no title id for %s", rom.c_str());
         shaderStartBegin(gCheatTitleId);
         sessionBegin(gCheatTitleId);
@@ -4160,6 +4480,7 @@ int main(int argc, char** argv) {
     // (a Wi-Fi network opened or joined for Netplay does not outlive the game)
     azahar_nano::netlink::restoreNow();
     gExitRequested = true;
+    sCursor.stop();
     perfThread.join();
     hudThread.join();
     ALOGI("core returned %d", result);
@@ -4177,6 +4498,7 @@ int main(int argc, char** argv) {
     if (dataDir != userDir) fixMediaTree(dataDir);
     android::nano_session_hw::releaseClusterCores();
     android::nano_session_hw::dpClkRestore();
+    if (gHdmiRestart) restartForHdmi(rom);   // возвращается, только если exec не удался
     sessionDone();
     // Leave without running static destructors: a library thread can still be running at
     // this point (the core's audio backend, log and worker threads), and destroying a

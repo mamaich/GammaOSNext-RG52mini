@@ -53,6 +53,10 @@ public:
         // caller fades it) and the spinner angle in turns.
         float toastAlpha = 0.0f;
         float spin = 0.0f;
+        // RG52 Mini: the touch cursor (TouchCursor.h) - centre and radius as fractions of the
+        // HUD's width (x, r) and height (y); amber while R3 touches.
+        bool cursor = false, cursorPressed = false;
+        float cursorX = 0.0f, cursorY = 0.0f, cursorR = 0.0f;
         // "Saving" notice in the same corner (a save state is being written: the frame
         // drop it brings has a reason on screen); opacity 0..1, faded by the caller.
         float saveAlpha = 0.0f;
@@ -95,6 +99,8 @@ private:
     // makes the badge's picture in this colour and uploads it in place of the last one
     bool makeBadge(int panelShort, int colour);
     void dropBadge();
+    // RG52 Mini: the touch cursor (TouchCursor.h)
+    void drawCursor(MenuDrawList& L, const Frame& f);
     EGLDisplay mDpy = EGL_NO_DISPLAY;
     EGLSurface mSurf = EGL_NO_SURFACE;
     EGLContext mCtx = EGL_NO_CONTEXT;

@@ -233,6 +233,7 @@ uint32_t Hud::render(const Frame& f) {
         if (f.badge) drawBadge(L, f);
         else dropBadge();
     }
+    if (f.cursor) drawCursor(L, f);
     mMenu.Render(MenuPanel::Top);
     eglSwapBuffers(mDpy, mSurf);
     eglMakeCurrent(mDpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -281,6 +282,21 @@ void Hud::dropBadge() {
     mBadgeImg = NoImage;
     mBadgeColour = -1;
     std::vector<uint8_t>().swap(mBadgeRgba);
+}
+
+// RG52 Mini: the touch cursor - a white disc in a dark ring (reads over light and dark
+// scenes), amber while R3 touches the screen, with a dot in the middle on the exact spot.
+// Centre and radius come as fractions of the HUD's width (x, r) and height (y).
+void Hud::drawCursor(MenuDrawList& L, const Frame& f) {
+    const MenuUnits& u = L.Units();
+    const float px = 1.0f / u.PxPerUnit;
+    const float cx = f.cursorX * u.W, cy = f.cursorY * u.H;
+    const float r = std::max(4.0f * px, f.cursorR * u.W);
+    const float ri = r * 0.72f, rd = std::max(1.5f * px, r * 0.18f);
+    L.Disc(cx, cy, r, 0x000000, 0.6f);
+    if (f.cursorPressed) L.Disc(cx, cy, ri, 0xFFBF33, 0.9f);
+    else L.Disc(cx, cy, ri, 0xFFFFFF, 0.75f);
+    L.Disc(cx, cy, rd, 0x000000, 0.9f);
 }
 
 // The counter and the fast forward badge: melonds-nano's box, laid out in font pixels and drawn

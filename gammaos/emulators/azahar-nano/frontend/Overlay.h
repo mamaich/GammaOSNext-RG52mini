@@ -153,6 +153,8 @@ struct OverlayActions {
     std::function<bool()> lidSwitch;
     std::function<void(bool on)> setLidDelay;
     std::function<void(bool on)> setStickDpadSwap;
+    // RG52 Mini: persist.gammaos.azahar_nano.right_stick changed (auto, cursor, both, cstick).
+    std::function<void(const std::string& mode)> setRightStick;
     std::function<void(int screen, int shader)> setLcdShader;  // 0 top, 1 bottom
     // Both screens' shaders by the frontend's rule (main.cpp, effectiveLcdShader): the user's
     // own, else Sharp Bilinear on a screen drawn smaller than the area it is shown on (lowered by

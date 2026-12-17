@@ -5,6 +5,7 @@
 #include "NanoInput.h"
 #include "NanoDrmBandwidth.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -45,6 +46,24 @@ using namespace android;
 namespace azahar_nano {
 
 namespace {
+
+// RG52 Mini: the HDMI cable state (sysfs DRM, card*-HDMI-A-*/status), as main.cpp's hdmiConnected().
+bool hdmiCableIn() {
+    DIR* d = opendir("/sys/class/drm");
+    if (d == nullptr) return false;
+    bool connected = false;
+    while (dirent* e = readdir(d)) {
+        if (strstr(e->d_name, "-HDMI-A-") == nullptr) continue;
+        std::ifstream f(std::string("/sys/class/drm/") + e->d_name + "/status");
+        std::string s;
+        if (f >> s && s == "connected") {
+            connected = true;
+            break;
+        }
+    }
+    closedir(d);
+    return connected;
+}
 
 uint32_t findProp(int fd, uint32_t objId, uint32_t objType, const char* name) {
     drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, objId, objType);
@@ -204,6 +223,12 @@ static int panelMountDeg(int port) {
     };
     char val[PROPERTY_VALUE_MAX] = {};
     int deg = 0;
+    // RG52 Mini: the upright layout turns the picture the way the Duo Lite panel needs; the
+    // RG52 panel sits the other way round (also an ORIENTATION_90 install), so its picture came
+    // out upside down. The device says so itself: ro.gammaos.azahar_nano.top_turn=180.
+    if (port <= 0 && property_get("ro.gammaos.azahar_nano.top_turn", val, "") > 0) {
+        return toDeg(val) == 180 ? 180 : 0;
+    }
     if (port <= 0) {
         if (property_get("ro.surface_flinger.primary_display_orientation", val, "") > 0) deg = toDeg(val);
     } else {
@@ -276,8 +301,14 @@ bool DrmWindows::enumerate() {
     for (int i = 0; i < res->count_connectors; i++) {
         drmModeConnectorPtr c = drmModeGetConnector(mFd, res->connectors[i]);
         if (!c) continue;
+        // RG52 Mini: HDMI - не панель, как и у nano (NanoDisplays.h): на RK3562 он делит со
+        // встроенным экраном единственный CRTC, а внешний дисплей ведёт DisplayManager.
+        // С подключённым HDMI сеанс идёт через SurfaceFlinger (main.cpp, SfWindows).
+        const bool external = c->connector_type == DRM_MODE_CONNECTOR_HDMIA ||
+                              c->connector_type == DRM_MODE_CONNECTOR_HDMIB ||
+                              c->connector_type == DRM_MODE_CONNECTOR_WRITEBACK;
         if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0 &&
-            c->connector_type != DRM_MODE_CONNECTOR_VIRTUAL) {
+            c->connector_type != DRM_MODE_CONNECTOR_VIRTUAL && !external) {
             DrmPanel p;
             p.connId = c->connector_id;
             p.isDsi = c->connector_type == DRM_MODE_CONNECTOR_DSI;
@@ -605,93 +636,6 @@ bool DrmWindows::modeset() {
     ALOGI("DRM: modeset done on %zu panel(s)", mPanels.size());
     restoreBandwidth();
     return true;
-}
-
-// Re-light a panel whose flips are refused (after a device sleep): the CRTC active with its
-// mode, the connector on it, the plane with its whole state and this frame, in one blocking
-// commit that may modeset. The caller's flip bookkeeping is already cleared.
-bool DrmWindows::recoverPanel(DrmPanel& p, uint32_t fb, uint32_t w, uint32_t h) {
-    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
-    drmModeAtomicAddProperty(req, p.crtcId, p.cActive, 1);
-    drmModeAtomicAddProperty(req, p.crtcId, p.cModeId, p.modeBlob);
-    drmModeAtomicAddProperty(req, p.connId, p.connCrtcId, p.crtcId);
-    drmModeAtomicAddProperty(req, p.planeId, p.pFbId, fb);
-    drmModeAtomicAddProperty(req, p.planeId, p.pCrtcId, p.crtcId);
-    drmModeAtomicAddProperty(req, p.planeId, p.pSrcX, 0);
-    drmModeAtomicAddProperty(req, p.planeId, p.pSrcY, 0);
-    drmModeAtomicAddProperty(req, p.planeId, p.pSrcW, (uint64_t)w << 16);
-    drmModeAtomicAddProperty(req, p.planeId, p.pSrcH, (uint64_t)h << 16);
-    drmModeAtomicAddProperty(req, p.planeId, p.pCrtcX, 0);
-    drmModeAtomicAddProperty(req, p.planeId, p.pCrtcY, 0);
-    drmModeAtomicAddProperty(req, p.planeId, p.pCrtcW, p.width);
-    drmModeAtomicAddProperty(req, p.planeId, p.pCrtcH, p.height);
-    if (p.pRotation && p.rotationValue) {
-        drmModeAtomicAddProperty(req, p.planeId, p.pRotation, p.rotationValue);
-    }
-    // The HUD plane comes back unbound in the same commit. A deep sleep (USB unplugged, the
-    // SoC suspended) powers the display controller down and resets every pipe; the driver
-    // restores the planes the re-light commit carries, but the HUD plane stayed bound from
-    // before the sleep (the legacy disable leaves it on the CRTC) and its frames keep the
-    // same state, so its pipe was never programmed again and filled the Duo Lite top panel
-    // with solid blue until a menu close unbound and rebound it. Unbound here, the next
-    // frame binds it as a new plane with its whole state (addHudProps).
-    const int hudProps = drmModeAtomicGetCursor(req);
-    if (p.hudPlaneId) {
-        drmModeAtomicAddProperty(req, p.hudPlaneId, p.hPFbId, 0);
-        drmModeAtomicAddProperty(req, p.hudPlaneId, p.hPCrtcId, 0);
-    }
-    int rc = drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-    int err = errno;
-    bool hudUnbound = false;
-    if (rc != 0 && p.hudPlaneId) {
-        // never let the HUD cost the re-light: the panel alone, as before
-        ALOGW("DRM: re-light of crtc %u with the HUD plane unbound refused (%s), retrying without",
-              p.crtcId, strerror(err));
-        drmModeAtomicSetCursor(req, hudProps);
-        rc = drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-        err = errno;
-    } else if (rc == 0 && p.hudPlaneId) {
-        p.hudCleared = true;
-        hudUnbound = true;
-    }
-    drmModeAtomicFree(req);
-    if (rc != 0) {
-        ALOGE("DRM: re-light of crtc %u refused: %s", p.crtcId, strerror(err));
-        return false;
-    }
-    ALOGI("DRM: crtc %u re-lit after refused flips%s", p.crtcId,
-          hudUnbound ? " (HUD plane unbound, the next frame binds it again)" : "");
-    p.geometrySet = true;
-    p.srcW = w;
-    p.srcH = h;
-    return true;
-}
-
-void DrmWindows::panelsOff() {
-    mPanelsOff.store(true);
-    for (auto& p : mPanels) {
-        std::lock_guard<std::mutex> lk(*p.mu);
-        // the legacy disable (no framebuffer, no connectors) is what this driver takes; an
-        // atomic ACTIVE=0 request is refused with EINVAL
-        const int rc = drmModeSetCrtc(mFd, p.crtcId, 0, 0, 0, nullptr, 0, nullptr);
-        ALOGI("DRM: crtc %u off for the sleep -> %s", p.crtcId, rc == 0 ? "OK" : strerror(errno));
-        p.hasPending = false;
-        p.flipPending = false;
-    }
-}
-
-bool DrmWindows::panelsOn() {
-    bool ok = true;
-    for (size_t i = 0; i < mPanels.size(); i++) {
-        DrmPanel& p = mPanels[i];
-        const uint32_t fb = i < mBlackFbs.size() ? mBlackFbs[i] : 0;
-        std::lock_guard<std::mutex> lk(*p.mu);
-        if (!fb || !recoverPanel(p, fb, p.width, p.height)) { ok = false; continue; }
-        p.failedFlips = 0;
-        p.geometrySet = false;   // the next game frame carries its own geometry again
-    }
-    if (ok) mPanelsOff.store(false);
-    return ok;
 }
 
 // Test-only atomic commit: can this panel's plane scan out a w x h buffer
@@ -1422,7 +1366,8 @@ void DrmWindows::captureAll() {
 }
 
 bool DrmWindows::flip(DrmPanel& p, BufferItem& item) {
-    if (mPanelsOff.load()) return false;   // asleep: the frame goes back, nothing is committed
+    // RG52 Mini: HDMI holds the panel's video port: the frame is dropped (hdmiOnPort).
+    if (hdmiOnPort(p, false)) return false;
     const uint32_t fb = importFb(p, item.mGraphicBuffer);
     if (!fb) return false;
     {
@@ -1544,6 +1489,23 @@ bool DrmWindows::flip(DrmPanel& p, BufferItem& item) {
     const uint32_t flags = mBlockingCommits ? 0u : (DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
     int rc = drmModeAtomicCommit(mFd, req, flags, reinterpret_cast<void*>((uintptr_t)p.crtcId));
     int err = errno;
+    // RG52 Mini: when the screen goes off the composer powers the CRTC down, and on the way
+    // back it binds the CRTC again with its own state; every flip of ours was refused from then
+    // on (EINVAL) and the panel stayed black behind a lit backlight. Bring the panel back and
+    // drop this frame: the next one goes up with the whole plane state. At most once a second,
+    // so a refusal the recommit does not cure still reaches the HUD fallback below.
+    if (rc != 0 && err == EINVAL && monoNs() - p.recommitNs > 1000000000LL) {
+        drmModeAtomicFree(req);
+        if (fenceFd >= 0) close(fenceFd);
+        p.hudInCommit = false;
+        {
+            std::lock_guard<std::mutex> lk(*p.mu);
+            p.hasPending = false;
+            p.flipPending = false;
+        }
+        recommit(p, "flip refused");
+        return false;
+    }
     if (rc != 0 && p.hudInCommit) {
         // The HUD plane state was refused: drop the HUD for this session (the panel
         // must keep flipping) and retry the same frame without it.
@@ -1572,22 +1534,11 @@ bool DrmWindows::flip(DrmPanel& p, BufferItem& item) {
     if (fenceFd >= 0) close(fenceFd);
     if (rc != 0) {
         ALOGE("DRM: flip commit failed on crtc %u: %s", p.crtcId, strerror(err));
-        {
-            std::lock_guard<std::mutex> lk(*p.mu);
-            p.hasPending = false;
-            p.flipPending = false;
-        }
-        // A device sleep brings the CRTCs back with no plane attached (the VOP resumes
-        // without its windows), so a minimal flip (FB_ID alone) is refused on every frame
-        // and both panels stay black until something else changes the plane state: carry
-        // the whole plane state on the next flip, and when that is refused too, re-light the
-        // panel from scratch (the first commit's modeset) with this frame.
-        p.geometrySet = false;
-        if (mPanelsOff.load()) return false;   // a commit that crossed the sleep: no re-light now
-        if (++p.failedFlips >= 2 && recoverPanel(p, fb, w, h)) p.failedFlips = 0;
+        std::lock_guard<std::mutex> lk(*p.mu);
+        p.hasPending = false;
+        p.flipPending = false;
         return false;
     }
-    p.failedFlips = 0;
     p.geometrySet = true;
     p.retirePlaneId = 0;   // the old plane is off from this flip on
     p.srcW = w;
@@ -1602,6 +1553,104 @@ bool DrmWindows::flip(DrmPanel& p, BufferItem& item) {
         // keeps the next commit out of that window.
         if (!p.isDsi && mDpPostFlipUs > 0) usleep(mDpPostFlipUs);
     }
+    return true;
+}
+
+// RG52 Mini: one panel taken over again the way modeset() did it at the start: the CRTC on in
+// our mode, our plane on its black frame with the whole state, the HUD plane off and whatever
+// the composer put on this CRTC switched off. The frames that were on the planes are free again
+// and the next flip sets the whole plane state. Nothing is done while the screen is off: the
+// framework turned the panel off then and the frames wait for the wake.
+bool DrmWindows::recommit(DrmPanel& p, const char* why) {
+    p.recommitNs = monoNs();
+    // RG52 Mini: taking the CRTC back from the composer while HDMI had the port fought it (the
+    // mode went back and forth between the panel's and the TV's), and its state broke so far
+    // that it could not let HDMI go on the unplug: the panel stayed black.
+    if (hdmiOnPort(p, true)) {
+        ALOGW("DRM: crtc %u %s while HDMI holds the video port, left to the composer", p.crtcId,
+              why);
+        return false;
+    }
+    char screen[PROPERTY_VALUE_MAX] = {};
+    property_get("sys.screen.state", screen, "on");
+    if (strcmp(screen, "off") == 0) {
+        ALOGW("DRM: crtc %u %s with the screen off, left for the wake", p.crtcId, why);
+        return false;
+    }
+    const size_t idx = (size_t)(&p - mPanels.data());
+    const uint32_t black = idx < mBlackFbs.size() ? mBlackFbs[idx] : 0;
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    drmModeAtomicAddProperty(req, p.crtcId, p.cActive, 1);
+    drmModeAtomicAddProperty(req, p.crtcId, p.cModeId, p.modeBlob);
+    drmModeAtomicAddProperty(req, p.connId, p.connCrtcId, p.crtcId);
+    if (black) {
+        drmModeAtomicAddProperty(req, p.planeId, p.pFbId, black);
+        drmModeAtomicAddProperty(req, p.planeId, p.pCrtcId, p.crtcId);
+        drmModeAtomicAddProperty(req, p.planeId, p.pSrcX, 0);
+        drmModeAtomicAddProperty(req, p.planeId, p.pSrcY, 0);
+        drmModeAtomicAddProperty(req, p.planeId, p.pSrcW, (uint64_t)p.width << 16);
+        drmModeAtomicAddProperty(req, p.planeId, p.pSrcH, (uint64_t)p.height << 16);
+        drmModeAtomicAddProperty(req, p.planeId, p.pCrtcX, 0);
+        drmModeAtomicAddProperty(req, p.planeId, p.pCrtcY, 0);
+        drmModeAtomicAddProperty(req, p.planeId, p.pCrtcW, p.width);
+        drmModeAtomicAddProperty(req, p.planeId, p.pCrtcH, p.height);
+        if (p.pRotation && p.rotationValue) {
+            drmModeAtomicAddProperty(req, p.planeId, p.pRotation, p.rotationValue);
+        }
+    }
+    if (p.hudPlaneId) {
+        drmModeAtomicAddProperty(req, p.hudPlaneId, p.hPFbId, 0);
+        drmModeAtomicAddProperty(req, p.hudPlaneId, p.hPCrtcId, 0);
+    }
+    if (p.retirePlaneId) {
+        drmModeAtomicAddProperty(req, p.retirePlaneId, p.retireFbProp, 0);
+        drmModeAtomicAddProperty(req, p.retirePlaneId, p.retireCrtcProp, 0);
+    }
+    int foreign = 0;
+    if (drmModePlaneResPtr pr = drmModeGetPlaneResources(mFd)) {
+        for (uint32_t i = 0; i < pr->count_planes; i++) {
+            drmModePlanePtr pl = drmModeGetPlane(mFd, pr->planes[i]);
+            if (!pl) continue;
+            const uint32_t id = pl->plane_id, crtc = pl->crtc_id;
+            drmModeFreePlane(pl);
+            if (crtc != p.crtcId || id == p.planeId || id == p.hudPlaneId || id == p.retirePlaneId) {
+                continue;
+            }
+            const uint32_t fbProp = findProp(mFd, id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+            const uint32_t crtcProp = findProp(mFd, id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+            if (!fbProp || !crtcProp) continue;
+            drmModeAtomicAddProperty(req, id, fbProp, 0);
+            drmModeAtomicAddProperty(req, id, crtcProp, 0);
+            foreign++;
+        }
+        drmModeFreePlaneResources(pr);
+    }
+    const int rc = drmModeAtomicCommit(mFd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    const int err = errno;
+    drmModeAtomicFree(req);
+    if (rc != 0) {
+        ALOGE("DRM: crtc %u %s, recommit failed: %s", p.crtcId, why, strerror(err));
+        return false;
+    }
+    ALOGW("DRM: crtc %u %s, panel brought back (%d plane(s) of the composer switched off)",
+          p.crtcId, why, foreign);
+    std::lock_guard<std::mutex> lk(*p.mu);
+    if (p.hasOnScreen) {
+        (p.onScreenIsOverlay ? p.ovConsumer : p.consumer)->releaseBuffer(p.onScreen);
+        p.hasOnScreen = false;
+    }
+    if (p.hasPending) {
+        (p.pendingIsOverlay ? p.ovConsumer : p.consumer)->releaseBuffer(p.pending);
+        p.hasPending = false;
+    }
+    p.flipPending = false;
+    if (p.hudHasOnScreen) {
+        p.hudConsumer->releaseBuffer(p.hudOnScreen);
+        p.hudHasOnScreen = false;
+    }
+    p.hudCleared = true;
+    p.retirePlaneId = 0;
+    p.geometrySet = false;
     return true;
 }
 
@@ -1987,6 +2036,12 @@ void DrmWindows::panelLoop(int idx) {
             std::lock_guard<std::mutex> lk(*p.mu);
             pending = p.flipPending;
         }
+        // RG52 Mini: a flip whose event never came (the CRTC went down under it as the screen
+        // turned off) would hold the panel for good. Once the screen is on again, take it back.
+        if (pending && monoNs() - p.commitNs > 500000000LL &&
+            monoNs() - p.recommitNs > 1000000000LL && recommit(p, "flip never completed")) {
+            pending = false;
+        }
         int pickFd = -1;
         if (!pending && !ready.empty()) {
             // Oldest frame first, provided its GPU work is done. With mShowNewest the newest
@@ -2074,8 +2129,26 @@ void DrmWindows::panelLoop(int idx) {
     for (auto& it : ready) releaseReady(it);
 }
 
+bool DrmWindows::hdmiOnPort(DrmPanel& p, bool force) {
+    if (!mHdmiSharesPort || !p.isDsi) return false;
+    const int64_t now = monoNs();
+    if (!force && now - p.hdmiCheckNs < 500000000LL) return p.hdmiYield;
+    p.hdmiCheckNs = now;
+    const bool on = hdmiCableIn();
+    if (on != p.hdmiYield) {
+        p.hdmiYield = on;
+        ALOGW("DRM: crtc %u: HDMI %s the panel's video port", p.crtcId, on ? "took" : "left");
+        // SurfaceFlinger's composition gate (see create): it drives the TV while HDMI has the port.
+        property_set("sys.gammaos.nano.drm_active", on ? "0" : "1");
+        // The cable went before the restart: the composer had the CRTC meanwhile.
+        if (!on) recommit(p, "HDMI gone");
+    }
+    return p.hdmiYield;
+}
+
 int DrmWindows::create() {
     mMinimalFlips = settings::getBool("persist.gammaos.azahar_nano.drm_minimal", true);
+    mHdmiSharesPort = property_get_bool("ro.gammaos.hdmi_shares_panel_port", false);
     // Every way out below without panels gives everything back first (releaseDevice): with
     // master or panels kept, the SurfaceFlinger backend that takes over could not show anything.
     if (!openDevice() || !enumerate()) {
