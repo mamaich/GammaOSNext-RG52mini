@@ -135,7 +135,25 @@ public class AzaharSfActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         // singleTask: a second launch while a game runs only brings us back to the front.
         super.onNewIntent(intent);
-        Log.i(TAG, "already hosting a session, new launch ignored");
+        if (!mSawRunning || sessionRunning()) {
+            Log.i(TAG, "already hosting a session, new launch ignored");
+            return;
+        }
+        // Our session is over but we were still here (in the background when it ended, see
+        // poll()): this launch is a new game. onResume() starts it.
+        String rom = romPath(intent);
+        if (rom == null || !writeRomPath(rom)) {
+            fail("Cannot pass the ROM to azahar-nano");
+            return;
+        }
+        Log.i(TAG, "ROM " + rom + " (a new session)");
+        setIntent(intent);
+        mText.setText("Loading...");
+        mStarted = false;
+        mSawRunning = false;
+        mFinishing = false;
+        mWaited = 0;
+        mGoneTicks = 0;
     }
 
     @Override
@@ -154,11 +172,10 @@ public class AzaharSfActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onPause() {
-        super.onPause();
-        mHandler.removeCallbacks(mPoll);
-    }
+    // (no onPause stop of the poll: the end of the session is watched in the background too.
+    // Had something sent us to the back as the game ended, with the poll stopped we would have
+    // stayed, and the next launch from the launcher would have been taken for a second launch of
+    // the old session and ignored - as MelonDsSf did after the long Home that quits its game)
 
     private boolean sessionRunning() {
         return "1".equals(SystemProperties.get(P_SESSION, "0"))
