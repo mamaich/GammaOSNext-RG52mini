@@ -1,0 +1,879 @@
+--- a/src/video_core/renderer_opengl/gl_blit_helper.cpp
++++ b/src/video_core/renderer_opengl/gl_blit_helper.cpp
+@@ -332,7 +332,7 @@
+     SCOPE_EXIT({ prev_state.Apply(); });
+     state.texture_units[0].texture_2d = surface.Handle(0);
+     state.texture_units[0].target = GL_TEXTURE_2D;
+-    glProgramUniform1f(xbrz_program.handle, 2, static_cast<GLfloat>(surface.res_scale));
++    glProgramUniform1f(xbrz_program.handle, 2, surface.res_scale.ToFloat());
+     SetParams(xbrz_program, surface.RealExtent(false), blit.src_rect);
+     Draw(xbrz_program, surface.Handle(), draw_fbo.handle, blit.dst_level, blit.dst_rect);
+ }
+--- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
++++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <cmath>
+ #include "common/alignment.h"
+ #include "common/assert.h"
+ #include "common/literals.h"
+@@ -173,7 +174,8 @@
+ RasterizerOpenGL::~RasterizerOpenGL() = default;
+ 
+ void RasterizerOpenGL::TickFrame() {
+-    res_cache.TickFrame();
++    // GammaOS: one read of the settings per tick (no worker to drain on OpenGL).
++    res_cache.TickFrame(res_cache.SampleFramePolicy());
+ }
+ 
+ void RasterizerOpenGL::LoadDefaultDiskResources(
+@@ -599,11 +601,18 @@
+     state.draw.draw_framebuffer = framebuffer->Handle();
+ 
+     // Sync the viewport
++    // GammaOS: OpenGL ES viewports are whole pixels. Each edge rounds to the nearest one, so at a
++    // quarter step scale the geometry moves by at most half a scaled pixel; whole scales are
++    // exact.
+     const auto viewport = fb_helper.Viewport();
+-    state.viewport.x = static_cast<GLint>(viewport.x);
+-    state.viewport.y = static_cast<GLint>(viewport.y);
+-    state.viewport.width = static_cast<GLsizei>(viewport.width);
+-    state.viewport.height = static_cast<GLsizei>(viewport.height);
++    const GLint vx0 = static_cast<GLint>(std::lround(viewport.x));
++    const GLint vy0 = static_cast<GLint>(std::lround(viewport.y));
++    const GLint vx1 = static_cast<GLint>(std::lround(viewport.x + viewport.width));
++    const GLint vy1 = static_cast<GLint>(std::lround(viewport.y + viewport.height));
++    state.viewport.x = vx0;
++    state.viewport.y = vy0;
++    state.viewport.width = static_cast<GLsizei>(vx1 - vx0);
++    state.viewport.height = static_cast<GLsizei>(vy1 - vy0);
+ 
+     // Viewport can have negative offsets or larger dimensions than our framebuffer sub-rect.
+     // Enable scissor test to prevent drawing outside of the framebuffer region
+@@ -624,13 +633,18 @@
+         fs_data.scissor_y2 = scissor_y2;
+         fs_data_dirty = true;
+     }
++    // GammaOS: the target's resolution scale, for the sharp texture sampling modes.
++    if (const float scale = framebuffer->Scale().ToFloat(); fs_data.framebuffer_scale != scale) {
++        fs_data.framebuffer_scale = scale;
++        fs_data_dirty = true;
++    }
+ 
+     // Sync and bind the texture surfaces
+     SyncTextureUnits(framebuffer);
+     state.Apply();
+ 
+     // Sync and bind the shader
+-    curr_shader_manager->UseFragmentShader(regs, user_config);
++    curr_shader_manager->UseFragmentShader(regs, user_config, tex_snap_skip_units);
+ 
+     // Sync the LUTs within the texture buffer
+     SyncAndUploadLUTs();
+@@ -698,6 +712,7 @@
+     // Reset transient draw state
+     state.color_buffer.texture_2d = 0;
+     user_config = {};
++    tex_snap_skip_units = 0;
+ 
+     const auto pica_textures = regs.texturing.GetTextures();
+     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
+@@ -751,6 +766,13 @@
+ 
+         // Bind the texture provided by the rasterizer cache
+         Surface& surface = res_cache.GetTextureSurface(texture);
++        // GammaOS: an image the GPU drew (a render target, or a copy of one: both carry the
++        // internal resolution scale) or an upscaled one keeps the game's sampling; the texture
++        // sampling modes are for the game's own art at the 3DS's resolution.
++        if (True(surface.flags & VideoCore::SurfaceFlagBits::RenderTarget) ||
++            !surface.res_scale.IsNative()) {
++            tex_snap_skip_units |= 1u << texture_index;
++        }
+         if (!IsFeedbackLoop(texture_index, framebuffer, surface)) {
+             BindMaterial(texture_index, surface);
+             state.texture_units[texture_index].texture_2d = surface.Handle();
+@@ -861,6 +883,10 @@
+     res_cache.InvalidateRegion(addr, size);
+ }
+ 
++void RasterizerOpenGL::ResetForLoad() {
++    res_cache.ResetForLoad();
++}
++
+ void RasterizerOpenGL::ClearAll(bool flush) {
+     res_cache.ClearAll(flush);
+ }
+@@ -917,6 +943,8 @@
+         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
+ 
+     screen_info.display_texture = src_surface.Handle();
++    screen_info.view_width = scaled_width;
++    screen_info.view_height = scaled_height;
+ 
+     return true;
+ }
+--- a/src/video_core/renderer_opengl/gl_rasterizer.h
++++ b/src/video_core/renderer_opengl/gl_rasterizer.h
+@@ -40,6 +40,18 @@
+     ~RasterizerOpenGL() override;
+ 
+     void TickFrame();
++
++    /// GammaOS: the screen scales of the frame being presented, latched by the rasterizer cache
++    /// at its last tick.
++    VideoCore::ScreenScales FrameScreenScales() const noexcept {
++        return res_cache.FrameScreenScales();
++    }
++
++    /// GammaOS per-screen resolution: a screen (bottom, else top) shows this memory at this
++    /// vblank (the renderer's registers; see RasterizerCache::NoteScreenShown).
++    void NoteScreenShown(bool bottom, PAddr addr, u32 size) {
++        res_cache.NoteScreenShown(bottom, addr, size);
++    }
+     void LoadDefaultDiskResources(const std::atomic_bool& stop_loading,
+                                   const VideoCore::DiskResourceLoadCallback& callback) override;
+     void SwitchDiskResources(u64 title_id) override;
+@@ -50,6 +62,7 @@
+     void InvalidateRegion(PAddr addr, u32 size) override;
+     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
+     void ClearAll(bool flush) override;
++    void ResetForLoad() override;
+     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;
+     bool AccelerateFill(const Pica::MemoryFillConfig& config) override;
+@@ -67,6 +80,9 @@
+ 
+     /// Syncs all enabled PICA texture units
+     void SyncTextureUnits(const Framebuffer* framebuffer);
++    /// GammaOS: the texture units SyncTextureUnits bound to an image the GPU drew or an upscaled
++    /// one (bit per unit, FramebufferConfig::tex_snap_skip).
++    u32 tex_snap_skip_units = 0;
+ 
+     /// Binds the PICA shadow cube required for shadow mapping
+     void BindShadowCube(const Pica::TexturingRegs::FullTextureConfig& texture);
+--- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
++++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
+@@ -407,8 +407,10 @@
+ }
+ 
+ void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
+-                                             const Pica::Shader::UserConfig& user) {
+-    const FSConfig fs_config{regs};
++                                             const Pica::Shader::UserConfig& user,
++                                             u32 snap_skip_units) {
++    FSConfig fs_config{regs};
++    fs_config.framebuffer.SetTexSnapSkip(snap_skip_units);
+     auto [hash, handle, result] = impl->fragment_shaders.Get(fs_config, user, impl->profile);
+     impl->current.fs = handle;
+     impl->current.fs_hash = hash;
+--- a/src/video_core/renderer_opengl/gl_shader_manager.h
++++ b/src/video_core/renderer_opengl/gl_shader_manager.h
+@@ -50,7 +50,10 @@
+ 
+     void UseTrivialGeometryShader();
+ 
+-    void UseFragmentShader(const Pica::RegsInternal& config, const Pica::Shader::UserConfig& user);
++    /// GammaOS: snap_skip_units = the texture units bound to an image the GPU drew or an
++    /// upscaled one this draw (FramebufferConfig::tex_snap_skip).
++    void UseFragmentShader(const Pica::RegsInternal& config, const Pica::Shader::UserConfig& user,
++                           u32 snap_skip_units = 0);
+ 
+     void ApplyTo(OpenGLState& state, bool accurate_mul);
+ 
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.cpp
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.cpp
+@@ -2,9 +2,12 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <atomic>
++#include "common/logging/log.h"
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+ #include "video_core/custom_textures/material.h"
++#include "video_core/gammaos_scale_props.h"
+ #include "video_core/renderer_base.h"
+ #include "video_core/renderer_opengl/gl_driver.h"
+ #include "video_core/renderer_opengl/gl_state.h"
+@@ -118,6 +121,41 @@
+     return texture;
+ }
+ 
++/// GammaOS: set when the scaled depth blit check below saw an error: this driver cannot resample
++/// depth between two scales (TextureRuntime::CanScaleDepthStencil).
++std::atomic<bool> g_scaled_depth_blit_failed{false};
++
++/// GammaOS: the first depth or stencil blit between two rectangle sizes is checked once with
++/// glGetError, under scale_log and whenever per_screen_scale is on (the per-screen attribution
++/// keeps records with depth at the higher scale once it failed). OpenGL ES 3.0 allows such blits
++/// with GL_NEAREST (section 4.3.2; only multisampled reads must keep the size), but a vendor
++/// driver may still refuse them. True when this blit is the one to check: the errors already
++/// pending are cleared, so the report after the blit is about the blit alone.
++bool ScaledDepthBlitToCheck(GLbitfield mask, const VideoCore::TextureBlit& blit) {
++    static bool checked = false;
++    if (checked || (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) == 0 ||
++        (blit.src_rect.GetWidth() == blit.dst_rect.GetWidth() &&
++         blit.src_rect.GetHeight() == blit.dst_rect.GetHeight()) ||
++        (!VideoCore::GammaScaleProps::ScaleLog() && !VideoCore::GammaScaleProps::PerScreen())) {
++        return false;
++    }
++    checked = true;
++    // Bounded: a lost context may report an error on every call.
++    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {
++    }
++    return true;
++}
++
++void ReportScaledDepthBlit() {
++    const GLenum error = glGetError();
++    if (error != GL_NO_ERROR) {
++        g_scaled_depth_blit_failed.store(true, std::memory_order_relaxed);
++        LOG_WARNING(Render_OpenGL, "scale: GL scaled depth blit error 0x{:x}", error);
++    } else if (VideoCore::GammaScaleProps::ScaleLog()) {
++        LOG_INFO(Render_OpenGL, "scale: GL scaled depth blit ok");
++    }
++}
++
+ } // Anonymous namespace
+ 
+ TextureRuntime::TextureRuntime(const Driver& driver_, VideoCore::RendererBase& renderer_)
+@@ -130,6 +168,14 @@
+ 
+ TextureRuntime::~TextureRuntime() = default;
+ 
++bool TextureRuntime::CanScaleDepthStencil() const noexcept {
++    return !g_scaled_depth_blit_failed.load(std::memory_order_relaxed);
++}
++
++const char* TextureRuntime::DepthScalePath() const noexcept {
++    return CanScaleDepthStencil() ? "by blit" : "none";
++}
++
+ u64 TextureRuntime::GetResourceTick() {
+     return renderer.GetCurrentFrame();
+ }
+@@ -347,11 +393,25 @@
+ 
+     // Note: shadow map is treated as RGBA8 format in PICA, as well as in the rasterizer cache, but
+     // doing linear intepolation componentwise would cause incorrect value.
++    // GammaOS: either side may be the shadow map (a shadow texture is filled from the render
++    // target its pass drew, which is not flagged); scale_fixes=0 tests the source only, as before.
+     const GLbitfield buffer_mask = MakeBufferMask(source.type);
+-    constexpr GLenum filter = GL_NEAREST;
++    const bool is_shadow_map =
++        True(source.flags & SurfaceFlagBits::ShadowSource) ||
++        (True(dest.flags & SurfaceFlagBits::ShadowSource) && VideoCore::GammaScaleProps::Fixes());
++    // Whole scales blit nearest. GammaOS: a scale that is not whole resamples colour with the
++    // linear filter (a nearest blit between sizes that are not whole multiples repeats texels
++    // unevenly), except a shadow map, whose bytes must not be mixed.
++    const bool whole = source.res_scale.IsWhole() && dest.res_scale.IsWhole();
++    const GLenum filter =
++        !whole && buffer_mask == GL_COLOR_BUFFER_BIT && !is_shadow_map ? GL_LINEAR : GL_NEAREST;
++    const bool check = ScaledDepthBlitToCheck(buffer_mask, blit);
+     glBlitFramebuffer(blit.src_rect.left, blit.src_rect.bottom, blit.src_rect.right,
+                       blit.src_rect.top, blit.dst_rect.left, blit.dst_rect.bottom,
+                       blit.dst_rect.right, blit.dst_rect.top, buffer_mask, filter);
++    if (check) {
++        ReportScaledDepthBlit();
++    }
+ 
+     return true;
+ }
+@@ -388,7 +448,7 @@
+         texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+ 
+     textures[0] = MakeHandle(target, width, height, levels, 1, tuple, DebugName(false));
+-    if (res_scale != 1) {
++    if (!res_scale.IsNative()) {
+         textures[1] = MakeHandle(target, GetScaledWidth(), GetScaledHeight(), levels, 1, tuple,
+                                  DebugName(true, false));
+     }
+@@ -415,7 +475,7 @@
+     material = mat;
+ 
+     textures[0] = MakeHandle(target, mat->width, mat->height, levels, 1, tuple, DebugName(false));
+-    if (res_scale != 1) {
++    if (!res_scale.IsNative()) {
+         textures[1] = MakeHandle(target, mat->width, mat->height, levels, 1, DEFAULT_TUPLE,
+                                  DebugName(true, true));
+     }
+@@ -480,10 +540,16 @@
+         .src_level = upload.texture_level,
+         .dst_level = upload.texture_level,
+         .src_rect = upload.texture_rect,
+-        .dst_rect = upload.texture_rect * res_scale,
++        .dst_rect = res_scale.Rect(upload.texture_rect),
+     };
+-    if (res_scale != 1 && !runtime->blit_helper.Filter(*this, blit)) {
+-        BlitScale(blit, true);
++    if (!res_scale.IsNative()) {
++        // GammaOS: the texture filters are upscalers; below native the plain resampling blit is
++        // used.
++        const bool filtered =
++            res_scale > VideoCore::ResScale{} && runtime->blit_helper.Filter(*this, blit);
++        if (!filtered) {
++            BlitScale(blit, true);
++        }
+     }
+ }
+ 
+@@ -516,7 +582,7 @@
+         .src_rect = filter_rect,
+         .dst_rect = filter_rect,
+     };
+-    if (res_scale != 1 && !runtime->blit_helper.Filter(*this, blit)) {
++    if (!res_scale.IsNative() && !runtime->blit_helper.Filter(*this, blit)) {
+         BlitScale(blit, true);
+     }
+     for (u32 i = 1; i < VideoCore::MAX_MAPS; i++) {
+@@ -541,11 +607,11 @@
+     glPixelStorei(GL_UNPACK_ROW_LENGTH, unscaled_width);
+ 
+     // Scale down upscaled data before downloading it
+-    if (res_scale != 1) {
++    if (!res_scale.IsNative()) {
+         const VideoCore::TextureBlit blit = {
+             .src_level = download.texture_level,
+             .dst_level = download.texture_level,
+-            .src_rect = download.texture_rect * res_scale,
++            .src_rect = res_scale.Rect(download.texture_rect),
+             .dst_rect = download.texture_rect,
+         };
+         BlitScale(blit, false);
+@@ -638,31 +704,77 @@
+     }
+ }
+ 
+-void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
+-    const DebugScope scope(*runtime, Common::Vec4f{},
+-                           "Surface::ScaleUp (NewScale:{} NewSamples:{})", new_scale,
+-                           new_sample_count);
+-
+-    const bool res_scale_modified = res_scale != new_scale;
+-    if (res_scale_modified && new_scale > 1) {
+-        res_scale = new_scale;
+-        textures[1] = MakeHandle(GL_TEXTURE_2D, GetScaledWidth(), GetScaledHeight(), levels, 1,
+-                                 tuple, DebugName(true));
+-        for (u32 level = 0; level < levels; level++) {
+-            const VideoCore::TextureBlit blit = {
+-                .src_level = level,
+-                .dst_level = level,
+-                .src_rect = GetRect(level),
+-                .dst_rect = GetScaledRect(level),
+-            };
+-            BlitScale(blit, true);
+-        }
++void Surface::Rescale(VideoCore::ResScale new_scale, bool keep_content, u8 new_sample_count) {
++    const VideoCore::ResScale old_scale = res_scale;
++    const bool scale_changed = new_scale != old_scale;
++    const bool samples_changed = new_sample_count != sample_count;
++    if (!scale_changed && !samples_changed) {
++        return;
+     }
+-
+-    if ((res_scale_modified || sample_count != new_sample_count) && new_sample_count > 1) {
++    const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::Rescale ({} to {}, {} samples)",
++                           old_scale.ToFloat(), new_scale.ToFloat(), new_sample_count);
++    if (pixel_format == PixelFormat::Invalid || !textures[0].handle) {
++        // The constructor made no textures for this format: nothing to resample.
++        res_scale = new_scale;
+         sample_count = new_sample_count;
++        return;
++    }
++    if (scale_changed) {
++        RescaleTextures(new_scale, keep_content);
++    }
++    // The multisampled texture has the scaled size and the sample count: made again when either
++    // changed, empty (the next draw fills it), and dropped when the surface has one sample.
++    sample_count = new_sample_count;
++    if (sample_count > 1) {
++        glActiveTexture(TEMP_UNIT);
+         textures[3] = MakeHandle(GL_TEXTURE_2D, GetScaledWidth(), GetScaledHeight(), levels,
+-                                 sample_count, tuple, DebugName(true));
++                                 sample_count, tuple, DebugName(true, false, sample_count));
++    } else {
++        textures[3].Release();
++    }
++}
++
++void Surface::RescaleTextures(VideoCore::ResScale new_scale, bool keep_content) {
++
++    std::array<Common::Rectangle<u32>, VideoCore::MAX_PICA_LEVELS> old_rects{};
++    for (u32 level = 0; level < levels; level++) {
++        old_rects[level] = GetScaledRect(level);
++    }
++    // The old scaled texture stays alive until its content is copied (GL deletes a texture only
++    // after the commands queued with it). The feedback loop copy has the old size: made again on
++    // its next use.
++    OGLTexture old_scaled = std::move(textures[1]);
++    copy_texture.Release();
++
++    res_scale = new_scale;
++    // The constructor's target: a cube surface stays a cube (this used to make a 2D texture).
++    const GLenum target =
++        texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
++    if (!new_scale.IsNative()) {
++        glActiveTexture(TEMP_UNIT);
++        textures[1] = MakeHandle(target, GetScaledWidth(), GetScaledHeight(), levels, 1, tuple,
++                                 DebugName(true));
++    }
++
++    if (keep_content) {
++        // From the texture that holds the content now: the old scaled one, else the base one.
++        const GLuint src = old_scaled.handle ? old_scaled.handle : textures[0].handle;
++        const GLuint dst = textures[1].handle ? textures[1].handle : textures[0].handle;
++        const u32 layers = texture_type == VideoCore::TextureType::CubeMap ? 6 : 1;
++        for (u32 level = 0; level < levels; level++) {
++            for (u32 layer = 0; layer < layers; layer++) {
++                BlitHandles(src, dst,
++                            VideoCore::TextureBlit{
++                                .src_level = level,
++                                .dst_level = level,
++                                .src_layer = layer,
++                                .dst_layer = layer,
++                                .src_rect = old_rects[level],
++                                .dst_rect = GetScaledRect(level),
++                            },
++                            ScaleFilter());
++            }
++        }
+     }
+ }
+ 
+@@ -674,9 +786,31 @@
+     return GetFormatBytesPerPixel(pixel_format);
+ }
+ 
++GLenum Surface::ScaleFilter() const noexcept {
++    if (MakeBufferMask(type) != GL_COLOR_BUFFER_BIT) {
++        return GL_NEAREST;
++    }
++    // GammaOS: a shadow map packs depth and stencil into RGBA8 bytes a linear filter would mix
++    // (BlitTextures already blits them nearest). scale_fixes=0 keeps the linear filter.
++    if (True(flags & SurfaceFlagBits::ShadowSource) && VideoCore::GammaScaleProps::Fixes()) {
++        return GL_NEAREST;
++    }
++    return GL_LINEAR;
++}
++
+ void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
+     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::BlitScale (UpScale:{})", up_scale);
++    // GammaOS: the down direction is a readback for guest memory (Download). At a scale that is
++    // not whole a linear blit would hand the guest colours between two 3DS pixels, which breaks
++    // games that read their render back as data: nearest there. Whole scales blit nearest in
++    // both directions; only the way up to a scale that is not whole keeps the surface's filter
++    // (nearest would repeat texels unevenly).
++    const GLenum filter = up_scale && !res_scale.IsWhole() ? ScaleFilter() : GL_NEAREST;
++    BlitHandles(Handle(up_scale ? 0 : 1), Handle(up_scale ? 1 : 0), blit, filter);
++}
+ 
++void Surface::BlitHandles(GLuint src, GLuint dst, const VideoCore::TextureBlit& blit,
++                          GLenum filter) {
+     const u32 fbo_index = FboIndex(type);
+ 
+     OpenGLState state = OpenGLState::GetCurState();
+@@ -685,20 +819,43 @@
+     state.draw.draw_framebuffer = runtime->draw_fbos[fbo_index].handle;
+     state.Apply();
+ 
+-    Attach(GL_READ_FRAMEBUFFER, blit.src_level, blit.src_layer, !up_scale);
+-    Attach(GL_DRAW_FRAMEBUFFER, blit.dst_level, blit.dst_layer, up_scale);
++    // As Attach, with the texture named by the caller.
++    const auto attach = [&](GLenum target, GLuint handle, u32 level, u32 layer) {
++        const GLenum textarget = texture_type == TextureType::CubeMap
++                                     ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer
++                                     : GL_TEXTURE_2D;
++        switch (type) {
++        case SurfaceType::Color:
++        case SurfaceType::Texture:
++            glFramebufferTexture2D(target, GL_COLOR_ATTACHMENT0, textarget, handle, level);
++            break;
++        case SurfaceType::Depth:
++            glFramebufferTexture2D(target, GL_DEPTH_ATTACHMENT, textarget, handle, level);
++            break;
++        case SurfaceType::DepthStencil:
++            glFramebufferTexture2D(target, GL_DEPTH_STENCIL_ATTACHMENT, textarget, handle, level);
++            break;
++        default:
++            UNREACHABLE_MSG("Invalid surface type!");
++        }
++    };
++    attach(GL_READ_FRAMEBUFFER, src, blit.src_level, blit.src_layer);
++    attach(GL_DRAW_FRAMEBUFFER, dst, blit.dst_level, blit.dst_layer);
+ 
+-    const GLenum buffer_mask = MakeBufferMask(type);
+-    constexpr GLenum filter = GL_NEAREST;
++    const GLbitfield buffer_mask = MakeBufferMask(type);
++    const bool check = ScaledDepthBlitToCheck(buffer_mask, blit);
+     glBlitFramebuffer(blit.src_rect.left, blit.src_rect.bottom, blit.src_rect.right,
+                       blit.src_rect.top, blit.dst_rect.left, blit.dst_rect.bottom,
+                       blit.dst_rect.right, blit.dst_rect.top, buffer_mask, filter);
++    if (check) {
++        ReportScaledDepthBlit();
++    }
+ }
+ 
+ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferParams& params,
+                          const Surface* color, const Surface* depth)
+     : VideoCore::FramebufferParams{params},
+-      res_scale{color ? color->res_scale : (depth ? depth->res_scale : 1u)},
++      res_scale{color ? color->res_scale : (depth ? depth->res_scale : VideoCore::ResScale{})},
+       sample_count{color ? color->sample_count : (depth ? depth->sample_count : 1u)} {
+ 
+     if (shadow_rendering && !color) {
+@@ -729,9 +886,9 @@
+ 
+     if (shadow_rendering) {
+         glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH,
+-                                color->width * res_scale);
++                                color->GetScaledWidth());
+         glFramebufferParameteri(GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT,
+-                                color->height * res_scale);
++                                color->GetScaledHeight());
+         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0,
+                                0);
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.h
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.h
+@@ -54,6 +54,18 @@
+     /// Submits and waits for current GPU work.
+     void Finish();
+ 
++    /// GammaOS: the Vulkan runtime frees retired images here once per frame tick; OpenGL frees a
++    /// texture only after the commands that use it, so it has nothing to collect.
++    void CollectRetired() {}
++
++    /// GammaOS per-screen resolution: whether a depth or stencil surface can be resampled
++    /// between two scales. OpenGL ES 3.0 blits depth between rectangle sizes with GL_NEAREST
++    /// (section 4.3.2), so true until the first such blit reports an error on this driver, then
++    /// false for the session: records with depth stay at the higher scale.
++    bool CanScaleDepthStencil() const noexcept;
++    /// GammaOS: how, for the log: "by blit" or "none".
++    const char* DepthScalePath() const noexcept;
++
+     /// Returns true if the provided pixel format cannot be used natively by the runtime.
+     bool NeedsConversion(const Surface& surface) const;
+ 
+@@ -133,6 +145,11 @@
+     GLuint CopyHandle() noexcept;
+ 
+     /// Uploads pixel data in staging to a rectangle region of the surface texture
++    /// GammaOS: Vulkan only (see the Vulkan Surface); OpenGL surfaces need nothing.
++    bool EnsureStorage() {
++        return false;
++    }
++
+     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
+ 
+     /// Uploads the custom material to the surface allocation.
+@@ -145,8 +162,17 @@
+     /// Attaches a handle of surface to the specified framebuffer target
+     void Attach(GLenum target, u32 level, u32 layer, u32 handle = 1);
+ 
+-    /// Scales up the surface to match the new resolution scale and sample-count.
+-    void ScaleUp(u32 new_scale, u8 new_sample_count);
++    /// GammaOS: moves the surface to another scale, up or down, and to another sample count;
++    /// with keep_content the content is resampled from the texture that holds it now (the
++    /// scaled one above or below native, else the base one). Cube surfaces keep their cube
++    /// target. The multisampled texture is made again empty, as upstream's ScaleUp did.
++    void Rescale(VideoCore::ResScale new_scale, bool keep_content, u8 new_sample_count);
++
++    /// GammaOS: glBlitFramebuffer resamples depth and stencil too (GL_NEAREST, OpenGL ES 3.0
++    /// section 4.3.2), so a rescale always carries the content over.
++    bool CanResample() const noexcept {
++        return true;
++    }
+ 
+     /// Returns the bpp of the internal surface format
+     u32 GetInternalBytesPerPixel() const;
+@@ -155,6 +181,16 @@
+     /// Performs blit between the scaled/unscaled images
+     void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+ 
++    /// GammaOS: blits between two textures of this surface (base, scaled, or one being replaced).
++    /// GammaOS: the scale half of Rescale: the scaled texture at the new size, with the content
++    /// carried over when asked.
++    void RescaleTextures(VideoCore::ResScale new_scale, bool keep_content);
++    void BlitHandles(GLuint src, GLuint dst, const VideoCore::TextureBlit& blit, GLenum filter);
++
++    /// GammaOS: the filter for a blit between two of this surface's textures: linear for colour,
++    /// nearest for depth and, with scale_fixes, for shadow maps (packed depth and stencil).
++    GLenum ScaleFilter() const noexcept;
++
+     /// Attempts to download without using an fbo
+     bool DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
+                             const VideoCore::StagingData& staging);
+@@ -179,7 +215,7 @@
+     Framebuffer(Framebuffer&& o) noexcept = default;
+     Framebuffer& operator=(Framebuffer&& o) noexcept = default;
+ 
+-    [[nodiscard]] u32 Scale() const noexcept {
++    [[nodiscard]] VideoCore::ResScale Scale() const noexcept {
+         return res_scale;
+     }
+ 
+@@ -200,7 +236,7 @@
+     }
+ 
+ private:
+-    u32 res_scale{1};
++    VideoCore::ResScale res_scale{};
+     u32 sample_count{1};
+     std::array<GLuint, 4> attachments{};
+     OGLFramebuffer framebuffer;
+--- a/src/video_core/renderer_opengl/renderer_opengl.cpp
++++ b/src/video_core/renderer_opengl/renderer_opengl.cpp
+@@ -9,6 +9,7 @@
+ #include "core/frontend/emu_window.h"
+ #include "core/frontend/framebuffer_layout.h"
+ #include "core/memory.h"
++#include "video_core/gammaos_scale_props.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/renderer_opengl/gl_state.h"
+ #include "video_core/renderer_opengl/gl_texture_mailbox.h"
+@@ -93,6 +94,9 @@
+ }
+ 
+ void RendererOpenGL::SwapBuffers() {
++    if (Settings::values.deadline_frame_pacing) {
++        system.frame_limiter.PaceBeforePresent(system.CoreTiming().GetGlobalTimeUs());
++    }
+     system.perf_stats->StartSwap();
+     // Maintain the rasterizer's state as a priority
+     OpenGLState prev_state = OpenGLState::GetCurState();
+@@ -121,7 +125,10 @@
+     if (secondary_window) {
+         if (present_to_screen) {
+             const auto& secondary_layout = secondary_window->GetFramebufferLayout();
++            // GammaOS: DrawScreens picks the second panel's colour transform during this pass.
++            drawing_secondary_window = true;
+             RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
++            drawing_secondary_window = false;
+         }
+         secondary_window->PollEvents();
+     }
+@@ -219,7 +226,7 @@
+             texture.format != framebuffer.color_format) {
+             ConfigureFramebufferTexture(texture, framebuffer, color_fill);
+         }
+-        LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1, color_fill);
++        LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1, color_fill, fb_id == 1);
+     }
+ }
+ 
+@@ -277,7 +284,7 @@
+  */
+ void RendererOpenGL::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer,
+                                         ScreenInfo& screen_info, bool right_eye,
+-                                        const Pica::ColorFill& color_fill) {
++                                        const Pica::ColorFill& color_fill, bool bottom_screen) {
+ 
+     if (framebuffer.address_right1 == 0 || framebuffer.address_right2 == 0)
+         right_eye = false;
+@@ -301,6 +308,13 @@
+     // only allows rows to have a memory alignement of 4.
+     ASSERT(pixel_stride % 4 == 0);
+ 
++    // GammaOS per-screen resolution: hook 6, the memory this screen shows now, read from this
++    // renderer's registers. A colour-filled screen shows no memory.
++    if (!color_fill.is_enabled) {
++        rasterizer.NoteScreenShown(bottom_screen, framebuffer_addr,
++                                   framebuffer.stride * framebuffer.height);
++    }
++
+     if (color_fill.is_enabled ||
+         !rasterizer.AccelerateDisplay(framebuffer, framebuffer_addr, static_cast<u32>(pixel_stride),
+                                       screen_info)) {
+@@ -310,6 +324,8 @@
+         // Reset the screen info's display texture to its own permanent texture
+         screen_info.display_texture = screen_info.texture.resource.handle;
+         screen_info.display_texcoords = Common::Rectangle<f32>(0.f, 0.f, 1.f, 1.f);
++        screen_info.view_width = screen_info.texture.width;
++        screen_info.view_height = screen_info.texture.height;
+ 
+         rasterizer.FlushRegion(framebuffer_addr, framebuffer.stride * framebuffer.height);
+ 
+@@ -344,6 +360,26 @@
+     }
+ }
+ 
++/// GammaOS: i_resolution, which the post-processing shaders take as the size of the image they
++/// sample, is the displayed texture's own size: the cache surface at its own scale, or the screen
++/// texture the CPU path wrote at 1x. The screen size times the global factor it replaces was
++/// wrong for a screen the CPU wrote while the factor was above 1, and for a surface wider than the
++/// screen. scale_fixes=0 keeps the old value.
++std::pair<float, float> RendererOpenGL::InputResolution(const ScreenInfo& screen_info) {
++    if (VideoCore::GammaScaleProps::Fixes()) {
++        return {static_cast<float>(screen_info.view_width ? screen_info.view_width
++                                                          : screen_info.texture.width),
++                static_cast<float>(screen_info.view_height ? screen_info.view_height
++                                                           : screen_info.texture.height)};
++    }
++    // GammaOS: the old value is the screen size times the scale of the displayed surface, which
++    // was the global factor while it could not go below 1x. Displayed (linear) surfaces never go
++    // below 1x, so a sub-native factor counts as 1x here.
++    const float scale_factor = std::max(GetResolutionScale(), VideoCore::ResScale{}).ToFloat();
++    return {static_cast<float>(screen_info.texture.width) * scale_factor,
++            static_cast<float>(screen_info.texture.height) * scale_factor};
++}
++
+ /**
+  * Initializes the OpenGL state and creates persistent objects.
+  */
+@@ -409,7 +445,11 @@
+ 
+ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
+     // Link shaders and get variable locations
+-    std::string shader_data = fragment_shader_precision_OES;
++    // GammaOS: the builtin present shaders run with their main renamed and a wrapper that puts
++    // the written colour through the display colour transform (see gammaos_color_matrix). A
++    // user post-processing shader keeps its own output and gets no transform.
++    bool color_matrix = true;
++    std::string shader_data;
+     if (render_3d == Settings::StereoRenderOption::Anaglyph) {
+         if (Settings::values.anaglyph_shader_name.GetValue() == "Dubois (builtin)") {
+             shader_data += HostShaders::OPENGL_PRESENT_ANAGLYPH_FRAG;
+@@ -421,6 +461,7 @@
+                 shader_data += HostShaders::OPENGL_PRESENT_ANAGLYPH_FRAG;
+             } else {
+                 shader_data += shader_text;
++                color_matrix = false;
+             }
+         }
+     } else if (render_3d == Settings::StereoRenderOption::Interlaced ||
+@@ -437,9 +478,22 @@
+                 shader_data += HostShaders::OPENGL_PRESENT_FRAG;
+             } else {
+                 shader_data += shader_text;
++                color_matrix = false;
+             }
+         }
+     }
++    if (color_matrix) {
++        shader_data = "#define main gammaos_src_main\n" + shader_data + R"(
++#undef main
++uniform mat3 gammaos_color_matrix;
++uniform vec3 gammaos_color_offset;
++void main() {
++    gammaos_src_main();
++    color = vec4(clamp(gammaos_color_matrix * color.rgb + gammaos_color_offset, 0.0, 1.0), color.a);
++}
++)";
++    }
++    shader_data = fragment_shader_precision_OES + shader_data;
+     shader.Create(HostShaders::OPENGL_PRESENT_VERT, shader_data);
+     state.draw.shader_program = shader.handle;
+     state.Apply();
+@@ -462,6 +516,8 @@
+     uniform_i_resolution = glGetUniformLocation(shader.handle, "i_resolution");
+     uniform_o_resolution = glGetUniformLocation(shader.handle, "o_resolution");
+     uniform_layer = glGetUniformLocation(shader.handle, "layer");
++    uniform_color_matrix = glGetUniformLocation(shader.handle, "gammaos_color_matrix");
++    uniform_color_offset = glGetUniformLocation(shader.handle, "gammaos_color_offset");
+     attrib_position = glGetAttribLocation(shader.handle, "vert_position");
+     attrib_tex_coord = glGetAttribLocation(shader.handle, "vert_tex_coord");
+ }
+@@ -583,12 +639,10 @@
+         break;
+     }
+ 
+-    const u32 scale_factor = GetResolutionScaleFactor();
+-    const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
+-    glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
+-                static_cast<float>(screen_info.texture.height * scale_factor),
+-                1.0f / static_cast<float>(screen_info.texture.width * scale_factor),
+-                1.0f / static_cast<float>(screen_info.texture.height * scale_factor));
++    // GammaOS: linear while fast forward runs, whatever the Linear Filtering setting.
++    const GLuint sampler = samplers[Settings::EffectiveLinearFilter()].handle;
++    const auto [view_w, view_h] = InputResolution(screen_info);
++    glUniform4f(uniform_i_resolution, view_w, view_h, 1.0f / view_w, 1.0f / view_h);
+     glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
+     state.texture_units[0].texture_2d = screen_info.display_texture;
+     state.texture_units[0].sampler = sampler;
+@@ -653,13 +707,10 @@
+         break;
+     }
+ 
+-    const u32 scale_factor = GetResolutionScaleFactor();
+-    const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
+-    glUniform4f(uniform_i_resolution,
+-                static_cast<float>(screen_info_l.texture.width * scale_factor),
+-                static_cast<float>(screen_info_l.texture.height * scale_factor),
+-                1.0f / static_cast<float>(screen_info_l.texture.width * scale_factor),
+-                1.0f / static_cast<float>(screen_info_l.texture.height * scale_factor));
++    // GammaOS: linear while fast forward runs, whatever the Linear Filtering setting.
++    const GLuint sampler = samplers[Settings::EffectiveLinearFilter()].handle;
++    const auto [view_w, view_h] = InputResolution(screen_info_l);
++    glUniform4f(uniform_i_resolution, view_w, view_h, 1.0f / view_w, 1.0f / view_h);
+     glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
+     state.texture_units[0].texture_2d = screen_info_l.display_texture;
+     state.texture_units[1].texture_2d = screen_info_r.display_texture;
+@@ -710,6 +761,13 @@
+     // Bind texture in Texture Unit 0
+     glUniform1i(uniform_color_texture, 0);
+ 
++    // GammaOS: the display colour transform (column-major 3x3 and the offset column).
++    {
++        const auto& m = Settings::values.gammaos_color_matrix[drawing_secondary_window ? 1 : 0];
++        glUniformMatrix3fv(uniform_color_matrix, 1, GL_FALSE, m.data());
++        glUniform3f(uniform_color_offset, m[9], m[10], m[11]);
++    }
++
+     const bool stereo_single_screen =
+         layout.render_3d_mode == Settings::StereoRenderOption::Anaglyph ||
+         layout.render_3d_mode == Settings::StereoRenderOption::Interlaced ||
+--- a/src/video_core/renderer_opengl/renderer_opengl.h
++++ b/src/video_core/renderer_opengl/renderer_opengl.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <utility>
+ #include "video_core/renderer_base.h"
+ #include "video_core/renderer_opengl/frame_dumper_opengl.h"
+ #include "video_core/renderer_opengl/gl_driver.h"
+@@ -37,6 +38,10 @@
+     GLuint display_texture;
+     Common::Rectangle<float> display_texcoords;
+     TextureInfo texture;
++    /// GammaOS: size of the texture behind display_texture (what the post-processing shaders
++    /// sample through i_resolution): the cache surface at its own scale, or `texture` itself.
++    u32 view_width = 0;
++    u32 view_height = 0;
+ };
+ 
+ class RendererOpenGL : public VideoCore::RendererBase {
+@@ -79,8 +84,12 @@
+                                 Layout::DisplayOrientation orientation);
+ 
+     // Loads framebuffer from emulated memory into the display information structure
++    // GammaOS: bottom_screen names the 3DS screen it shows (for the per-screen attribution).
+     void LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer, ScreenInfo& screen_info,
+-                            bool right_eye, const Pica::ColorFill& color_fill);
++                            bool right_eye, const Pica::ColorFill& color_fill, bool bottom_screen);
++
++    /// GammaOS: the size of the image a screen is presented from, for i_resolution.
++    std::pair<float, float> InputResolution(const ScreenInfo& screen_info);
+ 
+ private:
+     Pica::PicaCore& pica;
+@@ -107,6 +116,8 @@
+     GLuint uniform_i_resolution;
+     GLuint uniform_o_resolution;
+     GLuint uniform_layer;
++    GLint uniform_color_matrix = -1;   // GammaOS display colour transform
++    GLint uniform_color_offset = -1;
+ 
+     // Shader attribute input indices
+     GLuint attrib_position;
+@@ -114,6 +125,8 @@
+ 
+     FrameDumperOpenGL frame_dumper;
+     GLsync previous_game_frame_fence{};
++    // GammaOS: the pass being drawn is the secondary window's (its own colour transform).
++    bool drawing_secondary_window = false;
+ };
+ 
+ } // namespace OpenGL

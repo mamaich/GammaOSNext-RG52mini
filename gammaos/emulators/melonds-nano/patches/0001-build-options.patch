@@ -1,0 +1,114 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -66,6 +66,9 @@
+     "ARCHITECTURE STREQUAL x86_64 OR ARCHITECTURE STREQUAL ARM64" OFF)
+ cmake_dependent_option(ENABLE_JIT_PROFILING "Enable JIT profiling with VTune" OFF "ENABLE_JIT" OFF)
+ option(ENABLE_OGLRENDERER "Enable OpenGL renderer" ON)
++option(ENABLE_VKRENDERER "Enable Vulkan renderer" OFF)
++cmake_dependent_option(BUILD_MELONDS_NANO "Build melonds-nano, the GammaOS DRM/KMS frontend (Android)" OFF
++    "ENABLE_VKRENDERER;ANDROID" OFF)
+ 
+ check_ipo_supported(RESULT IPO_SUPPORTED)
+ cmake_dependent_option(ENABLE_LTO_RELEASE "Enable link-time optimizations for release builds" ON "IPO_SUPPORTED" OFF)
+@@ -79,10 +82,49 @@
+     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+ endif()
+ 
+-if (NOT APPLE)
++# GammaOS: profile guided optimisation (clang). MELONDS_PGO_GENERATE=<dir> builds an
++# instrumented binary that writes .profraw files into <dir> on the device when it exits;
++# MELONDS_PGO_USE=<file.profdata> optimises with a merged profile (see tools/pgo-train.sh
++# of the melonds-nano repository).
++set(MELONDS_PGO_GENERATE "" CACHE STRING "Directory an instrumented build writes its profiles into")
++set(MELONDS_PGO_USE "" CACHE FILEPATH "Merged .profdata to optimise with")
++if (MELONDS_PGO_GENERATE AND MELONDS_PGO_USE)
++    message(FATAL_ERROR "MELONDS_PGO_GENERATE and MELONDS_PGO_USE are exclusive")
++endif()
++if (MELONDS_PGO_GENERATE)
++    add_compile_options(-fprofile-generate=${MELONDS_PGO_GENERATE})
++    add_link_options(-fprofile-generate=${MELONDS_PGO_GENERATE})
++elseif (MELONDS_PGO_USE)
++    if (NOT EXISTS "${MELONDS_PGO_USE}")
++        message(FATAL_ERROR "MELONDS_PGO_USE: ${MELONDS_PGO_USE} does not exist")
++    endif()
++    # code changed since the profile was taken keeps its static estimates
++    add_compile_options(-fprofile-use=${MELONDS_PGO_USE}
++        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-profile-instr-missing)
++    add_link_options(-fprofile-use=${MELONDS_PGO_USE})
++endif()
++
++# GammaOS: MELONDS_STRIP=OFF keeps the symbols (for simpleperf on the device)
++option(MELONDS_STRIP "Strip release executables" ON)
++if (NOT APPLE AND MELONDS_STRIP)
+     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -s")
+ endif()
+ 
++# GammaOS: the NDK toolchain compiles with -fstack-protector-strong, -D_FORTIFY_SOURCE=2 and
++# -mframe-pointer=non-leaf. The emulator does not want any of them: the canary load, compare
++# and the _chk wrappers sit on the hot paths, and the frame pointer costs a callee-saved
++# register plus a store and a load per non-leaf call. These are target options, so they come
++# after the toolchain's CMAKE_<LANG>_FLAGS on the command line and win. The instrumented
++# PGO build (pgo-train.sh) goes through this file too, so the profile keeps matching.
++# Dropping _FORTIFY_SOURCE changes the IR of every function that calls memcpy/memset/strcpy
++# (the _chk builtins become plain calls), so a profile taken before this change no longer
++# matches those functions: refresh it with pgo-train.sh after changing these flags.
++# (The JIT keeps x29 as RCPU; it is callee saved either way. simpleperf on a
++# MELONDS_NANO_SYMBOLS=1 build needs --call-graph dwarf.)
++if (ANDROID)
++    add_compile_options(-fno-stack-protector -U_FORTIFY_SOURCE -fomit-frame-pointer)
++endif()
++
+ if (WIN32)
+     option(BUILD_STATIC "Statically link dependencies" OFF)
+     add_definitions(-DWIN32_LEAN_AND_MEAN -DNOMINMAX)
+@@ -110,3 +152,19 @@
+ if (BUILD_QT_SDL)
+     add_subdirectory(src/frontend/qt_sdl)
+ endif()
++
++# GammaOS: the frontend and the renderer comparison tool are not part of this tree. They
++# are compiled from the melonds-nano repository, whose build scripts pass its folder.
++set(MELONDS_NANO_DIR "" CACHE PATH "The melonds-nano repository (frontend/, vktest/)")
++if (BUILD_MELONDS_NANO AND NOT EXISTS "${MELONDS_NANO_DIR}/frontend/CMakeLists.txt")
++    message(FATAL_ERROR "BUILD_MELONDS_NANO needs MELONDS_NANO_DIR, the melonds-nano repository")
++endif()
++
++if (ENABLE_VKRENDERER AND EXISTS "${MELONDS_NANO_DIR}/vktest/CMakeLists.txt")
++    # headless Vulkan vs software renderer comparison tool
++    add_subdirectory("${MELONDS_NANO_DIR}/vktest" gammaos/vktest)
++endif()
++
++if (BUILD_MELONDS_NANO)
++    add_subdirectory("${MELONDS_NANO_DIR}/frontend" gammaos/frontend)
++endif()
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -108,6 +108,28 @@
+     target_compile_definitions(core PUBLIC OGLRENDERER_ENABLED)
+ endif()
+ 
++if (ENABLE_VKRENDERER)
++    add_subdirectory(Vulkan_shaders)
++    target_sources(core PRIVATE
++        GPU_Vulkan.cpp
++        GPU_Vulkan.h
++        GPU2D_Vulkan.cpp
++        GPU2D_Vulkan.h
++        GPU3D_Vulkan.cpp
++        GPU3D_ScenePairs.cpp
++        GPU3D_Vulkan.h
++        GPU3D_TexcacheVulkan.cpp
++        GPU3D_TexcacheVulkan.h
++        VulkanSupport.cpp
++        VulkanSupport.h)
++
++    # Vulkan entry points are loaded at runtime (vkGetInstanceProcAddr from
++    # the frontend), so libvulkan is not linked
++    target_compile_definitions(core PUBLIC VKRENDERER_ENABLED VK_NO_PROTOTYPES)
++    # generated shader includes: "Vulkan_shaders/<Name>.spv.inc"
++    target_include_directories(core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
++endif()
++
+ if (ENABLE_JIT)
+     enable_language(ASM)
+ 

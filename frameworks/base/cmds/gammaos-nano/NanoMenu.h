@@ -1212,6 +1212,11 @@ private:
     int64_t mLaunchFadeStart = 0;
     bool mDrasticNanoPending; // drastic nano: waiting for cache, then restart
     bool mAzaharNanoPending = false; // azahar nano: launch effect, then hand off to the binary
+    // RG52 Mini: the same hand-off goes to melonds-nano (a DS game) when set with it
+    bool mMelondsNanoHandoff = false;
+    const char* nativeCoreStartProp() const {
+        return mMelondsNanoHandoff ? "sys.gammaos.melonds_nano.start" : "sys.gammaos.azahar_nano.start";
+    }
     bool mDrmBootPath; // headless EGL + DRM direct (SF deferred until app launch)
 
     // Submenu state

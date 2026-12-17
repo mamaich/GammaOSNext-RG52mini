@@ -1,0 +1,16 @@
+# The files of nano-common (the submodule common/) that this program is built with. A source
+# bundle holds these, at the commit common/ is pinned to, in place of the submodule: with them
+# and the rest of the bundle the program builds as BUILDING.md says. One path a line, a file
+# or a folder. Keep it in step with what the build reads.
+lzma
+rcheevos
+src/NanoColorMatrix.cpp
+src/NanoColorMatrix.h
+src/NanoDrmBandwidth.h
+src/NanoLicenseBadge.h
+src/NanoLicenseState.h
+src/NanoOskLayouts.h
+src/NanoOskTypes.h
+tools/pgo-names.sh
+tools/source-tree.sh
+tools/toolchain.sh

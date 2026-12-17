@@ -397,7 +397,7 @@ PRODUCT_PACKAGES += \
 #     по умолчанию 1 - только верхний, нижний уходит на вторую панель);
 #   ro.gammaos.hdmi_shares_panel_port=true - HDMI (мост rk628) делит со встроенным
 #     экраном единственный видеопорт: с подключённым HDMI сеанс идёт через
-#     SurfaceFlinger на телевизор (frameworks/base/cmds/azahar-nano, SfWindows.cpp);
+#     SurfaceFlinger на телевизор (gammaos/emulators/azahar-nano/frontend, SfWindows.cpp);
 #     вставили или вынули HDMI посреди игры - эмулятор сохраняет игру в служебный слот 11 и
 #     перезапускается на новом выводе (main.cpp, kHdmiSlot);
 #   ro.gammaos.hdmi_unplug_rescue=rg52_hdmi_nano - служба, которой azahar-nano при таком
@@ -410,6 +410,11 @@ PRODUCT_PACKAGES += \
 #     Mali-G52 не собирает программы шейдеров ядра для GLES, игра не рисует ни кадра;
 #   ro.gammaos.azahar_nano.resolution_factor=1 - внутреннее разрешение при первом
 #     запуске Native (1x), у апстрима 2x (решение владельца 19.10.2026);
+#   ro.gammaos.azahar_nano.default.nce=0 - NCE в 1.0.9 (код игры прямо на процессоре, а не
+#     через рекомпилятор) по умолчанию выключен: на Cortex-A53 он быстрее всего на 3-8 %
+#     (замер dArkOS 17.12.2026: Castlevania, SM3DL), берёт лишнее ядро под вспомогательный
+#     процесс и ломает ремейк Luigi's Mansion. Включить можно в меню эмулятора (Native CPU),
+#     для всех игр или для одной;
 #   ro.gammaos.nano.sleep_panels_off=false - на сон в домашнем экране nano и в drastic-nano
 #     панель не выключается (апстрим 38c57255de4/f0e49ef952a гасит CRTC и поднимает его на
 #     пробуждении modeset-ом): на первой ревизии платы панель после быстрого выкл/вкл может
@@ -420,6 +425,7 @@ PRODUCT_PRODUCT_PROPERTIES += \
     ro.gammaos.azahar_nano.resolution_factor=1 \
     ro.gammaos.azahar_nano.top_turn=180 \
     ro.gammaos.azahar_nano.gles=false \
+    ro.gammaos.azahar_nano.default.nce=0 \
     ro.gammaos.nano.sleep_panels_off=false \
     ro.gammaos.hdmi_shares_panel_port=true \
     ro.gammaos.hdmi_unplug_rescue=rg52_hdmi_nano
@@ -431,6 +437,23 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # (PhoneWindowManager), по окончании прокладка закрывается и снова виден лаунчер.
 PRODUCT_PACKAGES += \
     AzaharSf
+
+# melonds-nano (melonDS) из исходников автора GammaOS 1.5.1 (gammaos/emulators/melonds-nano),
+# переделан под один экран RG52: оба экрана DS на одной панели (BACK - другой экран, долгий
+# BACK - один экран / два рядом), курсор касаний правым стиком и R3, HOME долгий - выход с
+# автосохранением. Из обычного Android его запускает прокладка MelonDsSf
+# (sys.gammaos.melonds_nano.start_app, melonds-nano.rc); эмулятор сам забирает панель через
+# DRM, SurfaceFlinger на это время не выводит кадры (sys.gammaos.nano.drm_active).
+PRODUCT_PACKAGES += \
+    melonds-nano \
+    MelonDsSf
+
+# Картинки меню в игре новых эмуляторов автора (melonds-nano, retroarch-nano, azahar-nano 1.0.9
+# и новее): в его исходники они не входят, это наши - gammaos/emulators/nano-menu-art
+# (make_packs.py: Roboto и Material Symbols, обе под Apache 2.0). Ищутся в
+# /system/etc/melonds-nano/menu (azahar-nano и retroarch-nano смотрят и туда).
+PRODUCT_COPY_FILES += \
+    $(foreach h,480 720 1080,gammaos/emulators/nano-menu-art/menu/ui_$(h).pack:$(TARGET_COPY_OUT_SYSTEM)/etc/melonds-nano/menu/ui_$(h).pack)
 
 # Пределы низкопамятного убийцы подобраны под zram без файла подкачки -
 # заводской режим этого устройства. Замерено на TMNT (нужно около 2 ГБ

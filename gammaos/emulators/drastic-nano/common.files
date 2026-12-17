@@ -1,0 +1,39 @@
+# The files of nano-common (the submodule common/) that this program is built with. A source
+# bundle holds these, at the commit common/ is pinned to, in place of the submodule: with them
+# and the rest of the bundle the program builds as BUILDING.md says. One path a line, a file
+# or a folder. Keep it in step with what the build reads.
+platform/NanoPlatform.cmake
+platform/toolchain.cmake
+platform/VERSION
+platform/MODULE_PLATFORM
+platform/include
+platform/lib
+platform/modules/drastic-nano
+rcheevos
+src/DrasticGpu3d.cpp
+src/DrasticRunner.cpp
+src/DrasticRunner.h
+src/DrasticSettings.cpp
+src/DrasticSettings.h
+src/FakeJNI.cpp
+src/FakeJNI.h
+src/GammaEqDsp.h
+src/NanoBacklight.h
+src/NanoColorMatrix.cpp
+src/NanoColorMatrix.h
+src/NanoI18n.cpp
+src/NanoI18n.h
+src/NanoJson.cpp
+src/NanoJson.h
+src/NanoLicenseBadge.h
+src/NanoLicenseState.h
+src/NanoDrmBandwidth.h
+src/NanoMenuDrm.cpp
+src/NanoMenuDrm.h
+src/NanoOskLayouts.h
+src/NanoOskTypes.h
+src/NanoSessionHw.h
+src/NanoSliderHud.h
+src/NanoStoragePath.h
+src/stb_image.h
+tools/toolchain.sh

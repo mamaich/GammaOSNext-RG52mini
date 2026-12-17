@@ -2537,6 +2537,8 @@ bool NanoMenu::packageInstalled(const std::string& pkg) {
         access("/system/bin/azahar-nano", X_OK) == 0) {
         return true;
     }
+    // RG52 Mini: the same for melonds-nano (MelonDsSf is in the image too, this only saves the read)
+    if (isMelondsPackage(pkg) && access("/system/bin/melonds-nano", X_OK) == 0) return true;
     if (pkg.empty()) return true;
     // DS games route to drastic-nano, which runs libdrastic from /system and no
     // longer needs the DraStic APK: the system copy counts as "installed".
@@ -2807,6 +2809,20 @@ void NanoMenu::launchXmbGame() {
             android::base::SetProperty("persist.gammaos.nano.qr_core", "");
             setAzaharNanoRomPath(re.romPath);
             ALOGW("azahar nano: XMB recent-played launch of %s", re.romPath.c_str());
+            mMelondsNanoHandoff = false;
+            mAzaharNanoPending = true;
+            mSearchActive = false;
+            mOskActive = false;
+            return;
+        }
+        // RG52 Mini: a DS game recorded with MelonDsSf runs in melonds-nano the same way
+        if (re.standalone && isMelondsPackage(re.launchPkg) &&
+            access("/system/bin/melonds-nano", X_OK) == 0) {
+            property_set("persist.gammaos.nano.qr_prepared", "0");
+            android::base::SetProperty("persist.gammaos.nano.qr_core", "");
+            setMelondsNanoRomPath(re.romPath);
+            ALOGW("melonds nano: XMB recent-played launch of %s", re.romPath.c_str());
+            mMelondsNanoHandoff = true;
             mAzaharNanoPending = true;
             mSearchActive = false;
             mOskActive = false;
@@ -3092,6 +3108,20 @@ void NanoMenu::launchXmbGame() {
             setAzaharNanoRomPath(romPath);
             ALOGW("azahar nano: XMB system launch of %s", romPath.c_str());
             addXmbRecent(sysIdx, gameIdx);
+            mMelondsNanoHandoff = false;
+            mAzaharNanoPending = true;
+            mSearchActive = false;
+            mOskActive = false;
+            return;
+        } else if (isMelondsPackage(sys.launchPkg) && access("/system/bin/melonds-nano", X_OK) == 0) {
+            // RG52 Mini: a DS system whose emulator is MelonDsSf - the native core takes the
+            // launch (DRM, one panel), the same hand-off as azahar-nano.
+            property_set("persist.gammaos.nano.qr_prepared", "0");
+            android::base::SetProperty("persist.gammaos.nano.qr_core", "");
+            setMelondsNanoRomPath(romPath);
+            ALOGW("melonds nano: XMB system launch of %s", romPath.c_str());
+            addXmbRecent(sysIdx, gameIdx);
+            mMelondsNanoHandoff = true;
             mAzaharNanoPending = true;
             mSearchActive = false;
             mOskActive = false;

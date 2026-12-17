@@ -1,0 +1,39 @@
+# What this repository ships as a GammaOS module: a console can take a newer build of
+# these files without a system update (gammaos-modules, see common/tools/module-pack.py).
+# The system image installs this file too; its version says what the image ships, and a
+# console only uses a module that is newer. Raise the version for every released build.
+# file=<file in this repository> <path in the system image> [early]
+name=melonds-nano
+version=1.0.4
+file=prebuilt/melonds-nano system/bin/melonds-nano
+file=prebuilt/melonds-nano-armv80 system/bin/melonds-nano-armv80
+# The in-game menu's words in every language and the glyphs they need (made by
+# common/menu/make_menu_pack.py), so that new menu rows arrive translated with the program.
+file=common/menu/packs/lang/ar.json system/etc/melonds-nano/menu/lang/ar.json
+file=common/menu/packs/lang/de.json system/etc/melonds-nano/menu/lang/de.json
+file=common/menu/packs/lang/es.json system/etc/melonds-nano/menu/lang/es.json
+file=common/menu/packs/lang/fr.json system/etc/melonds-nano/menu/lang/fr.json
+file=common/menu/packs/lang/it.json system/etc/melonds-nano/menu/lang/it.json
+file=common/menu/packs/lang/ja.json system/etc/melonds-nano/menu/lang/ja.json
+file=common/menu/packs/lang/ko.json system/etc/melonds-nano/menu/lang/ko.json
+file=common/menu/packs/lang/nl.json system/etc/melonds-nano/menu/lang/nl.json
+file=common/menu/packs/lang/pl.json system/etc/melonds-nano/menu/lang/pl.json
+file=common/menu/packs/lang/pt.json system/etc/melonds-nano/menu/lang/pt.json
+file=common/menu/packs/lang/ru.json system/etc/melonds-nano/menu/lang/ru.json
+file=common/menu/packs/lang/tr.json system/etc/melonds-nano/menu/lang/tr.json
+file=common/menu/packs/lang/ui_480.ar.pack system/etc/melonds-nano/menu/lang/ui_480.ar.pack
+file=common/menu/packs/lang/ui_480.ja.pack system/etc/melonds-nano/menu/lang/ui_480.ja.pack
+file=common/menu/packs/lang/ui_480.ko.pack system/etc/melonds-nano/menu/lang/ui_480.ko.pack
+file=common/menu/packs/lang/ui_480.pl.pack system/etc/melonds-nano/menu/lang/ui_480.pl.pack
+file=common/menu/packs/lang/ui_480.ru.pack system/etc/melonds-nano/menu/lang/ui_480.ru.pack
+file=common/menu/packs/lang/ui_480.zh-cn.pack system/etc/melonds-nano/menu/lang/ui_480.zh-cn.pack
+file=common/menu/packs/lang/ui_480.zh-tw.pack system/etc/melonds-nano/menu/lang/ui_480.zh-tw.pack
+file=common/menu/packs/lang/ui_768.ar.pack system/etc/melonds-nano/menu/lang/ui_768.ar.pack
+file=common/menu/packs/lang/ui_768.ja.pack system/etc/melonds-nano/menu/lang/ui_768.ja.pack
+file=common/menu/packs/lang/ui_768.ko.pack system/etc/melonds-nano/menu/lang/ui_768.ko.pack
+file=common/menu/packs/lang/ui_768.pl.pack system/etc/melonds-nano/menu/lang/ui_768.pl.pack
+file=common/menu/packs/lang/ui_768.ru.pack system/etc/melonds-nano/menu/lang/ui_768.ru.pack
+file=common/menu/packs/lang/ui_768.zh-cn.pack system/etc/melonds-nano/menu/lang/ui_768.zh-cn.pack
+file=common/menu/packs/lang/ui_768.zh-tw.pack system/etc/melonds-nano/menu/lang/ui_768.zh-tw.pack
+file=common/menu/packs/lang/zh-cn.json system/etc/melonds-nano/menu/lang/zh-cn.json
+file=common/menu/packs/lang/zh-tw.json system/etc/melonds-nano/menu/lang/zh-tw.json

@@ -1,0 +1,796 @@
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -34,6 +34,8 @@
+     file_derived.h
+     file_util.cpp
+     file_util.h
++    gammaos_game_prop.h
++    gammaos_tweak.h
+     hash.h
+     hacks/hack_list.h
+     hacks/hack_list.cpp
+--- a/src/common/android_utils.cpp
++++ b/src/common/android_utils.cpp
+@@ -11,6 +11,19 @@
+ #include "common/logging/log.h"
+ 
+ namespace AndroidUtils {
++static std::string g_native_user_dir;
++
++void SetNativeUserDirectory(const std::string& dir) {
++    g_native_user_dir = dir;
++    while (!g_native_user_dir.empty() && g_native_user_dir.back() == '/') {
++        g_native_user_dir.pop_back();
++    }
++}
++
++bool HasJavaVM() {
++    return g_jvm != nullptr;
++}
++
+ JNIEnv* GetEnvForThread() {
+     thread_local static struct OwnedEnv {
+         OwnedEnv() {
+@@ -160,6 +173,12 @@
+ }
+ 
+ std::optional<std::string> GetUserDirectory() {
++    if (!g_jvm) {
++        if (g_native_user_dir.empty()) {
++            return std::nullopt;
++        }
++        return g_native_user_dir;
++    }
+     if (get_user_directory == nullptr) {
+         throw std::runtime_error(
+             "Unable to locate user directory: Function with ID 'get_user_directory' is missing");
+@@ -189,6 +208,9 @@
+ }
+ 
+ std::string GetBuildFlavor() {
++    if (!g_jvm) {
++        return AndroidBuildFlavors::VANILLA;
++    }
+     if (get_build_flavor == nullptr) {
+         throw std::runtime_error(
+             "Unable get build flavor: Function with ID 'get_build_flavor' is missing");
+@@ -200,11 +222,17 @@
+ }
+ 
+ bool IsPortraitMode() {
++    if (!g_jvm) {
++        return false;
++    }
+     auto env = GetEnvForThread();
+     return (JNI_FALSE != env->CallStaticBooleanMethod(native_library, is_portrait_mode));
+ }
+ 
+ bool IsUsingAngleForOpenGL() {
++    if (!g_jvm) {
++        return false;
++    }
+     auto env = GetEnvForThread();
+     return env->CallStaticBooleanMethod(native_library, is_using_angle_for_opengl);
+ }
+--- a/src/common/android_utils.h
++++ b/src/common/android_utils.h
+@@ -58,6 +58,11 @@
+ #undef F
+ #undef FS
+ #undef FR
++// azahar-nano: a frontend without a JVM sets the user directory here; the
++// JVM-backed queries then answer from it (build flavor "vanilla", landscape).
++void SetNativeUserDirectory(const std::string& dir);
++bool HasJavaVM();
++
+ bool CanUseRawFS();
+ bool MoveAndRenameFile(const std::string& src_full_path, const std::string& dest_full_path);
+ std::string TranslateFilePath(const std::string& filepath);
+--- a/src/common/memory_ref.h
++++ b/src/common/memory_ref.h
+@@ -127,6 +127,12 @@
+         return *this;
+     }
+ 
++    /// GammaOS: true when this reference is prev moved on by step bytes in the same backing
++    /// memory (consecutive pages of one mapping, which a page table saves as one run).
++    bool Follows(const MemoryRef& prev, u64 step) const {
++        return backing_mem && backing_mem == prev.backing_mem && offset == prev.offset + step;
++    }
++
+     MemoryRef operator+(u32 offset_by) const {
+         ASSERT(offset_by < csize);
+         return MemoryRef(backing_mem, offset + offset_by);
+--- a/src/common/settings.cpp
++++ b/src/common/settings.cpp
+@@ -68,6 +68,16 @@
+         return "NearestNeighbor";
+     case TextureSampling::Linear:
+         return "Linear";
++    case TextureSampling::Nearest2DLinear3D:
++        return "Nearest2DLinear3D";
++    case TextureSampling::SharpBilinear2DLinear3D:
++        return "SharpBilinear2DLinear3D";
++    case TextureSampling::SharpBilinearAll:
++        return "SharpBilinearAll";
++    case TextureSampling::SharpBilinear2DNearest3D:
++        return "SharpBilinear2DNearest3D";
++    case TextureSampling::SharpBilinear2DGameControlled3D:
++        return "SharpBilinear2DGameControlled3D";
+     default:
+         return "Invalid";
+     }
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -155,6 +155,25 @@
+     GameControlled = 0,
+     NearestNeighbor = 1,
+     Linear = 2,
++    // GammaOS: linear filtering, but pixels of orthographic (2D) draws sample the nearest texel,
++    // so sprites and UI stay sharp while 3D surfaces stay smooth.
++    Nearest2DLinear3D = 3,
++    // GammaOS: as above, but 2D pixels use sharp bilinear: the sharpness the 3DS itself showed
++    // at any internal resolution (a texture drawn at its own size stays crisp, with a one
++    // output pixel blend at texel seams and even pixel widths; one the game enlarges blends as
++    // on the console).
++    SharpBilinear2DLinear3D = 4,
++    // GammaOS: sharp bilinear on every draw, 3D included: textures drawn at about their own
++    // size stay crisp, ones the game enlarges (clouds, a sky, a close wall) blend as on the
++    // console, and where a texture is not enlarged it is plain linear, so distant 3D stays
++    // smooth.
++    SharpBilinearAll = 5,
++    // GammaOS: sharp bilinear for 2D, the nearest texel for 3D (blocky texels on models).
++    SharpBilinear2DNearest3D = 6,
++    // GammaOS: sharp bilinear for 2D as in SharpBilinear2DLinear3D, with every texture keeping
++    // the game's own filters, so 3D looks exactly as Game Controlled (a 2D draw the game filters
++    // with the nearest texel stays so: the seam blend needs the linear sampler).
++    SharpBilinear2DGameControlled3D = 7,
+ };
+ 
+ enum class AspectRatio : u32 {
+@@ -166,6 +185,14 @@
+     Stretch = 5,
+ };
+ 
++/// GammaOS: the 3DS screens that render at the resolution factor (Values::gammaos_scaled_screens);
++/// the other one renders at native 1x.
++enum class ScaledScreens : u8 {
++    Top = 0,
++    Bottom = 1,
++    Both = 2,
++};
++
+ namespace NativeButton {
+ 
+ enum Values {
+@@ -583,7 +610,12 @@
+     SwitchableSetting<bool> use_display_refresh_rate_detection{
+         true, Keys::use_display_refresh_rate_detection};
+     Setting<bool> use_shader_jit{true, Keys::use_shader_jit};
+-    SwitchableSetting<u32, true> resolution_factor{1, 0, 18, Keys::resolution_factor};
++    // GammaOS: a float, so config.ini can hold quarter steps ("1.5", "2.5", "0.5"); "2" still
++    // reads as before. The renderer rounds it to the nearest quarter, 0 is Auto
++    // (RendererBase::GetResolutionScale). Only Config writes it: Dynamic Resolution sets the
++    // renderer's live value and fast forward caps the scale in the renderer, so neither has to
++    // put a saved value back.
++    SwitchableSetting<float, true> resolution_factor{1.0f, 0.0f, 18.0f, Keys::resolution_factor};
+     SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
+     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
+     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};
+@@ -593,11 +625,96 @@
+                                                         Keys::texture_sampling};
+     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
+                                                              Keys::delay_game_render_thread_us};
+-    SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};
++    // GammaOS: on by default, as the Android app's settings describe it. Games pace themselves
++    // by how long their GPU work takes; with every GPU event completing instantly Senran Kagura
++    // Burst redrew its video screen ~40 times a frame (video at 90% speed) and could fall into a
++    // 40 fps pacing mode after a menu. No measurable cost in the other games at 2x.
++    SwitchableSetting<bool> simulate_3ds_gpu_timings{true, Keys::simulate_3ds_gpu_timings};
+ 
+     SwitchableSetting<LayoutOption> layout_option{LayoutOption::Default, Keys::layout_option};
+     SwitchableSetting<bool> swap_screen{false, Keys::swap_screen};
+     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
++    // Frontend-only (not persisted): swapchain images above the surface minimum
++    // (1 = the stock request). A frontend that scans buffers out itself tunes this:
++    // fewer images = shorter present queue, more = more slack before the emulation
++    // thread blocks on a free frame.
++    int swapchain_extra_images = 1;
++    // Frontend-only: upright_screen rotates the primary window only (a portrait
++    // primary panel next to a landscape secondary panel).
++    bool upright_primary_only = false;
++    // Frontend-only: the primary window is drawn turned by 180 degrees (a panel mounted
++    // upside down whose display plane cannot rotate, the RG DS top screen).
++    bool turn_primary_180 = false;
++    // Frontend-only: frame limiter paces every emulated frame onto a fixed
++    // wall-clock schedule instead of correcting the accumulated speed error.
++    bool deadline_frame_pacing = false;
++    // Deadline pacing period scale: panel period / emulated period, so the swap
++    // cadence tracks a panel that is not exactly 60 Hz (1.0 = nominal).
++    double deadline_pace_scale = 1.0;
++    // GammaOS tweak: Z-buffered draws get their depth from the vertex stage
++    // instead of a fragment shader depth write, so the GPU keeps early depth
++    // testing (hidden fragments are not shaded). Same depth values, same clipping.
++    bool gammaos_vertex_depth = false;
++    // GammaOS fast forward (azn_set_fast_forward): frames are presented at most about once per
++    // display period, so the swapchain's vsync does not cap the emulation speed.
++    bool gammaos_fast_forward = false;
++    // GammaOS: no sound while fast forward runs (the frontend's "Mute in Fast Forward"). The
++    // output fades out and back in over a few milliseconds.
++    bool gammaos_ff_mute = false;
++    // GammaOS LCD screen shader per 3DS screen (0 top, 1 bottom): 0 off, else an index into
++    // Vulkan::GammaLcd::kShaders plus one.
++    std::array<int, 2> gammaos_lcd_shader{};
++    // GammaOS: FXAA on the emulated screens in the present pass, on top of any screen shader.
++    bool gammaos_screen_aa = false;
++    // GammaOS: where the LCD screen shaders lay their pattern. false: on the 3DS pixels (each
++    // line follows a pixel's edge, uneven where the scale is not whole); true: on the panel's
++    // own pixels, a period of the scale rounded to whole panel pixels, so every line and cell is
++    // the same width at any scale (gammaos_lcd_shaders.h, LCD_SCREEN_ALIGN).
++    bool gammaos_lcd_screen_align = false;
++    // GammaOS: the Android display colour transform (LiveDisplay calibration, reading mode,
++    // Night Light, saturation), applied in the present pass since the DRM-direct frontend never
++    // passes through SurfaceFlinger. Column-major 3x3 plus the offset column (azn_set_color_matrix).
++    // One per window: 0 the primary (top panel), 1 the secondary (bottom panel).
++    std::array<std::array<float, 12>, 2> gammaos_color_matrix{{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
++                                                               {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}}};
++    bool gammaos_color_matrix_identity = true;
++    bool gammaos_vd_keep_fs_depth = false;   // debug: vertex z rewrite but FS still writes depth
++    // GammaOS tweak: full-surface clears through a render pass with loadOp CLEAR
++    // instead of vkCmdClearColorImage (tile-based GPUs clear in on-chip memory).
++    bool gammaos_renderpass_clears = false;
++    // GammaOS experiment: GLSL fragment shaders in default medium precision
++    // (upper bound of what fp16 could gain; not a quality-preserving tweak).
++    bool gammaos_fs_mediump = false;
++    // Wait for the boot pipeline preload to finish compiling before the game starts.
++    bool gammaos_preload_wait = true;
++    // Never wait for a pipeline compile: a draw whose pipeline is not built yet runs its
++    // vertices on the CPU with the fast software path pipeline, and is skipped for the few
++    // frames until that one is built (both build in the background).
++    bool gammaos_hybrid_shaders = true;
++    // Experimental: draw with the fragment ubershader instead of skipping (too slow on Adreno 6xx).
++    bool gammaos_hybrid_uber = false;
++    // Set by the frontend (Start on the loading screen): stop waiting for shader precompiles.
++    std::atomic<bool> gammaos_skip_preload{false};
++    // GammaOS tweak: deferred full-surface clears folded into the next render
++    // pass's load ops (saves a full store and reload of the target).
++    bool gammaos_fold_clears = false;
++    // GammaOS tweak: "keep inside" scissor done by the hardware scissor instead of
++    // a fragment shader discard (same pixels; the discard forces late depth).
++    bool gammaos_hw_scissor = false;
++    // GammaOS tweak: remember the guest code blocks the JIT compiled and compile
++    // them before the first frame of the next boot (and after state loads).
++    bool gammaos_jit_warmup = false;
++    // GammaOS: refresh the HID pad and touch state right after the frame limiter's sleep, so the
++    // game's input read at the start of the next emulated frame sees input from moments before,
++    // not from before the sleep (about a frame of input latency).
++    bool gammaos_fresh_input = true;
++    // GammaOS: lower the emulated CPU clock while the game runs below full speed and hold it
++    // where the frame rate is reached (Core/gammaos_adaptive_clock, on by default).
++    bool gammaos_adaptive_clock = true;
++    // GammaOS: which 3DS screens render at the resolution factor (a ScaledScreens value); the
++    // other one renders at native 1x (Renderer/gammaos_scaled_screens, the top screen by default).
++    // Atomic: a settings reload writes it while the renderer reads it.
++    std::atomic<u8> gammaos_scaled_screens{0};
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+@@ -753,4 +870,27 @@
+     return is_temporary_frame_limit ? temporary_frame_limit : values.frame_limit.GetValue();
+ }
+ 
++/// GammaOS: whether some window shows stereoscopic 3D, which is when a right eye image is
++/// needed. On Android a window forces 3D off unless render_3d_which_display names its panel
++/// (EmuWindow::get3DMode), so a mode with no panel named shows 3D nowhere; which panel shows it
++/// does not matter here.
++inline bool StereoShown() {
++    if (values.render_3d.GetValue() == StereoRenderOption::Off) {
++        return false;
++    }
++#ifdef ANDROID
++    return values.render_3d_which_display.GetValue() != StereoWhichDisplay::None;
++#else
++    return true;
++#endif
++}
++
++/// GammaOS: whether the present samples the emulated screens linearly: the Linear Filtering
++/// setting, and always while fast forward runs (it renders at most at native resolution and has
++/// always shown its screens smoothed; it no longer writes filter_mode for that). Read by the
++/// present on its own thread.
++inline bool EffectiveLinearFilter() {
++    return values.filter_mode.GetValue() || values.gammaos_fast_forward;
++}
++
+ } // namespace Settings
+--- a/src/common/thread_queue_list.h
++++ b/src/common/thread_queue_list.h
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <deque>
+ #include <tuple>
+ #include <boost/serialization/deque.hpp>
+@@ -28,6 +29,7 @@
+ 
+     // Number of priority levels. (Valid levels are [0..NUM_QUEUES).)
+     static constexpr Priority NUM_QUEUES = N;
++    static_assert(N <= 64, "the non-empty mask has one bit per level");
+ 
+     ThreadQueueList() {
+         first = nullptr;
+@@ -45,57 +47,46 @@
+         return -1;
+     }
+ 
++    // GammaOS: the first non-empty level comes from a bit mask instead of a walk over the
++    // linked levels' deques (the scheduler asks on every run loop pass, 20000 times a second
++    // in Kirby: Planet Robobot). The linked list stays for the save state format; the mask
++    // covers exactly the levels the walk would visit (linked ones) that hold threads, and the
++    // links are in ascending level order, so the lowest set bit is the walk's answer.
+     [[nodiscard]] T get_first() const {
+-        const Queue* cur = first;
+-        while (cur != nullptr) {
+-            if (!cur->data.empty()) {
+-                return cur->data.front();
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return T();
+         }
+-
+-        return T();
++        return queues[std::countr_zero(nonempty)].data.front();
+     }
+ 
+     std::pair<Priority, T> pop_first() {
+-        Queue* cur = first;
+-        while (cur != nullptr) {
+-            if (!cur->data.empty()) {
+-                auto tmp = std::move(cur->data.front());
+-                cur->data.pop_front();
+-                Priority prio = static_cast<Priority>(ToIndex(cur));
+-                return {prio, tmp};
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return {Priority(), T()};
+         }
+-
+-        return {Priority(), T()};
++        return pop_level(static_cast<Priority>(std::countr_zero(nonempty)));
+     }
+ 
+     std::pair<Priority, T> pop_first_better(Priority priority) {
+-        Queue* cur = first;
+-        Queue* stop = &queues[priority];
+-        while (cur < stop) {
+-            if (!cur->data.empty()) {
+-                auto tmp = std::move(cur->data.front());
+-                cur->data.pop_front();
+-                Priority prio = static_cast<Priority>(ToIndex(cur));
+-                return {prio, tmp};
+-            }
+-            cur = cur->next_nonempty;
++        if (nonempty == 0) {
++            return {Priority(), T()};
+         }
+-
+-        return {Priority(), T()};
++        const auto level = static_cast<Priority>(std::countr_zero(nonempty));
++        if (level >= priority) {
++            return {Priority(), T()};
++        }
++        return pop_level(level);
+     }
+ 
+     void push_front(Priority priority, const T& thread_id) {
+         Queue* cur = &queues[priority];
+         cur->data.push_front(thread_id);
++        update_mask(priority);
+     }
+ 
+     void push_back(Priority priority, const T& thread_id) {
+         Queue* cur = &queues[priority];
+         cur->data.push_back(thread_id);
++        update_mask(priority);
+     }
+ 
+     void move(const T& thread_id, Priority old_priority, Priority new_priority) {
+@@ -108,6 +99,7 @@
+         Queue* const cur = &queues[priority];
+         const auto iter = std::remove(cur->data.begin(), cur->data.end(), thread_id);
+         cur->data.erase(iter, cur->data.end());
++        update_mask(priority);
+     }
+ 
+     void rotate(Priority priority) {
+@@ -122,6 +114,7 @@
+     void clear() {
+         queues.fill(Queue());
+         first = nullptr;
++        nonempty = 0;
+     }
+ 
+     [[nodiscard]] bool empty(Priority priority) const {
+@@ -131,8 +124,10 @@
+ 
+     void prepare(Priority priority) {
+         Queue* cur = &queues[priority];
+-        if (cur->next_nonempty == UnlinkedTag())
++        if (cur->next_nonempty == UnlinkedTag()) {
+             link(priority);
++            update_mask(priority);
++        }
+     }
+ 
+ private:
+@@ -148,6 +143,24 @@
+         return reinterpret_cast<Queue*>(1);
+     }
+ 
++    void update_mask(Priority priority) {
++        const Queue& q = queues[priority];
++        const u64 bit = u64{1} << priority;
++        if (q.next_nonempty != UnlinkedTag() && !q.data.empty()) {
++            nonempty |= bit;
++        } else {
++            nonempty &= ~bit;
++        }
++    }
++
++    std::pair<Priority, T> pop_level(Priority level) {
++        Queue& q = queues[level];
++        auto tmp = std::move(q.data.front());
++        q.data.pop_front();
++        update_mask(level);
++        return {level, tmp};
++    }
++
+     void link(Priority priority) {
+         Queue* cur = &queues[priority];
+ 
+@@ -165,6 +178,8 @@
+ 
+     // The first queue that's ever been used.
+     Queue* first;
++    // GammaOS: bit p set when level p is linked and holds threads (not saved: rebuilt on load).
++    u64 nonempty = 0;
+     // The priority level queues of thread ids.
+     std::array<Queue, NUM_QUEUES> queues;
+ 
+@@ -210,6 +225,10 @@
+             queues[i].next_nonempty = ToPointer(idx);
+             ar >> queues[i].data;
+         }
++        nonempty = 0;
++        for (Priority i = 0; i < NUM_QUEUES; i++) {
++            update_mask(i);
++        }
+     }
+ 
+     BOOST_SERIALIZATION_SPLIT_MEMBER()
+--- a/src/common/thread_worker.h
++++ b/src/common/thread_worker.h
+@@ -4,6 +4,17 @@
+ 
+ #pragma once
+ 
++#include <deque>
++
++#ifdef __ANDROID__
++#include <sys/resource.h>
++#include <unistd.h>
++#include <sched.h>
++#include <sys/system_properties.h>
++#include <cstdlib>
++#include <cstdio>
++#endif
++
+ #include <atomic>
+ #include <condition_variable>
+ #include <functional>
+@@ -20,6 +31,122 @@
+ 
+ namespace Common {
+ 
++// GammaOS: shader and pipeline compile jobs queued or running in any compile worker,
++// read by the frontend for its "Compiling shaders" notice.
++inline std::atomic<int> g_compile_jobs{0};
++
++// GammaOS: set when this session found the game's disk shader cache stale or unreadable
++// (an emulator update changed the shader generator, a driver change, a damaged file) and
++// is rebuilding it, so the frontend can say why the game waits on shader compiles.
++inline std::atomic<bool> g_shader_cache_rebuild{false};
++
++#ifdef __ANDROID__
++// GammaOS: a few compiles at a time (the game walked into a new area) run on the small cores,
++// a burst of them (a level starting) on every core.
++// Compile threads on the big cluster slow the emulation thread down while they run, even on
++// another core of it (Kirby: Planet Robobot on the Duo Lite: each frame cost 18 to 21 ms of
++// processor time instead of 11 for the second a new area's pipelines took to build, a late
++// frame every time; with the compiles on the small cores 3 late frames instead of 18). The
++// small cores build a pipeline about two and a half times slower, so a burst, where the
++// picture is incomplete until it ends, keeps every core.
++// persist.gammaos.azahar_nano.compile_burst: the number of waiting compiles from which it
++// is a burst; 0 = always every core, the default: a shader built on a small core took about
++// twice as long (Pokemon Omega Ruby: three vertex shaders in 284 ms instead of 130), and with
++// a cold cache that is twice as long with parts of the picture missing. 24 is the value the
++// Kirby figures above were measured with.
++inline std::atomic<bool> g_compile_burst{true};
++
++// GammaOS: a compile-thread setting: the sys.gammaos.azahar_nano.<name> value when set (a runtime
++// override for measurements, nothing saved), else persist.gammaos.azahar_nano.<name>.
++inline void CompileSetting(const char* name, char (&out)[PROP_VALUE_MAX]) {
++    out[0] = '\0';
++    std::string key = std::string("sys.gammaos.azahar_nano.") + name;
++    if (__system_property_get(key.c_str(), out) > 0) {
++        return;
++    }
++    key = std::string("persist.gammaos.azahar_nano.") + name;
++    __system_property_get(key.c_str(), out);
++}
++
++/// GammaOS: the CPUs' capacities as the kernel reports them (cpu_capacity), and how many there are.
++struct CompileCoreCaps {
++    long cap[32] = {};
++    long top = 0;
++    int count = 0;
++};
++inline const CompileCoreCaps& CompileCaps() {
++    static const CompileCoreCaps caps = [] {
++        CompileCoreCaps c;
++        for (int cpu = 0; cpu < 32; ++cpu) {
++            char path[80];
++            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
++            FILE* f = fopen(path, "r");
++            if (!f) {
++                break;
++            }
++            if (fscanf(f, "%ld", &c.cap[cpu]) != 1) {
++                c.cap[cpu] = 0;
++            }
++            fclose(f);
++            c.top = c.cap[cpu] > c.top ? c.cap[cpu] : c.top;
++            c.count++;
++        }
++        return c;
++    }();
++    return caps;
++}
++
++/// The CPUs with less capacity than the largest ones (0 when all are alike).
++inline unsigned long CompileSmallCoreMask() {
++    static const unsigned long mask = [] {
++        const CompileCoreCaps& c = CompileCaps();
++        unsigned long m = 0;
++        for (int cpu = 0; cpu < c.count; ++cpu) {
++            if (c.cap[cpu] > 0 && c.cap[cpu] < c.top) {
++                m |= 1ul << cpu;
++            }
++        }
++        return m;
++    }();
++    return mask;
++}
++
++/// GammaOS: where the compile threads run when compile_cpus is not set: the small CPUs and the
++/// last of the large ones (0, every CPU, when all are alike, as on the RG DS). Left on every CPU,
++/// a burst of new shaders took the large CPUs from the emulation threads: walking into new rooms
++/// of Luigi's Mansion: Dark Moon on a Duo Lite with an empty cache gave 74 to 81 frames over
++/// 50 ms in 45 s (up to 14 over 100 ms) and a slowest second of 13 to 15 frames. With the
++/// compiles on the small CPUs and one large one: 2 to 4 frames over 50 ms, none over 100 ms, the
++/// slowest second at 28 to 29. The shaders come later, so about three times as many frames show
++/// the last complete picture while they build (190 to 198 instead of 56 to 76); on the small
++/// CPUs alone that grew further while the hitches were the same.
++inline unsigned long CompileDefaultMask() {
++    static const unsigned long mask = [] {
++        const unsigned long small = CompileSmallCoreMask();
++        if (small == 0) {
++            return 0ul;
++        }
++        const CompileCoreCaps& c = CompileCaps();
++        for (int cpu = c.count - 1; cpu >= 0; --cpu) {
++            if (c.cap[cpu] == c.top) {
++                return small | (1ul << cpu);
++            }
++        }
++        return small;
++    }();
++    return mask;
++}
++
++inline int CompileBurstThreshold() {
++    static const int threshold = [] {
++        char v[PROP_VALUE_MAX] = {};
++        CompileSetting("compile_burst", v);
++        return v[0] ? atoi(v) : 0;
++    }();
++    return threshold;
++}
++#endif
++
+ template <class StateType = void>
+ class StatefulThreadWorker {
+     static constexpr bool with_state = !std::is_same_v<StateType, void>;
+@@ -38,9 +165,56 @@
+ public:
+     explicit StatefulThreadWorker(std::size_t num_workers, std::string_view name,
+                                   StateMaker func = {})
+-        : workers_queued{num_workers}, thread_name{name} {
++        : workers_queued{num_workers}, thread_name{name},
++          compile_worker{name.find("ipeline") != std::string_view::npos ||
++                         name.find("Shader") != std::string_view::npos} {
+         const auto lambda = [this, func](std::stop_token stop_token, std::size_t index) {
+             Common::SetCurrentThreadName(thread_name.data());
++#ifdef __ANDROID__
++            // GammaOS: keep shader and pipeline compiles on the CPUs in
++            // persist.gammaos.azahar_nano.compile_cpus (hex mask, e.g. f = the four small
++            // cores, 0 = every CPU; unset = CompileDefaultMask, the small CPUs and one large one)
++            // so they do not compete with the emulation threads.
++            bool fixed_cpus = false;
++            if (thread_name.find("ipeline") != std::string_view::npos ||
++                thread_name.find("Shader") != std::string_view::npos) {
++                // persist.gammaos.azahar_nano.compile_nice: the nice value of the compile
++                // threads. They take every idle core at full speed, and give way at once when
++                // an emulation thread wants the core they run on.
++                {
++                    char n[PROP_VALUE_MAX] = {};
++                    CompileSetting("compile_nice", n);
++                    const int nice_value = n[0] ? atoi(n) : 0;
++                    if (nice_value != 0) {
++                        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), nice_value);
++                    }
++                }
++                // (compile_cpus: a hex CPU mask, 0 = every CPU; unset = CompileDefaultMask)
++                char v[PROP_VALUE_MAX] = {};
++                CompileSetting("compile_cpus", v);
++                const unsigned long mask =
++                    v[0] ? std::strtoul(v, nullptr, 16) : CompileDefaultMask();
++                if (mask != 0) {
++                    cpu_set_t set;
++                    CPU_ZERO(&set);
++                    for (int cpu = 0; cpu < 32; ++cpu) {
++                        if (mask & (1ul << cpu)) {
++                            CPU_SET(cpu, &set);
++                        }
++                    }
++                    sched_setaffinity(0, sizeof(set), &set);
++                }
++                fixed_cpus = mask != 0;
++            }
++            // (see g_compile_burst) The CPUs this thread may use now, and those of a burst.
++            cpu_set_t every_cpu;
++            CPU_ZERO(&every_cpu);
++            sched_getaffinity(0, sizeof(every_cpu), &every_cpu);
++            bool on_every_cpu = true;
++            const unsigned long small_mask =
++                compile_worker && !fixed_cpus && CompileBurstThreshold() > 0 ? CompileSmallCoreMask()
++                                                                              : 0ul;
++#endif
+             {
+                 [[maybe_unused]] std::conditional_t<with_state, StateType, int> state{func(index)};
+                 while (!stop_token.stop_requested()) {
+@@ -55,15 +229,51 @@
+                         if (stop_token.stop_requested()) {
+                             break;
+                         }
+-                        task = std::move(requests.front());
+-                        requests.pop();
++                        if (newest_first) {
++                            task = std::move(requests.back());
++                            requests.pop_back();
++                        } else {
++                            task = std::move(requests.front());
++                            requests.pop_front();
++                        }
+                     }
++#ifdef __ANDROID__
++                    if (small_mask != 0) {
++                        const int jobs = g_compile_jobs.load(std::memory_order_relaxed);
++                        bool burst = g_compile_burst.load(std::memory_order_relaxed);
++                        if (jobs >= CompileBurstThreshold()) {
++                            burst = true;
++                        } else if (jobs <= 1) {
++                            burst = false; // (this job is the last one: the next ones start small)
++                        }
++                        g_compile_burst.store(burst, std::memory_order_relaxed);
++                        if (burst != on_every_cpu) {
++                            cpu_set_t set;
++                            if (burst) {
++                                set = every_cpu;
++                            } else {
++                                CPU_ZERO(&set);
++                                for (int cpu = 0; cpu < 32; ++cpu) {
++                                    if (small_mask & (1ul << cpu)) {
++                                        CPU_SET(cpu, &set);
++                                    }
++                                }
++                            }
++                            if (sched_setaffinity(0, sizeof(set), &set) == 0) {
++                                on_every_cpu = burst;
++                            }
++                        }
++                    }
++#endif
+                     if constexpr (with_state) {
+                         task(&state);
+                     } else {
+                         task();
+                     }
+                     ++work_done;
++                    if (compile_worker) {
++                        g_compile_jobs.fetch_sub(1, std::memory_order_relaxed);
++                    }
+                 }
+             }
+             ++workers_stopped;
+@@ -84,8 +294,29 @@
+     void QueueWork(Task work) {
+         {
+             std::unique_lock lock{queue_mutex};
+-            requests.emplace(std::move(work));
++            requests.emplace_back(std::move(work));
+             ++work_scheduled;
++            if (compile_worker) {
++                g_compile_jobs.fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++        condition.notify_one();
++    }
++
++    // GammaOS: work taken before everything already waiting (a quick job a draw waits for must
++    // not sit behind slow ones). With newest first on it is simply the newest.
++    void QueueWorkFirst(Task work) {
++        {
++            std::unique_lock lock{queue_mutex};
++            if (newest_first) {
++                requests.emplace_back(std::move(work));
++            } else {
++                requests.emplace_front(std::move(work));
++            }
++            ++work_scheduled;
++            if (compile_worker) {
++                g_compile_jobs.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         condition.notify_one();
+     }
+@@ -102,12 +333,26 @@
+         });
+     }
+ 
++    // GammaOS: progress of the queued work (for a loading screen).
++    std::size_t WorkDone() const noexcept {
++        return work_done.load();
++    }
++    std::size_t WorkScheduled() const noexcept {
++        return work_scheduled.load();
++    }
++
++    // GammaOS: take the most recently queued work first (last in, first out).
++    void SetNewestFirst(bool value) noexcept {
++        newest_first = value;
++    }
++
+     const std::size_t NumWorkers() const noexcept {
+         return threads.size();
+     }
+ 
+ private:
+-    std::queue<Task> requests;
++    std::deque<Task> requests;
++    std::atomic<bool> newest_first{false};
+     std::mutex queue_mutex;
+     std::condition_variable_any condition;
+     std::condition_variable wait_condition;
+@@ -116,6 +361,7 @@
+     std::atomic<std::size_t> workers_stopped{};
+     std::atomic<std::size_t> workers_queued{};
+     std::string_view thread_name;
++    bool compile_worker = false;
+     std::vector<std::jthread> threads;
+ };
+ 

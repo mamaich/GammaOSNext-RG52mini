@@ -3533,7 +3533,10 @@ public class ActivityManagerService extends IActivityManager.Stub
                     // no ProcessRecord, but a helper/host death must not raise the
                     // XMB over a running game).
                     && !"1".equals(android.os.SystemProperties.get(
-                            "sys.gammaos.drastic_nano.session", "0"))) {
+                            "sys.gammaos.drastic_nano.session", "0"))
+                    // RG52 Mini: the same for melonds-nano (native, no ProcessRecord either)
+                    && !"1".equals(android.os.SystemProperties.get(
+                            "sys.gammaos.melonds_nano.session", "0"))) {
                 final String nanoApp = android.os.SystemProperties.get(
                         "sys.gammaos.nano.launch_app", "");
                 if (!nanoApp.isEmpty() && nanoApp.equals(app.info.packageName)

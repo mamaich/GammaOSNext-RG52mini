@@ -1,0 +1,28 @@
+# The files of nano-common (the submodule common/) that this program is built with. A source
+# bundle holds these, at the commit common/ is pinned to, in place of the submodule: with them
+# and the rest of the bundle the program builds as BUILDING.md says. One path a line, a file
+# or a folder. Keep it in step with what the build reads.
+platform/NanoPlatform.cmake
+platform/toolchain.cmake
+platform/VERSION
+platform/MODULE_PLATFORM
+platform/include
+platform/lib
+platform/modules/azahar-nano
+src/NanoBacklight.h
+src/NanoColorMatrix.cpp
+src/NanoColorMatrix.h
+src/NanoDrmBandwidth.h
+src/NanoCtrPack.cpp
+src/NanoCtrPack.h
+src/NanoCtrRom.cpp
+src/NanoCtrRom.h
+src/NanoLicenseBadge.h
+src/NanoLicenseState.h
+src/NanoOskLayouts.h
+src/NanoOskTypes.h
+src/NanoSessionHw.h
+src/NanoStoragePath.h
+tools/pgo-names.sh
+tools/source-tree.sh
+tools/toolchain.sh

@@ -1,0 +1,3887 @@
+--- a/src/video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8.comp
++++ b/src/video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8.comp
+@@ -17,6 +17,11 @@
+ };
+ 
+ void main() {
++    // GammaOS: the dispatch rounds up to whole 8x8 workgroups (an extent at a quarter step scale
++    // need not be a multiple of 8): invocations past the extent write nothing.
++    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), extent))) {
++        return;
++    }
+     ivec2 src_coord = src_offset + ivec2(gl_GlobalInvocationID.xy);
+     ivec2 dst_coord = dst_offset + ivec2(gl_GlobalInvocationID.xy);
+     highp uint depth_val =
+--- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include "common/settings.h"
+ #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+ 
+ namespace Pica::Shader::Generator::GLSL {
+@@ -68,7 +69,7 @@
+     float dist_atten_scale;
+ };
+ layout (binding = 2, std140) uniform fs_data {
+-    int framebuffer_scale;
++    float framebuffer_scale;
+     int alphatest_ref;
+     float depth_scale;
+     float depth_offset;
+@@ -95,7 +96,7 @@
+     LightSrc light_src[NUM_LIGHTS];
+     vec4 const_color[NUM_TEV_STAGES];
+     vec4 tev_combiner_buffer_color;
+-    vec3 tex_lod_bias;
++    vec4 tex_lod_bias;
+     vec4 tex_border_color[3];
+     vec4 blend_color;
+ };
+@@ -183,7 +184,9 @@
+     if (config.framebuffer.shadow_rendering) {
+         WriteShadow();
+     } else {
+-        out += "gl_FragDepth = depth;\n";
++        if (!config.framebuffer.vertex_depth) {
++            out += "gl_FragDepth = depth;\n";
++        }
+         // Round the final fragment color to maintain the PICA's 8 bits of precision
+         out += "combiner_output = byteround(combiner_output);\n";
+         WriteBlending();
+@@ -217,7 +220,7 @@
+ 
+ void FragmentModule::WriteScissor() {
+     const auto scissor_mode = config.framebuffer.scissor_test_mode.Value();
+-    if (scissor_mode == RasterizerRegs::ScissorMode::Disabled) {
++    if (scissor_mode == RasterizerRegs::ScissorMode::Disabled || config.framebuffer.hw_scissor) {
+         return;
+     }
+ 
+@@ -1261,6 +1264,8 @@
+ 
+     if (!profile.is_vulkan) {
+         out += fragment_shader_precision_OES;
++    } else if (profile.fs_mediump) {
++        out += "precision mediump float;\n";
+     }
+ }
+ 
+@@ -1367,6 +1372,9 @@
+ }
+ 
+ void FragmentModule::DefineHelpers() {
++    // GammaOS: the texture sampling mode baked into the shader (pica_fs_config.h tex_snap).
++    out += fmt::format("#define GAMMA_TEX_SNAP {}\n#define GAMMA_TEX_SNAP_3D {}\n",
++                       config.framebuffer.tex_snap.Value(), config.framebuffer.tex_snap_3d.Value());
+     out += R"(
+ vec3 quaternion_rotate(vec4 q, vec3 v) {
+     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+@@ -1388,6 +1396,49 @@
+     return round(x * 255.0) * (1.0 / 255.0);
+ }
+ 
++// GammaOS: the texture sampling modes (GAMMA_TEX_SNAP, as tex_snap in pica_fs_config.h): 2D
++// draws (orthographic, clip w = 1, without a depth test: GAMMA_TEX_SNAP_3D is 0; sprites and UI)
++// sample the nearest texel (1) or sharp bilinear (2); 3 is sharp bilinear everywhere, 4 sharp
++// bilinear for 2D and the nearest texel for 3D; 3D draws keep the sampler otherwise. Baked in,
++// so each shader carries only its own mode's code.
++vec2 snap2d(vec2 tc, ivec2 size) {
++#if GAMMA_TEX_SNAP == 0
++    return tc;
++#else
++    vec2 s = vec2(size);
++    vec2 texel = tc * s;
++#if GAMMA_TEX_SNAP == 1 || GAMMA_TEX_SNAP == 2
++    if (GAMMA_TEX_SNAP_3D != 0 || abs(gl_FragCoord.w - 1.0) >= 1e-4) {
++        return tc;
++    }
++#elif GAMMA_TEX_SNAP == 4
++    if (GAMMA_TEX_SNAP_3D != 0 || abs(gl_FragCoord.w - 1.0) >= 1e-4) {
++        return (floor(texel) + 0.5) / s;
++    }
++#endif
++#if GAMMA_TEX_SNAP == 1
++    return (floor(texel) + 0.5) / s;
++#else
++    // Sharp bilinear: each texel its own colour, blended with the next only across a seam band
++    // of `ramp` texels, linearly, keeping the sharpness the 3DS itself showed: there a texel was
++    // blended over all but the one 3DS pixel (framebuffer_scale output pixels) a sample covers.
++    // So a texture the game draws at about its own size (a HUD, a sprite, a distant wall) stays
++    // crisp at any internal resolution and one it enlarges (clouds, a sky, a gradient) stays as
++    // smooth as on the console. fw is an output pixel in texels; the band is at least one
++    // output pixel (every texel the same width) and at most a texel: where a texel covers one
++    // output pixel or less it is plain linear at the game's level of detail, so nothing is
++    // dropped or doubled. No whole-number scale is rounded, so an exact 2x stays exact (the
++    // floor(1 / fw) this replaced came out 1 wherever a 2x2 block's derivative was a hair over
++    // 0.5).
++    vec2 fw = fwidth(texel);
++    vec2 band = 1.0 - framebuffer_scale * fw;
++    vec2 ramp = clamp(max(fw, band), 1e-6, 1.0);
++    vec2 seam = floor(texel + 0.5);
++    return (seam + clamp((texel - seam) / ramp, -0.5, 0.5)) / s;
++#endif
++#endif
++}
++
+ float getLod(vec2 coord) {
+     vec2 d = max(abs(dFdx(coord)), abs(dFdy(coord)));
+     return log2(max(d.x, d.y));
+@@ -1489,6 +1540,15 @@
+     vec2 coord_floor = floor(coord);
+     vec2 f = coord - coord_floor;
+     ivec2 i = ivec2(coord_floor);
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    if (any(isnan(coord)) || any(isinf(coord))) {
++        f = vec2(0.0);
++        i = ivec2(-2);
++    }
+     vec4 s = vec4(
+         SampleShadow2D(i              , z),
+         SampleShadow2D(i + ivec2(1, 0), z),
+@@ -1517,6 +1577,15 @@
+     vec2 coord_floor = floor(coord);
+     vec2 f = coord - coord_floor;
+     ivec2 i = ivec2(coord_floor);
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    if (any(isnan(coord)) || any(isinf(coord))) {
++        f = vec2(0.0);
++        i = ivec2(-2);
++    }
+     vec4 s = vec4(
+         SampleShadow2D(i              , z),
+         SampleShadow2D(i + ivec2(1, 0), z),
+@@ -1682,6 +1751,13 @@
+ 
+ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
+     out += fmt::format("vec4 sampleTexUnit{}() {{\n", texture_unit);
++    // GammaOS: the texture sampling mode's coordinate (snap2d), except for a unit bound to an
++    // image the GPU drew or an upscaled one, which keeps the game's sampling (tex_snap_skip).
++    const bool snap_unit = ((config.framebuffer.tex_snap_skip.Value() >> texture_unit) & 1u) == 0;
++    const auto snapped = [&](std::string_view tc, u32 tex) {
++        return snap_unit ? fmt::format("snap2d({}, textureSize(tex{}, 0))", tc, tex)
++                         : std::string{tc};
++    };
+     if (texture_unit == 0 &&
+         config.texture.texture0_type == TexturingRegs::TextureConfig::Disabled) {
+         out += "return vec4(0.0);\n}";
+@@ -1713,12 +1789,13 @@
+     case 0:
+         switch (config.texture.texture0_type) {
+         case TexturingRegs::TextureConfig::Texture2D:
+-            out += "return textureLod(tex0, texcoord0, getLod(texcoord0 * "
+-                   "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);";
++            out += fmt::format("return textureLod(tex0, {}, getLod(texcoord0 * "
++                               "vec2(textureSize(tex0, 0))) + tex_lod_bias[0]);",
++                               snapped("texcoord0", 0));
+             break;
+         case TexturingRegs::TextureConfig::Projection2D:
+             // TODO (wwylele): find the exact LOD formula for projection texture
+-            out += "return textureProj(tex0, vec3(texcoord0, texcoord0_w));";
++            out += fmt::format("return texture(tex0, {});", snapped("texcoord0 / texcoord0_w", 0));
+             break;
+         case TexturingRegs::TextureConfig::TextureCube:
+             out += "return texture(tex0, vec3(texcoord0, texcoord0_w));";
+@@ -1738,16 +1815,19 @@
+         }
+         break;
+     case 1:
+-        out += "return textureLod(tex1, texcoord1, getLod(texcoord1 * vec2(textureSize(tex1, "
+-               "0))) + tex_lod_bias[1]);";
++        out += fmt::format("return textureLod(tex1, {}, getLod(texcoord1 * vec2(textureSize(tex1, "
++                           "0))) + tex_lod_bias[1]);",
++                           snapped("texcoord1", 1));
+         break;
+     case 2:
+         if (config.texture.texture2_use_coord1) {
+-            out += "return textureLod(tex2, texcoord1, getLod(texcoord1 * "
+-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
++            out += fmt::format("return textureLod(tex2, {}, getLod(texcoord1 * "
++                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);",
++                               snapped("texcoord1", 2));
+         } else {
+-            out += "return textureLod(tex2, texcoord2, getLod(texcoord2 * "
+-                   "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);";
++            out += fmt::format("return textureLod(tex2, {}, getLod(texcoord2 * "
++                               "vec2(textureSize(tex2, 0))) + tex_lod_bias[2]);",
++                               snapped("texcoord2", 2));
+         }
+         break;
+     case 3:
+--- a/src/video_core/shader/generator/glsl_shader_decompiler.cpp
++++ b/src/video_core/shader/generator/glsl_shader_decompiler.cpp
+@@ -2,9 +2,15 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <sys/system_properties.h>
++#include <unistd.h>
++#include <boost/container/static_vector.hpp>
++#include <algorithm>
++#include <functional>
+ #include <map>
+ #include <set>
+ #include <string>
++#include <string_view>
+ #include <tuple>
+ #include <utility>
+ #include <fmt/format.h>
+@@ -57,8 +63,9 @@
+ /// Analyzes shader code and produces a set of subroutines.
+ class ControlFlowAnalyzer {
+ public:
+-    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset)
+-        : program_code(program_code) {
++    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset, u32 bool_mask = 0,
++                        u32 bool_values = 0)
++        : program_code(program_code), bool_mask(bool_mask), bool_values(bool_values) {
+ 
+         // Recursively finds all subroutines.
+         const Subroutine& program_main = AddSubroutine(main_offset, PROGRAM_END);
+@@ -72,7 +79,19 @@
+ 
+ private:
+     const ProgramCode& program_code;
++    // GammaOS: bool uniforms the shader is specialized on. Code behind a bool test that can
++    // never pass is not analyzed, so it is not written out and the host compiler never sees it.
++    const u32 bool_mask;
++    const u32 bool_values;
+     std::set<Subroutine> subroutines;
++
++    /// -1 when the bool uniform is not known here, otherwise its value.
++    int KnownBool(u32 index) const {
++        if (((bool_mask >> index) & 1u) == 0) {
++            return -1;
++        }
++        return static_cast<int>((bool_values >> index) & 1u);
++    }
+     std::map<std::pair<u32, u32>, ExitMethod> exit_method_map;
+ 
+     /// Adds and analyzes a new subroutine if it is not added yet.
+@@ -161,6 +180,21 @@
+             }
+             case OpCode::Id::CALLC:
+             case OpCode::Id::CALLU: {
++                if (instr.opcode.Value() == OpCode::Id::CALLU) {
++                    const int known = KnownBool(instr.flow_control.bool_uniform_id);
++                    if (known == 0) {
++                        break; // never called
++                    }
++                    if (known == 1) {
++                        auto& call = AddSubroutine(instr.flow_control.dest_offset,
++                                                   instr.flow_control.dest_offset +
++                                                       instr.flow_control.num_instructions);
++                        if (call.exit_method == ExitMethod::AlwaysEnd)
++                            return exit_method = ExitMethod::AlwaysEnd;
++                        ExitMethod after_call = Scan(offset + 1, end, labels);
++                        return exit_method = SeriesExit(call.exit_method, after_call);
++                    }
++                }
+                 auto& call = AddSubroutine(instr.flow_control.dest_offset,
+                                            instr.flow_control.dest_offset +
+                                                instr.flow_control.num_instructions);
+@@ -170,6 +204,24 @@
+             }
+             case OpCode::Id::IFU:
+             case OpCode::Id::IFC: {
++                const int known = instr.opcode.Value() == OpCode::Id::IFU
++                                      ? KnownBool(instr.flow_control.bool_uniform_id)
++                                      : -1;
++                if (known != -1) {
++                    const u32 endif =
++                        instr.flow_control.dest_offset + instr.flow_control.num_instructions;
++                    ExitMethod taken = ExitMethod::AlwaysReturn;
++                    if (known == 1) {
++                        taken = AddSubroutine(offset + 1, instr.flow_control.dest_offset)
++                                    .exit_method;
++                    } else if (instr.flow_control.num_instructions != 0) {
++                        taken = AddSubroutine(instr.flow_control.dest_offset, endif).exit_method;
++                    }
++                    if (taken == ExitMethod::AlwaysEnd)
++                        return exit_method = ExitMethod::AlwaysEnd;
++                    ExitMethod after = Scan(endif, end, labels);
++                    return exit_method = SeriesExit(taken, after);
++                }
+                 auto& if_sub = AddSubroutine(offset + 1, instr.flow_control.dest_offset);
+                 ExitMethod else_method;
+                 if (instr.flow_control.num_instructions != 0) {
+@@ -219,6 +271,11 @@
+         return std::move(shader_source);
+     }
+ 
++    /// GammaOS: text written by another writer, as it is.
++    void AddRaw(std::string_view text) {
++        shader_source += text;
++    }
++
+     int scope = 0;
+ 
+ private:
+@@ -267,10 +324,11 @@
+     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
+                   const SwizzleData& swizzle_data, u32 main_offset,
+                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
+-                  bool sanitize_mul)
++                  bool sanitize_mul, u32 bool_mask, u32 bool_values)
+         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
+           main_offset(main_offset), inputreg_getter(inputreg_getter),
+-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
++          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), bool_mask(bool_mask),
++          bool_values(bool_values) {
+ 
+         Generate();
+     }
+@@ -359,6 +417,11 @@
+ 
+     /// Generates code representing a bool uniform
+     std::string GetUniformBool(u32 index, bool invert_test = false) const {
++        if ((bool_mask >> index) & 1u) {
++            // GammaOS: specialized on the value, the compiler drops the dead side.
++            const bool set = ((bool_values >> index) & 1u) != 0;
++            return set != invert_test ? "true" : "false";
++        }
+         return fmt::format("(uniforms.b & {}u) {} 0u", 1 << index, invert_test ? "==" : "!=");
+     }
+ 
+@@ -367,6 +430,7 @@
+      * @param subroutine the subroutine to call.
+      */
+     void CallSubroutine(const Subroutine& subroutine) {
++        ++call_sites[subroutine.GetName()];
+         if (subroutine.exit_method == ExitMethod::AlwaysEnd) {
+             shader.AddLine("{}();", subroutine.GetName());
+             shader.AddLine("return true;");
+@@ -513,6 +577,15 @@
+                                 : std::move(src1);
+ 
+                         dot = fmt::format("dot(sanitize_mul({}, {}), vec4(1.0))", src1_, src2);
++                    } else if (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI) {
++                        // GammaOS: the homogeneous dot product takes 1 for the fourth component of
++                        // its first operand whatever the register holds there, with or without
++                        // the exact multiply (only the exact form above did). A program that
++                        // leaves something else in it got a wrong position: LEGO City
++                        // Undercover: The Chase Begins blends two bones into a register whose
++                        // fourth component it never sets, and its characters in play were a head
++                        // on a spike.
++                        dot = fmt::format("dot(vec4({}.xyz, 1.0), {})", src1, src2);
+                     } else {
+                         dot = fmt::format("dot({}, {})", src1, src2);
+                     }
+@@ -690,10 +763,20 @@
+             case OpCode::Id::CALLC:
+             case OpCode::Id::CALLU: {
+                 std::string condition;
++                bool always = instr.opcode.Value() == OpCode::Id::CALL;
+                 if (instr.opcode.Value() == OpCode::Id::CALLC) {
+                     condition = EvaluateCondition(instr.flow_control);
+                 } else if (instr.opcode.Value() == OpCode::Id::CALLU) {
+-                    condition = GetUniformBool(instr.flow_control.bool_uniform_id);
++                    const u32 id = instr.flow_control.bool_uniform_id;
++                    if ((bool_mask >> id) & 1u) {
++                        // Known here, as the control flow analysis took it.
++                        if (((bool_values >> id) & 1u) == 0) {
++                            break;
++                        }
++                        always = true;
++                    } else {
++                        condition = GetUniformBool(id);
++                    }
+                 }
+ 
+                 if (condition.empty()) {
+@@ -708,8 +791,7 @@
+                                                    instr.flow_control.num_instructions);
+ 
+                 CallSubroutine(call_sub);
+-                if (instr.opcode.Value() == OpCode::Id::CALL &&
+-                    call_sub.exit_method == ExitMethod::AlwaysEnd) {
++                if (always && call_sub.exit_method == ExitMethod::AlwaysEnd) {
+                     offset = PROGRAM_END - 1;
+                 }
+ 
+@@ -736,6 +818,27 @@
+                 const u32 endif_offset =
+                     instr.flow_control.dest_offset + instr.flow_control.num_instructions;
+ 
++                if (instr.opcode.Value() == OpCode::Id::IFU &&
++                    ((bool_mask >> instr.flow_control.bool_uniform_id) & 1u)) {
++                    // Known here: only the side that runs, as the analysis took it.
++                    const bool set =
++                        ((bool_values >> instr.flow_control.bool_uniform_id) & 1u) != 0;
++                    offset = endif_offset - 1;
++                    if (set || instr.flow_control.num_instructions != 0) {
++                        shader.AddLine("{{");
++                        ++shader.scope;
++                        auto& taken = set ? GetSubroutine(if_offset, else_offset)
++                                          : GetSubroutine(else_offset, endif_offset);
++                        CallSubroutine(taken);
++                        if (taken.exit_method == ExitMethod::AlwaysEnd) {
++                            offset = PROGRAM_END - 1;
++                        }
++                        --shader.scope;
++                        shader.AddLine("}}");
++                    }
++                    break;
++                }
++
+                 shader.AddLine("if ({}) {{", condition);
+                 ++shader.scope;
+ 
+@@ -850,72 +953,422 @@
+         }
+         shader.AddNewLine();
+ 
+-        // Add declarations for all subroutines
+-        for (const auto& subroutine : subroutines) {
+-            shader.AddLine("bool {}();", subroutine.GetName());
++        // GammaOS: the program as one straight run of code where that can be had (see
++        // TraceProgram below); nothing of what follows is needed then.
++        if (TraceEnabled()) {
++            ShaderWriter outer{std::move(shader)};
++            shader = ShaderWriter{};
++            shader.scope = 1;
++            u32 budget = TRACE_BUDGET;
++            const bool traced = TraceProgram(TraceState{main_offset, {}, {}}, budget, 0);
++            std::string body{shader.MoveResult()};
++            shader = std::move(outer);
++            if (traced) {
++                shader.AddLine("bool exec_shader() {{");
++                shader.AddRaw(body);
++                shader.AddLine("    return true;");
++                shader.AddLine("}}\n");
++                return;
++            }
+         }
+-        shader.AddNewLine();
+ 
+-        // Add the main entry point
+-        shader.AddLine("bool exec_shader() {{");
+-        ++shader.scope;
+-        CallSubroutine(GetSubroutine(main_offset, PROGRAM_END));
+-        --shader.scope;
+-        shader.AddLine("}}\n");
++        // GammaOS: the body of every subroutine is written apart first, and a subroutine with
++        // one call site and no jump labels is then put where it is called instead of being a
++        // function. The translation makes a function of every if side, loop body and call
++        // target; 40 of the 45 of a Pokemon demo vertex program are used once. A driver
++        // inlines functions from the innermost out and copies the nested code again at each
++        // level: 180 ms of that program's 820 ms of compile time on the Adreno 610.
++        // A body's "return true" (the program ended) is what its call site did with a true
++        // result, and its closing "return false" is dropped, so the code that runs is the same.
++        // sys.gammaos.azahar_nano.vs_inline=0 keeps every subroutine a function.
++        const auto write_apart = [this](const auto& write) {
++            ShaderWriter outer{std::move(shader)};
++            shader = ShaderWriter{};
++            shader.scope = 1;
++            write();
++            std::string text{shader.MoveResult()};
++            shader = std::move(outer);
++            return text;
++        };
++        struct Body {
++            std::string text;
++            bool has_labels;
++        };
++        std::map<std::string, Body> bodies;
++        call_sites.clear();
++        const std::string entry = write_apart(
++            [this] { CallSubroutine(GetSubroutine(main_offset, PROGRAM_END)); });
+ 
+-        // Add definitions for all subroutines
+         for (const auto& subroutine : subroutines) {
+-            std::set<u32> labels = subroutine.labels;
++            std::string text = write_apart([this, &subroutine] {
++                std::set<u32> labels = subroutine.labels;
+ 
+-            shader.AddLine("bool {}() {{", subroutine.GetName());
+-            ++shader.scope;
+-
+-            if (labels.empty()) {
+-                if (CompileRange(subroutine.begin, subroutine.end) != PROGRAM_END) {
+-                    shader.AddLine("return false;");
+-                }
+-            } else {
+-                labels.insert(subroutine.begin);
+-                shader.AddLine("uint jmp_to = {}u;", subroutine.begin);
+-                shader.AddLine("while (true) {{");
+-                ++shader.scope;
+-
+-                shader.AddLine("switch (jmp_to) {{");
+-
+-                for (auto label : labels) {
+-                    shader.AddLine("case {}u: {{", label);
++                if (labels.empty()) {
++                    if (CompileRange(subroutine.begin, subroutine.end) != PROGRAM_END) {
++                        shader.AddLine("return false;");
++                    }
++                } else {
++                    labels.insert(subroutine.begin);
++                    shader.AddLine("uint jmp_to = {}u;", subroutine.begin);
++                    shader.AddLine("while (true) {{");
+                     ++shader.scope;
+ 
+-                    auto next_it = labels.lower_bound(label + 1);
+-                    u32 next_label = next_it == labels.end() ? subroutine.end : *next_it;
++                    shader.AddLine("switch (jmp_to) {{");
++
++                    for (auto label : labels) {
++                        shader.AddLine("case {}u: {{", label);
++                        ++shader.scope;
++
++                        auto next_it = labels.lower_bound(label + 1);
++                        u32 next_label = next_it == labels.end() ? subroutine.end : *next_it;
++
++                        u32 compile_end = CompileRange(label, next_label);
++                        if (compile_end > next_label && compile_end != PROGRAM_END) {
++                            // This happens only when there is a label inside a IF/LOOP block
++                            shader.AddLine("{{ jmp_to = {}u; break; }}", compile_end);
++                            labels.emplace(compile_end);
++                        }
+ 
+-                    u32 compile_end = CompileRange(label, next_label);
+-                    if (compile_end > next_label && compile_end != PROGRAM_END) {
+-                        // This happens only when there is a label inside a IF/LOOP block
+-                        shader.AddLine("{{ jmp_to = {}u; break; }}", compile_end);
+-                        labels.emplace(compile_end);
++                        --shader.scope;
++                        shader.AddLine("}}");
+                     }
+ 
++                    shader.AddLine("default: return false;");
++                    shader.AddLine("}}");
++
+                     --shader.scope;
+                     shader.AddLine("}}");
++
++                    shader.AddLine("return false;");
++                }
++                DEBUG_ASSERT(shader.scope == 1);
++            });
++            bodies.emplace(subroutine.GetName(),
++                           Body{std::move(text), !subroutine.labels.empty()});
++        }
++
++        static const bool inline_single = [] {
++#ifdef __ANDROID__
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.vs_inline", v);
++            return v[0] != '0';
++#else
++            return true;
++#endif
++        }();
++        const auto put_inline = [&](const std::string& name) {
++            const auto it = bodies.find(name);
++            return inline_single && it != bodies.end() && !it->second.has_labels &&
++                   call_sites[name] == 1;
++        };
++        // The text with the calls of such subroutines replaced by their bodies, in braces.
++        const std::function<std::string(std::string_view)> assemble =
++            [&](std::string_view text) -> std::string {
++            static constexpr std::string_view plain_call = "();";
++            static constexpr std::string_view ending_open = "if (";
++            static constexpr std::string_view ending_call = "()) { return true; }";
++            static constexpr std::string_view last_return = "return false;\n";
++            std::string out;
++            out.reserve(text.size());
++            std::size_t pos = 0;
++            while (pos < text.size()) {
++                std::size_t eol = text.find('\n', pos);
++                if (eol == std::string_view::npos) {
++                    eol = text.size();
++                }
++                const std::string_view line = text.substr(pos, eol - pos);
++                pos = eol + 1;
++                const std::size_t indent = std::min(line.find_first_not_of(' '), line.size());
++                const std::string_view bare = line.substr(indent);
++                std::string name;
++                if (bare.starts_with("sub_") && bare.ends_with(plain_call)) {
++                    name = bare.substr(0, bare.size() - plain_call.size());
++                } else if (bare.starts_with("if (sub_") && bare.ends_with(ending_call)) {
++                    name = bare.substr(ending_open.size(),
++                                       bare.size() - ending_open.size() - ending_call.size());
++                }
++                if (name.empty() || !put_inline(name)) {
++                    out += line;
++                    out += '\n';
++                    continue;
++                }
++                std::string_view body = bodies.find(name)->second.text;
++                if (body.ends_with(last_return)) {
++                    body.remove_suffix(last_return.size());
++                    body.remove_suffix(body.size() - (body.find_last_not_of(' ') + 1));
+                 }
++                out.append(indent, ' ');
++                out += "{\n";
++                out += assemble(body);
++                out.append(indent, ' ');
++                out += "}\n";
++            }
++            return out;
++        };
+ 
+-                shader.AddLine("default: return false;");
+-                shader.AddLine("}}");
++        // Add declarations for the subroutines that stay functions
++        for (const auto& subroutine : subroutines) {
++            if (!put_inline(subroutine.GetName())) {
++                shader.AddLine("bool {}();", subroutine.GetName());
++            }
++        }
++        shader.AddNewLine();
+ 
+-                --shader.scope;
+-                shader.AddLine("}}");
++        // Add the main entry point
++        shader.AddLine("bool exec_shader() {{");
++        shader.AddRaw(assemble(entry));
++        shader.AddLine("}}\n");
+ 
+-                shader.AddLine("return false;");
++        // Add their definitions
++        for (const auto& subroutine : subroutines) {
++            if (put_inline(subroutine.GetName())) {
++                continue;
+             }
+-
+-            --shader.scope;
++            shader.AddLine("bool {}() {{", subroutine.GetName());
++            shader.AddRaw(assemble(bodies.find(subroutine.GetName())->second.text));
+             shader.AddLine("}}\n");
+ 
+             DEBUG_ASSERT(shader.scope == 0);
+         }
+     }
+ 
++    // ---- GammaOS: the program traced into straight code ----
++    //
++    // The translation above keeps the program's own shape: every block that is jumped into
++    // becomes a case of a switch inside a loop, and blocks that are called become functions.
++    // A host compiler cannot see through that (the label is a variable carried round the
++    // loop, and so is every register), so each vertex pays for the loop, the dispatch and
++    // the registers copied between its turns, on top of the program's arithmetic. A game's
++    // big meshes run tens of thousands of vertices through it for every image.
++    //
++    // Most of a program's branching is on the bool uniforms, which are known here for the
++    // shaders the renderer specializes (bool_mask / bool_values). With those decided, what a
++    // vertex executes is nearly one path. So the program is followed from its entry as the
++    // console would run it, with the console's own stacks of calls and ifs (the rules of
++    // shader_interpreter.cpp, including a jump at the end of a block not being taken), and
++    // only the instructions on the way are written, in the order they run: no loop, no
++    // switch, no functions. A branch on a comparison the vertex makes is written as an if
++    // with the rest of the program followed down both sides.
++    //
++    // It is given up, and the translation above used as before, when the program has a LOOP
++    // (its count is an integer uniform, not known here), when a stack would overflow (the
++    // console's wrap round), or when following both sides of comparisons makes the text too
++    // long.
++
++    /// Instructions one traced program may write, over all its paths.
++    static constexpr u32 TRACE_BUDGET = 1536;
++    /// Comparisons one path may branch on.
++    static constexpr u32 TRACE_MAX_BRANCHES = 8;
++
++    struct TraceScope {
++        u32 end;    ///< the address after the block's last instruction
++        u32 resume; ///< where the program goes on once the block is done
++    };
++    struct TraceState {
++        u32 pc;
++        boost::container::static_vector<TraceScope, 4> calls;
++        boost::container::static_vector<TraceScope, 8> ifs;
++    };
++
++    /// persist.gammaos.azahar_nano.vs_trace=0 keeps the translation as it was (for comparisons).
++    /// On a Mali GPU, with the property unset, only a program with jumps is traced: the
++    /// translation above turns it into a loop around a switch, every register merged at the
++    /// loop's head. Luigi's Mansion: Dark Moon's main vertex program came out as 116 KB of
++    /// SPIR-V that way, 3 to 16 s of driver compile for each set of bool uniforms and a third
++    /// of the frame rate of its traced form (16 % against 47 % of full speed on an RK3568).
++    /// Programs without jumps keep the translation above there, it compiles the fastest.
++    bool TraceEnabled() const {
++        const int mode = VertexTraceMode();
++        if (mode != 2) {
++            return mode == 1;
++        }
++        for (const auto& subroutine : subroutines) {
++            if (!subroutine.labels.empty()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /// The scopes that end after the instruction at old_pc, as the console closes them: call
++    /// scopes first (several at once, the fourth without moving the program counter), then one
++    /// if scope, which has the last word. All compared with the address after the instruction,
++    /// whatever the instruction itself did to the program counter.
++    static void TraceCloseScopes(TraceState& state, u32 old_pc) {
++        u32 next = old_pc + 1;
++        for (u32 i = 0; i < 4; i++) {
++            if (state.calls.empty() || state.calls.back().end != next) {
++                break;
++            }
++            if (i < 3) {
++                state.pc = state.calls.back().resume;
++                next = state.pc;
++            }
++            state.calls.pop_back();
++        }
++        if (!state.ifs.empty() && state.ifs.back().end == old_pc + 1) {
++            state.pc = state.ifs.back().resume;
++            state.ifs.pop_back();
++        }
++    }
++
++    /// Both ways on from a comparison, each followed to the program's end.
++    bool TraceFork(const std::string& condition, const TraceState& taken, const TraceState& other,
++                   u32& budget, u32 branches) {
++        if (branches >= TRACE_MAX_BRANCHES) {
++            return false;
++        }
++        shader.AddLine("if ({}) {{", condition);
++        ++shader.scope;
++        if (!TraceProgram(taken, budget, branches + 1)) {
++            return false;
++        }
++        --shader.scope;
++        shader.AddLine("}} else {{");
++        ++shader.scope;
++        if (!TraceProgram(other, budget, branches + 1)) {
++            return false;
++        }
++        --shader.scope;
++        shader.AddLine("}}");
++        return true;
++    }
++
++    /// Writes what the program executes from this state to its END. False: given up.
++    bool TraceProgram(TraceState state, u32& budget, u32 branches) {
++        for (;;) {
++            if (state.pc >= PROGRAM_END) {
++                return false;
++            }
++            if (budget == 0) {
++                return false;
++            }
++            --budget;
++            const u32 pc = state.pc;
++            const Instruction instr = {program_code[pc]};
++            const auto& flow = instr.flow_control;
++            // (the state after this instruction, before its scopes are closed)
++            const auto call_state = [&](TraceState& to) {
++                if (to.calls.size() == to.calls.capacity()) {
++                    return false;
++                }
++                to.calls.push_back({flow.dest_offset + flow.num_instructions, pc + 1});
++                to.pc = flow.dest_offset;
++                return true;
++            };
++            const auto if_state = [&](TraceState& to) {
++                if (to.ifs.size() == to.ifs.capacity()) {
++                    return false;
++                }
++                // (the scope ends where the else part begins, and resumes after that part)
++                to.ifs.push_back({flow.dest_offset, flow.dest_offset + flow.num_instructions});
++                to.pc = pc + 1;
++                return true;
++            };
++            const auto known = [&](bool* value) {
++                const u32 index = flow.bool_uniform_id;
++                if (((bool_mask >> index) & 1u) == 0) {
++                    return false;
++                }
++                *value = ((bool_values >> index) & 1u) != 0;
++                return true;
++            };
++            switch (instr.opcode.Value()) {
++            case OpCode::Id::END:
++                shader.AddLine("return true;");
++                return true;
++            case OpCode::Id::NOP:
++                state.pc = pc + 1;
++                break;
++            case OpCode::Id::JMPC:
++            case OpCode::Id::JMPU: {
++                TraceState jumped{state};
++                jumped.pc = flow.dest_offset;
++                TraceState straight{state};
++                straight.pc = pc + 1;
++                TraceCloseScopes(jumped, pc);
++                TraceCloseScopes(straight, pc);
++                std::string condition;
++                if (instr.opcode.Value() == OpCode::Id::JMPU) {
++                    // JMPU jumps on a false uniform when the lowest bit of num_instructions is set
++                    const bool on_false = (flow.num_instructions & 1) != 0;
++                    bool value;
++                    if (known(&value)) {
++                        state = value != on_false ? jumped : straight;
++                        continue;
++                    }
++                    condition = GetUniformBool(flow.bool_uniform_id, on_false);
++                } else {
++                    condition = EvaluateCondition(flow);
++                }
++                return TraceFork(condition, jumped, straight, budget, branches);
++            }
++            case OpCode::Id::CALL:
++            case OpCode::Id::CALLC:
++            case OpCode::Id::CALLU: {
++                TraceState called{state};
++                if (!call_state(called)) {
++                    return false;
++                }
++                TraceState straight{state};
++                straight.pc = pc + 1;
++                TraceCloseScopes(called, pc);
++                TraceCloseScopes(straight, pc);
++                if (instr.opcode.Value() == OpCode::Id::CALL) {
++                    state = called;
++                    continue;
++                }
++                std::string condition;
++                if (instr.opcode.Value() == OpCode::Id::CALLU) {
++                    bool value;
++                    if (known(&value)) {
++                        state = value ? called : straight;
++                        continue;
++                    }
++                    condition = GetUniformBool(flow.bool_uniform_id);
++                } else {
++                    condition = EvaluateCondition(flow);
++                }
++                return TraceFork(condition, called, straight, budget, branches);
++            }
++            case OpCode::Id::IFC:
++            case OpCode::Id::IFU: {
++                TraceState inside{state};
++                if (!if_state(inside)) {
++                    return false;
++                }
++                TraceState skipped{state};
++                skipped.pc = flow.dest_offset;
++                TraceCloseScopes(inside, pc);
++                TraceCloseScopes(skipped, pc);
++                std::string condition;
++                if (instr.opcode.Value() == OpCode::Id::IFU) {
++                    bool value;
++                    if (known(&value)) {
++                        state = value ? inside : skipped;
++                        continue;
++                    }
++                    condition = GetUniformBool(flow.bool_uniform_id);
++                } else {
++                    condition = EvaluateCondition(flow);
++                }
++                return TraceFork(condition, inside, skipped, budget, branches);
++            }
++            case OpCode::Id::LOOP:
++            case OpCode::Id::BREAKC:
++            case OpCode::Id::EMIT:
++            case OpCode::Id::SETEMIT:
++                return false;
++            default:
++                // (arithmetic: written as the translation above writes it)
++                CompileInstr(pc);
++                state.pc = pc + 1;
++                break;
++            }
++            TraceCloseScopes(state, pc);
++        }
++    }
++
+ private:
+     const std::set<Subroutine>& subroutines;
+     const ProgramCode& program_code;
+@@ -924,18 +1377,46 @@
+     const RegGetter& inputreg_getter;
+     const RegGetter& outputreg_getter;
+     const bool sanitize_mul;
++    const u32 bool_mask;
++    const u32 bool_values;
+ 
+     ShaderWriter shader;
++    /// Call sites written for each subroutine, by name.
++    std::map<std::string, u32> call_sites;
+ };
+ 
++int VertexTraceMode() {
++    static const int mode = [] {
++        char test[PROP_VALUE_MAX] = {};
++        if (__system_property_get("sys.gammaos.azahar_nano.vs_trace", test) > 0) {
++            return test[0] != '0' ? 1 : 0; // test switch, not kept
++        }
++        char value[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.vs_trace", value);
++        if (value[0] == 0) {
++            return MaliGpu() ? 2 : 1;
++        }
++        return value[0] == '2' ? 2 : value[0] != '0' ? 1 : 0;
++    }();
++    return mode;
++}
++
++bool MaliGpu() {
++    static const bool mali = access("/sys/class/misc/mali0", F_OK) == 0;
++    return mali;
++}
++
+ std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
+                              u32 main_offset, const RegGetter& inputreg_getter,
+-                             const RegGetter& outputreg_getter, bool sanitize_mul) {
++                             const RegGetter& outputreg_getter, bool sanitize_mul,
++                             u32 bool_mask, u32 bool_values) {
+ 
+     try {
+-        auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
++        auto subroutines = ControlFlowAnalyzer(program_code, main_offset, bool_mask, bool_values)
++                .MoveSubroutines();
+         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
+-                                inputreg_getter, outputreg_getter, sanitize_mul);
++                                inputreg_getter, outputreg_getter, sanitize_mul, bool_mask,
++                                bool_values);
+         return generator.MoveShaderCode();
+     } catch (const DecompileFail& exception) {
+         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());
+--- a/src/video_core/shader/generator/glsl_shader_decompiler.h
++++ b/src/video_core/shader/generator/glsl_shader_decompiler.h
+@@ -15,6 +15,16 @@
+ std::string DecompileProgram(const Pica::ProgramCode& program_code,
+                              const Pica::SwizzleData& swizzle_data, u32 main_offset,
+                              const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
+-                             bool sanitize_mul);
++                             bool sanitize_mul, u32 bool_mask = 0, u32 bool_values = 0);
++
++/// GammaOS: how programs are traced into straight code where that can be had: 1 every
++/// program, 0 none, 2 only the programs with jumps. 1 by default, 2 on a Mali GPU, where the
++/// traced text of a program without jumps takes the driver longer to compile than it saves.
++/// persist.gammaos.azahar_nano.vs_trace = 0 / 1 / 2 decides it everywhere. Read once.
++int VertexTraceMode();
++
++/// GammaOS: the console's GPU is an Arm Mali (its kernel driver's device node is there). The
++/// Mali drivers compile a vertex shader slowly, so the defaults there favour short shader text.
++bool MaliGpu();
+ 
+ } // namespace Pica::Shader::Generator::GLSL
+--- a/src/video_core/shader/generator/glsl_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_shader_gen.cpp
+@@ -3,6 +3,10 @@
+ // Refer to the LICENSE.txt file included.
+ 
+ #include <string_view>
++#include <cstdio>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
+ #include <fmt/format.h>
+ 
+ #include "video_core/pica/regs_rasterizer.h"
+@@ -22,7 +26,7 @@
+ #endif
+     uint b;
+     uvec4 i[4];
+-    vec4 f[96];
++    vec4 f[128];
+ } uniforms;
+ )";
+ 
+@@ -36,6 +40,9 @@
+     bool enable_clip1;
+     bool flip_viewport;
+     vec4 clip_coef;
++    bool vertex_depth;
++    float depth_scale;
++    float depth_offset;
+ )"
+ #ifdef ENABLE_FREECAM
+ R"(    mat4 freecam_matrix;
+@@ -78,6 +85,13 @@
+     "    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);\n";
+ #endif
+ 
++// GammaOS: a draw that takes its depth from the vertex shader (vertex_depth) replaces the
++// position's z after it is written.
++constexpr std::string_view VertexDepthOutput =
++    "    if (vertex_depth) {\n"
++    "        gl_Position.z = fma(vtx_pos.z, depth_scale, depth_offset * vtx_pos.w);\n"
++    "    }\n";
++
+ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
+                                                  bool separable_shader) {
+     std::string out;
+@@ -108,7 +122,7 @@
+         out += "    vec4 gl_Position;\n";
+ #endif
+         if (use_clip_planes) {
+-            out += "    float gl_ClipDistance[2];\n";
++            out += "    float gl_ClipDistance[3];\n";
+         }
+         out += "};\n";
+     }
+@@ -150,11 +164,14 @@
+     if (flip_viewport) {
+         vtx_pos.y = -vtx_pos.y;
+     }
++
+ )";
+     out += PositionOutput;
++    out += VertexDepthOutput;
+     if (use_clip_planes) {
+         out += R"(
+         gl_ClipDistance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
++        gl_ClipDistance[2] = vtx_pos.w + vtx_pos.z; // the depth range's far side
+         if (enable_clip1) {
+             gl_ClipDistance[1] = dot(clip_coef, vtx_pos);
+         } else {
+@@ -208,7 +225,8 @@
+ 
+     auto program_source =
+         DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
+-                         get_input_reg, get_output_reg, extra.sanitize_mul);
++                         get_input_reg, get_output_reg, extra.sanitize_mul,
++                         config.state.bool_mask, config.state.bool_values);
+ 
+     if (program_source.empty()) {
+         return "";
+@@ -273,8 +291,10 @@
+         out += "        vtx_pos.y = -vtx_pos.y;\n";
+         out += "    }\n";
+         out += PositionOutput;
++        out += VertexDepthOutput;
+         if (extra.use_clip_planes) {
+             out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
++            out += "    gl_ClipDistance[2] = vtx_pos.w + vtx_pos.z;\n"; // depth range far side
+             out += "    if (enable_clip1) {\n";
+             out += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
+             out += "    } else {\n";
+@@ -322,6 +342,28 @@
+ 
+     out += program_source;
+ 
++#ifdef __ANDROID__
++    // Test aid: sys.gammaos.azahar_nano.vs_dump=<dir> writes every generated vertex shader there.
++    {
++        char dir[PROP_VALUE_MAX] = {};
++        if (__system_property_get("sys.gammaos.azahar_nano.vs_dump", dir) > 0) {
++            const std::string name = fmt::format("{}/vs_{:016x}_{:016x}_{:x}_{}.glsl", dir,
++                                                 config.state.program_hash,
++                                                 config.state.swizzle_hash,
++                                                 config.state.main_offset, out.size());
++            if (FILE* f = std::fopen(name.c_str(), "w")) {
++                std::fwrite(out.data(), 1, out.size(), f);
++                std::fclose(f);
++            }
++            if (FILE* f = std::fopen(fmt::format("{}/prog_{:016x}.bin", dir,
++                                                 config.state.program_hash).c_str(), "w")) {
++                const auto& code = setup.GetProgramCode();
++                std::fwrite(code.data(), sizeof(code[0]), code.size(), f);
++                std::fclose(f);
++            }
++        }
++    }
++#endif
+     return out;
+ }
+ 
+@@ -375,8 +417,10 @@
+     out += "        vtx_pos.y = -vtx_pos.y;\n";
+     out += "    }\n";
+     out += PositionOutput;
++    out += VertexDepthOutput;
+     if (extra.use_clip_planes) {
+         out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
++            out += "    gl_ClipDistance[2] = vtx_pos.w + vtx_pos.z;\n"; // depth range far side
+         out += "    if (enable_clip1) {\n";
+         out += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
+         out += "    } else {\n";
+@@ -458,4 +502,360 @@
+ 
+     return out;
+ }
++// GammaOS: the interpreter below follows shader_interpreter.cpp instruction by instruction
++// (bit layouts from nihstro's shader_bytecode.h). Registers: R[0..15] inputs, R[16..31]
++// temporaries, O[] outputs; float uniforms come from the same vs_pica_data block as the
++// generated shaders (entries 96 to 127 hold 1.0, the relative addressing overflow value).
++constexpr std::string_view UberVsInterpreter = R"(
++layout(set = 0, binding = 6) uniform highp usamplerBuffer uvs_words;
++layout(push_constant) uniform UberVsPush {
++    layout(offset = 64) uint code_base;
++    uint swz_base;
++    uint cfg_base;
++} uvs;
++
++vec4 R[32];
++vec4 O[16];
++ivec3 A;
++bvec2 cc;
++
++uint Word(uint i) {
++    return texelFetch(uvs_words, int(i)).x;
++}
++
++vec4 Src(uint idx, uint ari) {
++    if (idx < 0x20u) {
++        return R[idx];
++    }
++    int f = int(idx) - 0x20;
++    if (ari != 0u) {
++        int off = ari == 1u ? A.x : (ari == 2u ? A.y : A.z);
++        if (off < -128 || off > 127) {
++            off = 0;
++        }
++        f = (f + off) & 0x7F;
++    }
++    return uniforms.f[f];
++}
++
++vec4 Swz(vec4 v, uint s, uint base, uint neg_bit) {
++    vec4 r = vec4(v[(s >> (base + 6u)) & 3u], v[(s >> (base + 4u)) & 3u],
++                  v[(s >> (base + 2u)) & 3u], v[(s >> base) & 3u]);
++    return ((s >> neg_bit) & 1u) != 0u ? -r : r;
++}
++
++void Store(uint d, uint s, vec4 v) {
++    bvec4 m = bvec4((s & 8u) != 0u, (s & 4u) != 0u, (s & 2u) != 0u, (s & 1u) != 0u);
++    if (d < 0x10u) {
++        O[d] = mix(O[d], v, m);
++    } else {
++        R[d] = mix(R[d], v, m);
++    }
++}
++
++bool Compare(uint op, float a, float b) {
++    switch (op) {
++    case 0u: return a == b;
++    case 1u: return a != b;
++    case 2u: return a < b;
++    case 3u: return a <= b;
++    case 4u: return a > b;
++    }
++    return a >= b;
++}
++
++bool Cond(uint ins) {
++    bool rx = (((ins >> 25) & 1u) != 0u) == cc.x;
++    bool ry = (((ins >> 24) & 1u) != 0u) == cc.y;
++    switch ((ins >> 22) & 3u) {
++    case 0u: return rx || ry;
++    case 1u: return rx && ry;
++    case 2u: return rx;
++    }
++    return ry;
++}
++
++bool BoolUniform(uint ins) {
++    return ((uniforms.b >> ((ins >> 22) & 0xFu)) & 1u) != 0u;
++}
++
++void RunProgram() {
++    // Stacks of the hardware's sizes; a push onto a full stack drops the oldest entry.
++    uint if_else[8], if_end[8];
++    uint call_end[4], call_ret[4];
++    uint loop_entry[4], loop_end[4], loop_down[4], loop_inc[4];
++    uint if_h = 0u, if_n = 0u, call_h = 0u, call_n = 0u, loop_h = 0u, loop_n = 0u;
++
++    uint pc = Word(uvs.cfg_base);
++    const uint code_size = Word(uvs.cfg_base + 1u);
++    A = ivec3(0);
++    cc = bvec2(false);
++
++    for (uint iteration = 0u; iteration < 65536u; ++iteration) {
++        const uint old_pc = pc;
++        // The last program word always reads as END (see shader_interpreter.cpp).
++        const uint ins = (pc < 4095u && pc < code_size) ? Word(uvs.code_base + pc) : (0x22u << 26);
++        const uint op = ins >> 26;
++        bool is_break = false;
++        bool stop = false;
++
++        if (op >= 0x30u || op < 0x20u || op == 0x2Eu || op == 0x2Fu) {
++            // Arithmetic and MAD share one decode, one register fetch per source and one
++            // store (each fetch and store is an indirect private memory access).
++            const bool mad = op >= 0x30u;
++            const bool inv = mad ? op < 0x38u : (op >= 0x18u && op <= 0x1Bu);
++            const uint s = Word(uvs.swz_base + (ins & (mad ? 0x1Fu : 0x7Fu)));
++            const uint ari = mad ? ((ins >> 22) & 3u) : ((ins >> 19) & 3u);
++            uint i1, i2, i3, r1, r2, r3, d;
++            if (mad) {
++                i1 = (ins >> 17) & 0x1Fu;
++                i2 = inv ? ((ins >> 12) & 0x1Fu) : ((ins >> 10) & 0x7Fu);
++                i3 = inv ? ((ins >> 5) & 0x7Fu) : ((ins >> 5) & 0x1Fu);
++                r1 = 0u;
++                r2 = inv ? 0u : ari;
++                r3 = inv ? ari : 0u;
++                d = (ins >> 24) & 0x1Fu;
++            } else {
++                i1 = inv ? ((ins >> 14) & 0x1Fu) : ((ins >> 12) & 0x7Fu);
++                i2 = inv ? ((ins >> 7) & 0x7Fu) : ((ins >> 7) & 0x1Fu);
++                i3 = 0u;
++                r1 = inv ? 0u : ari;
++                r2 = inv ? ari : 0u;
++                r3 = 0u;
++                d = (ins >> 21) & 0x1Fu;
++            }
++            const vec4 a = Swz(Src(i1, r1), s, 5u, 4u);
++            const vec4 b = Swz(Src(i2, r2), s, 14u, 13u);
++            const vec4 c = mad ? Swz(Src(i3, r3), s, 23u, 22u) : vec4(0.0);
++            // One result and one store per instruction: every Store is inlined with its
++            // indirect register write, and the interpreter's registers live in private memory.
++            vec4 r = a;
++            bool wr = true;
++            switch (mad ? 0x30u : op) {
++            case 0x30u: r = a * b + c; break;
++            case 0x00u: r = a + b; break;
++            case 0x01u: r = vec4(dot(a.xyz, b.xyz)); break;
++            case 0x02u: r = vec4(dot(a, b)); break;
++            case 0x03u:
++            case 0x18u: r = vec4(dot(vec4(a.xyz, 1.0), b)); break;
++            case 0x05u: r = vec4(exp2(a.x)); break;
++            case 0x06u: r = vec4(log2(a.x)); break;
++            case 0x08u: r = a * b; break;
++            case 0x09u:
++            case 0x1Au: r = vec4(greaterThanEqual(a, b)); break;
++            case 0x0Au:
++            case 0x1Bu: r = vec4(lessThan(a, b)); break;
++            case 0x0Bu: r = floor(a); break;
++            // As the decompiled shaders without accurate multiplication: plain max / min, and
++            // RCP / RSQ leave the destination alone where they would produce a NaN or infinity.
++            case 0x0Cu: r = max(a, b); break;
++            case 0x0Du: r = min(a, b); break;
++            case 0x0Eu: wr = a.x != 0.0; r = vec4(1.0 / a.x); break;
++            case 0x0Fu: wr = a.x > 0.0; r = vec4(inversesqrt(a.x)); break;
++            case 0x13u: break;
++            case 0x12u:
++                wr = false;
++                if ((s & 8u) != 0u) {
++                    A.x = int(a.x);
++                }
++                if ((s & 4u) != 0u) {
++                    A.y = int(a.y);
++                }
++                break;
++            case 0x2Eu:
++            case 0x2Fu:
++                wr = false;
++                // An unknown compare mode in either half leaves both flags alone.
++                if (((ins >> 24) & 7u) <= 5u && ((ins >> 21) & 7u) <= 5u) {
++                    cc.x = Compare((ins >> 24) & 7u, a.x, b.x);
++                    cc.y = Compare((ins >> 21) & 7u, a.y, b.y);
++                }
++                break;
++            default: wr = false; break;
++            }
++            if (wr) {
++                Store(d, s, r);
++            }
++        } else {
++            const uint num = ins & 0xFFu;
++            const uint dest = (ins >> 10) & 0xFFFu;
++            bool do_call = false;
++            int do_if = -1;
++            switch (op) {
++            case 0x20u: is_break = true; break;
++            case 0x22u: stop = true; break;
++            case 0x23u: is_break = Cond(ins); break;
++            case 0x24u: do_call = true; break;
++            case 0x25u: do_call = Cond(ins); break;
++            case 0x26u: do_call = BoolUniform(ins); break;
++            case 0x27u: do_if = BoolUniform(ins) ? 1 : 0; break;
++            case 0x28u: do_if = Cond(ins) ? 1 : 0; break;
++            case 0x29u: {
++                const uvec4 p = uniforms.i[(ins >> 22) & 3u];
++                A.z = int(p.y);
++                loop_entry[loop_h] = pc + 1u;
++                loop_end[loop_h] = dest + 1u;
++                loop_down[loop_h] = p.x;
++                loop_inc[loop_h] = p.z;
++                loop_h = (loop_h + 1u) & 3u;
++                loop_n = min(loop_n + 1u, 4u);
++                break;
++            }
++            case 0x2Cu:
++                if (Cond(ins)) {
++                    pc = dest - 1u;
++                }
++                break;
++            case 0x2Du:
++                if (BoolUniform(ins) == ((num & 1u) == 0u)) {
++                    pc = dest - 1u;
++                }
++                break;
++            }
++            if (do_call) {
++                call_end[call_h] = dest + num;
++                call_ret[call_h] = pc + 1u;
++                call_h = (call_h + 1u) & 3u;
++                call_n = min(call_n + 1u, 4u);
++                pc = dest - 1u;
++            }
++            if (do_if == 1) {
++                if_else[if_h] = dest;
++                if_end[if_h] = dest + num;
++                if_h = (if_h + 1u) & 7u;
++                if_n = min(if_n + 1u, 8u);
++            } else if (do_if == 0) {
++                pc = dest - 1u;
++            }
++        }
++        if (stop) {
++            break;
++        }
++
++        ++pc;
++
++        // Stacks are checked in the order CALL, IF, LOOP; a JMP at the end of a scope is
++        // never taken, hence the comparisons against old_pc + 1.
++        uint next_pc = old_pc + 1u;
++        for (uint i = 0u; i < 4u; ++i) {
++            const uint top = (call_h + 3u) & 3u;
++            if (call_n == 0u || call_end[top] != next_pc) {
++                break;
++            }
++            // Hardware bug: the fourth CALL scope closed at once leaves the counter alone.
++            if (i < 3u) {
++                pc = call_ret[top];
++                next_pc = pc;
++            }
++            call_h = top;
++            --call_n;
++        }
++        if (if_n != 0u) {
++            const uint top = (if_h + 7u) & 7u;
++            if (if_else[top] == old_pc + 1u) {
++                pc = if_end[top];
++                if_h = top;
++                --if_n;
++            }
++        }
++        if (loop_n != 0u) {
++            const uint top = (loop_h + 3u) & 3u;
++            // As the decompiled shaders' for loops: aL steps after every pass but not on a
++            // BREAK, and keeps its last value after the loop.
++            if (loop_end[top] == old_pc + 1u || is_break) {
++                if (!is_break) {
++                    A.z += int(loop_inc[top]);
++                }
++                if (!is_break && loop_down[top] != 0u) {
++                    --loop_down[top];
++                    pc = loop_entry[top];
++                } else {
++                    pc = loop_end[top];
++                    loop_h = top;
++                    --loop_n;
++                }
++            }
++        }
++    }
++}
++
++float Semantic(uint slot) {
++    const uint b = (Word(uvs.cfg_base + 2u + (slot >> 2)) >> ((slot & 3u) * 8u)) & 0xFFu;
++    return b == 0xFFu ? 1.0 : O[b >> 2][b & 3u];
++}
++)";
++
++std::string GenerateUberVertexShader(u64 input_key, bool use_clip_planes, bool separable_shader) {
++    std::string out;
++    if (separable_shader) {
++        out += "#extension GL_ARB_separate_shader_objects : enable\n";
++    }
++    out += VSPicaUniformBlockDef;
++    out += VSUniformBlockDef;
++    out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
++
++    std::string load;
++    for (u32 i = 0; i < 16; ++i) {
++        const auto flags = static_cast<AttribLoadFlags>((input_key >> (4 * i)) & 0xF);
++        if (static_cast<u32>(flags) == 0) {
++            load += fmt::format("    R[{}] = vec4(0.0);\n", i);
++            continue;
++        }
++        out += fmt::format("layout(location = {0}) in {1}vec4 vs_in_typed_reg{0};\n", i,
++                           MakeLoadPrefix(flags));
++        load += fmt::format("    R[{0}] = vec4(vs_in_typed_reg{0});\n", i);
++        if (True(flags & AttribLoadFlags::ZeroW)) {
++            load += fmt::format("    R[{}].w = 0.0;\n", i);
++        }
++    }
++
++    out += UberVsInterpreter;
++
++    out += "\nvoid main() {\n";
++    out += load;
++    out += R"(
++    // Temporaries start as the decompiled shaders' do (0, 0, 0, 1): a program may write only
++    // part of one and pass the whole register on.
++    for (uint i = 16u; i < 32u; ++i) {
++        R[i] = vec4(0.0, 0.0, 0.0, 1.0);
++    }
++    for (uint i = 0u; i < 16u; ++i) {
++        O[i] = vec4(0.0, 0.0, 0.0, 1.0);
++    }
++    RunProgram();
++
++    vec4 vtx_pos = SanitizeVertex(vec4(Semantic(0u), Semantic(1u), Semantic(2u), Semantic(3u)));
++    if (flip_viewport) {
++        vtx_pos.y = -vtx_pos.y;
++    }
++    gl_Position = vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w);
++    if (vertex_depth) {
++        gl_Position.z = fma(vtx_pos.z, depth_scale, depth_offset * vtx_pos.w);
++    }
++)";
++    if (use_clip_planes) {
++        out += R"(
++    gl_ClipDistance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
++    gl_ClipDistance[2] = vtx_pos.w + vtx_pos.z; // the depth range's far side
++    if (enable_clip1) {
++        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);
++    } else {
++        gl_ClipDistance[1] = 0.0;
++    }
++)";
++    }
++    out += R"(
++    normquat = vec4(Semantic(4u), Semantic(5u), Semantic(6u), Semantic(7u));
++    vec4 vtx_color = vec4(Semantic(8u), Semantic(9u), Semantic(10u), Semantic(11u));
++    primary_color = min(abs(vtx_color), vec4(1.0));
++    texcoord0 = vec2(Semantic(12u), Semantic(13u));
++    texcoord1 = vec2(Semantic(14u), Semantic(15u));
++    texcoord0_w = Semantic(16u);
++    view = vec3(Semantic(18u), Semantic(19u), Semantic(20u));
++    texcoord2 = vec2(Semantic(22u), Semantic(23u));
++}
++)";
++    return out;
++}
++
+ } // namespace Pica::Shader::Generator::GLSL
+--- a/src/video_core/shader/generator/glsl_shader_gen.h
++++ b/src/video_core/shader/generator/glsl_shader_gen.h
+@@ -4,6 +4,10 @@
+ 
+ #pragma once
+ 
++#include <string>
++
++#include "common/common_types.h"
++
+ // High precision may or may not be supported in GLES3. If it isn't, use medium precision instead.
+ static constexpr char fragment_shader_precision_OES[] = R"(
+ #if GL_ES
+@@ -55,4 +59,25 @@
+ std::string GenerateFixedGeometryShader(const PicaFixedGSConfig& config,
+                                         const ExtraFixedGSConfig& extra_config);
+ 
++/**
++ * GammaOS: vertex ubershader. Interprets the PICA vertex program on the GPU instead of
++ * running a decompiled copy of it, so one compiled module serves every program while the
++ * program's own vertex shader builds. The program words, swizzle patterns and per draw
++ * configuration come from a uniform texel buffer (set 0, binding 6, R32UI) at the offsets in
++ * the vertex push constants (UberVsPush). input_key holds the AttribLoadFlags of each input
++ * location, four bits per location (0 = no attribute there).
++ */
++std::string GenerateUberVertexShader(u64 input_key, bool use_clip_planes, bool separable_shader);
++
++namespace UberVs {
++/// Swizzle patterns uploaded per program (operand descriptor ids are at most 7 bits).
++constexpr u32 SwizzleWords = 128;
++/// Per draw words: main offset, program length, 24 semantic bytes (output register * 4 +
++/// component, 0xFF for the constant 1.0).
++constexpr u32 ConfigWords = 8;
++/// Push constant range of the vertex stage (after the fragment ubershader's 64 bytes).
++constexpr u32 PushOffset = 64;
++constexpr u32 PushSize = 16;
++} // namespace UberVs
++
+ } // namespace Pica::Shader::Generator::GLSL
+--- a/src/video_core/shader/generator/pica_fs_config.cpp
++++ b/src/video_core/shader/generator/pica_fs_config.cpp
+@@ -2,10 +2,16 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include "common/settings.h"
+ #include "video_core/shader/generator/pica_fs_config.h"
+ 
+ namespace Pica::Shader {
+ 
++namespace Generator::SPIRV {
++// (spv_fs_shader_gen.cpp) the fragment generator's switches; the low four bits are fs_grid.
++u32 GeneratorVariant();
++} // namespace Generator::SPIRV
++
+ FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs) {
+     const auto& output_merger = regs.framebuffer.output_merger;
+     scissor_test_mode.Assign(regs.rasterizer.scissor_test.mode);
+@@ -16,7 +22,38 @@
+                                : Pica::FramebufferRegs::CompareFunc::Always);
+ 
+     alphablend_enable.Assign(output_merger.alphablend_enable);
++    if ((Generator::SPIRV::GeneratorVariant() & 0xFu) >= 4) {
++        const auto format = regs.framebuffer.framebuffer.color_format.Value();
++        target_8bit.Assign(format == Pica::FramebufferRegs::ColorFormat::RGBA8 ||
++                           format == Pica::FramebufferRegs::ColorFormat::RGB8);
++    }
+     requested_logic_op = output_merger.logic_op;
++    // GammaOS: the sampling mode that moves the texture coordinate, as tex_lod_bias.w
++    // (rasterizer_accelerated.cpp snap_2d). Game Controlled, Nearest Neighbor and Linear only
++    // pick the sampler, so their shaders carry none of that code.
++    switch (Settings::values.texture_sampling.GetValue()) {
++    case Settings::TextureSampling::Nearest2DLinear3D:
++        tex_snap.Assign(1);
++        break;
++    case Settings::TextureSampling::SharpBilinear2DLinear3D:
++    case Settings::TextureSampling::SharpBilinear2DGameControlled3D:
++        tex_snap.Assign(2);
++        break;
++    case Settings::TextureSampling::SharpBilinearAll:
++        tex_snap.Assign(3);
++        break;
++    case Settings::TextureSampling::SharpBilinear2DNearest3D:
++        tex_snap.Assign(4);
++        break;
++    default:
++        tex_snap.Assign(0);
++        break;
++    }
++    tex_snap_3d.Assign(tex_snap.Value() != 0 && output_merger.depth_test_enable &&
++                               output_merger.depth_test_func != Pica::FramebufferRegs::CompareFunc::Always
++                           ? 1
++                           : 0);
++
+ 
+     logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+ 
+@@ -32,9 +69,24 @@
+ }
+ 
+ void FramebufferConfig::ApplyProfile(const Profile& profile) {
++    // GammaOS vertex depth: plain Z buffering takes its depth from the vertex
++    // stage; W buffering and shadow rendering keep the fragment path.
++    const bool w_buffer =
++        depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering;
++    vertex_depth.Assign(profile.vertex_depth && !profile.vd_keep_fs_depth && !w_buffer &&
++                                !shadow_rendering
++                            ? 1
++                            : 0);
++    hw_scissor.Assign(profile.hw_scissor &&
++                              scissor_test_mode == Pica::RasterizerRegs::ScissorMode::Include
++                          ? 1
++                          : 0);
+     // Emulate logic op in the shader if needed and not supported.
+     if (!profile.has_logic_op && !alphablend_enable) {
+         logic_op.Assign(requested_logic_op);
++    } else {
++        // GammaOS: the requested op is not used by the shader then; keep it out of the key.
++        requested_logic_op = Pica::FramebufferRegs::LogicOp::Copy;
+     }
+ 
+     if (!alphablend_enable) {
+@@ -54,6 +106,13 @@
+             requested_alpha_blend.SetMinMaxEmulationDisabled();
+         }
+     }
++    // GammaOS: without min/max emulation the shader never reads the blend factors
++    // (the pipeline's blend state does the blending); keep them out of the key.
++    if (!requested_rgb_blend.RequiresMinMaxEmulation() &&
++        !requested_alpha_blend.RequiresMinMaxEmulation()) {
++        requested_rgb_blend = {};
++        requested_alpha_blend = {};
++    }
+ }
+ 
+ TextureConfig::TextureConfig(const Pica::TexturingRegs& regs) {
+@@ -67,8 +126,17 @@
+ 
+     const auto pica_textures = regs.GetTextures();
+     for (u32 tex_index = 0; tex_index < 3; tex_index++) {
+-        requested_wrap[tex_index].s = pica_textures[tex_index].config.wrap_s;
+-        requested_wrap[tex_index].t = pica_textures[tex_index].config.wrap_t;
++        // GammaOS: the generators only use the wrap modes to decide clamp-to-border
++        // emulation (TextureConfig::ApplyProfile), so keep just that distinction in
++        // the key. The raw modes split identical shaders: in Super Mario 3D Land they
++        // nearly doubled the fragment shaders (342 distinct programs, 647 keys).
++        using WrapMode = Pica::TexturingRegs::TextureConfig::WrapMode;
++        const auto border_only = [](WrapMode mode) {
++            return mode == WrapMode::ClampToBorder ? WrapMode::ClampToBorder
++                                                   : WrapMode::ClampToEdge;
++        };
++        requested_wrap[tex_index].s = border_only(pica_textures[tex_index].config.wrap_s);
++        requested_wrap[tex_index].t = border_only(pica_textures[tex_index].config.wrap_t);
+ 
+         texture_border_color[tex_index].enable_s.Assign(false);
+         texture_border_color[tex_index].enable_t.Assign(false);
+--- a/src/video_core/shader/generator/pica_fs_config.h
++++ b/src/video_core/shader/generator/pica_fs_config.h
+@@ -65,6 +65,12 @@
+ struct FramebufferConfig {
+     explicit FramebufferConfig(const Pica::RegsInternal& regs);
+ 
++    /// GammaOS: the texture units sampling a drawn or upscaled image (bit per unit, see tex_snap_skip);
++    /// kept only where a sampling mode applies, so the stock modes never split their shaders.
++    void SetTexSnapSkip(u32 render_target_units) {
++        tex_snap_skip.Assign(tex_snap.Value() != 0 ? (render_target_units & 7u) : 0u);
++    }
++
+     union {
+         u32 raw{};
+         BitField<0, 3, Pica::FramebufferRegs::CompareFunc> alpha_test_func;
+@@ -73,7 +79,43 @@
+         BitField<6, 4, Pica::FramebufferRegs::LogicOp> logic_op;
+         BitField<10, 1, u32> shadow_rendering;
+         BitField<11, 1, u32> alphablend_enable;
++        BitField<12, 1, u32> vertex_depth;   // set by ApplyProfile
++        BitField<13, 1, u32> hw_scissor;     // set by ApplyProfile
++        // GammaOS: the texture sampling mode that moves the sampled coordinate, baked into the
++        // shader so it carries only that mode's code: 0 none (Game Controlled, Nearest
++        // Neighbor and Linear only pick the sampler; the code costs registers even with its
++        // branches not taken), 1 the nearest texel for 2D, 2 sharp bilinear for 2D, 3 sharp
++        // bilinear everywhere, 4 sharp bilinear for 2D and the nearest texel for 3D (the
++        // values of tex_lod_bias.w, which the ubershader reads instead).
++        BitField<14, 3, u32> tex_snap;
++        // GammaOS: with tex_snap, the texture units (bit per unit) that sample an image the GPU
++        // drew in this draw (a render target, or a copy of one: both carry the internal
++        // resolution scale) or an upscaled one: the sampling modes leave them as the game
++        // samples them, with none of their code. They are for the game's own art at the 3DS's
++        // resolution; a post-processing pass or a composite of an offscreen render gains nothing
++        // and paid the whole cost on every pixel (MH3U's composites: 2 ms a frame at 1.5x). Set
++        // per draw from the bound surfaces (SetTexSnapSkip), not from the registers.
++        BitField<17, 3, u32> tex_snap_skip;
++        // GammaOS: with tex_snap, the draw tests depth, so the sampling modes take it for 3D
++        // whatever its clip w: a 2D draw is orthographic (clip w = 1) and drawn without a depth
++        // test (HUDs, sprites, menus). An orthographic draw that tests depth is scene geometry
++        // (parts of Kirby: Planet Robobot's stages), which the w test alone sharpened.
++        BitField<20, 1, u32> tex_snap_3d;
++        // GammaOS: with fs_grid 4 only, the colour target holds 8 bits a channel (RGBA8 or RGB8).
++        // The rounds that level leaves to the attachment are only left to an 8-bit one: a 5 or
++        // 4 bit target rounds the unrounded value at its own coarser steps, which can land a
++        // whole step (8 or 17 levels) away. Zero at every other level, so their shaders do not
++        // split by target format.
++        BitField<21, 1, u32> target_8bit;
++        // GammaOS: the draw writes no colour (its write mask is 0) and has no alpha test: the
++        // shader keeps its depth and scissor parts and nothing else. Set per draw by the
++        // renderer (SetColorless), not from the registers.
++        BitField<22, 1, u32> colorless;
+     };
++    void SetColorless(bool no_color_written) {
++        colorless.Assign(no_color_written && !shadow_rendering &&
++                         alpha_test_func == Pica::FramebufferRegs::CompareFunc::Always);
++    }
+     BlendConfig requested_rgb_blend{};
+     BlendConfig requested_alpha_blend{};
+ 
+@@ -168,6 +210,14 @@
+         BitField<12, 3, Pica::TexturingRegs::FogMode> fog_mode;
+         BitField<15, 1, u32> fog_flip;
+         BitField<16, 1, u32> shadow_texture_orthographic;
++        // GammaOS: retired, always 0 (kept for the cache entry layout). It marked the units
++        // whose texture had a single level so their shaders skipped the level of detail: worth
++        // nothing measurable at run time (Duo Lite, RG DS) while it split one shader into up to
++        // eight (Luigi's Mansion: Dark Moon, 132 shaders became 232), each a compile in play.
++        BitField<17, 3, u32> one_level;
++        // GammaOS: the draw renders above the console's resolution, so the GPU chooses the
++        // level of detail of the other units itself (see SetGpuLevel).
++        BitField<20, 1, u32> gpu_level;
+     };
+     std::array<TextureBorder, 3> texture_border_color{};
+     std::array<TevStageConfigRaw, 6> tev_stages{};
+@@ -193,8 +243,16 @@
+ 
+     void ApplyProfile(const Profile& profile);
+ 
++    /// GammaOS: above 1x the derivatives the GPU takes are per scaled pixel, already
++    /// log2(scale) levels below what the console's formula gives at its own resolution, so
++    /// working the level out by hand in the shader (a size query, four derivatives and a log2
++    /// for every sample) gives the same thing at a high price. Set from the draw's target.
++    void SetGpuLevel(bool on) {
++        gpu_level.Assign(on ? 1 : 0);
++    }
++
+     static consteval u64 StructHash() {
+-        constexpr u64 STRUCT_VERSION = 0;
++        constexpr u64 STRUCT_VERSION = 1;
+ 
+         using T = TextureConfig;
+         return Common::HashCombine(STRUCT_VERSION,
+@@ -206,6 +264,7 @@
+                                    FIELD_HASH(texture0_type), FIELD_HASH(texture2_use_coord1),
+                                    FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode),
+                                    FIELD_HASH(fog_flip), FIELD_HASH(shadow_texture_orthographic),
++                                   FIELD_HASH(one_level), FIELD_HASH(gpu_level),
+                                    FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages),
+                                    FIELD_HASH(requested_wrap),
+ 
+@@ -226,6 +285,12 @@
+     BitField<7, 1, u16> geometric_factor_0;
+     BitField<8, 1, u16> geometric_factor_1;
+     BitField<9, 1, u16> shadow_enable;
++    // GammaOS: what the renderer knows about this light from its colours and tables when the
++    // shader is asked for (FSConfig::SetLightFacts): it adds nothing at all, or its two
++    // specular terms are zero. The generator then writes no code for the light or the terms.
++    // Both clear: the shader tests the same facts at run time and is right for any state.
++    BitField<10, 1, u16> adds_nothing;
++    BitField<11, 1, u16> no_specular;
+ 
+     static consteval u64 StructHash() {
+         constexpr u64 STRUCT_VERSION = 0;
+@@ -240,7 +305,8 @@
+                                    FIELD_HASH(num), FIELD_HASH(directional),
+                                    FIELD_HASH(two_sided_diffuse), FIELD_HASH(dist_atten_enable),
+                                    FIELD_HASH(spot_atten_enable), FIELD_HASH(geometric_factor_0),
+-                                   FIELD_HASH(geometric_factor_1), FIELD_HASH(shadow_enable));
++                                   FIELD_HASH(geometric_factor_1), FIELD_HASH(shadow_enable),
++                                   FIELD_HASH(adds_nothing), FIELD_HASH(no_specular));
+     }
+ };
+ static_assert(std::has_unique_object_representations_v<Light>);
+@@ -308,6 +374,20 @@
+     LutConfig lut_rb{};
+     std::array<Light, 8> lights{};
+ 
++    /// GammaOS: two bits for each of the eight light numbers (bit 0 adds nothing, bit 1 no
++    /// specular terms), as the renderer worked them out for the draw; 0 for the shader that
++    /// holds for any state.
++    void SetLightFacts(u32 facts) {
++        if (!enable) {
++            return;
++        }
++        for (u32 i = 0; i < src_num; i++) {
++            const u32 bits = (facts >> (lights[i].num * 2)) & 3u;
++            lights[i].adds_nothing.Assign(bits & 1u);
++            lights[i].no_specular.Assign((bits >> 1) & 1u);
++        }
++    }
++
+     static consteval u64 StructHash() {
+         constexpr u64 STRUCT_VERSION = 0;
+ 
+--- a/src/video_core/shader/generator/profile.h
++++ b/src/video_core/shader/generator/profile.h
+@@ -34,6 +34,13 @@
+     u8 has_blend_minmax_factor{};
+     u8 has_minus_one_to_one_range{};
+     u8 has_logic_op{};
++    u8 vertex_depth{};   // GammaOS tweak, see Settings::gammaos_vertex_depth
++    u8 vd_keep_fs_depth{};
++    u8 hw_scissor{};     // GammaOS tweak, see Settings::gammaos_hw_scissor
++    u8 fs_mediump{};     // GammaOS: medium precision fragment shaders (GLSL generator)
++    u8 light_skip{};     // GammaOS: a light whose attenuation is zero skips its lookups (SPIR-V)
++    u8 no_shadow{};      // GammaOS approximation: shadow map samples read as unshadowed (SPIR-V)
++    u8 light_max{};      // GammaOS approximation: at most this many light slots per pixel, 0 = all
+ 
+     u8 has_gl_ext_framebuffer_fetch{};
+     u8 has_gl_arm_framebuffer_fetch{};
+--- a/src/video_core/shader/generator/shader_gen.cpp
++++ b/src/video_core/shader/generator/shader_gen.cpp
+@@ -7,8 +7,15 @@
+ #include "common/settings.h"
+ #include "video_core/pica/regs_internal.h"
+ #include "video_core/pica/shader_setup.h"
++#include "video_core/shader/generator/glsl_shader_decompiler.h"
+ #include "video_core/shader/generator/shader_gen.h"
+ 
++#include <sys/system_properties.h>
++#include <unordered_map>
++#include <atomic>
++#include <array>
++#include <nihstro/shader_bytecode.h>
++
+ namespace Pica::Shader::Generator {
+ 
+ void PicaGSConfigState::Init(const Pica::RegsInternal& regs) {
+@@ -44,12 +51,63 @@
+     return semantic_maps;
+ }
+ 
++namespace {
++
++// GammaOS: the largest draw whose vertex shader gets its bool uniforms baked in (0 = none),
++// set per title by SetVsBoolSpecializationTitle.
++std::atomic<u32> g_vs_spec_max_vertices{0};
++
++u32 VsBoolSpecMaxVertices() {
++    return g_vs_spec_max_vertices.load(std::memory_order_relaxed);
++}
++
++/// The bool uniforms a program's flow control tests (IFU, CALLU, JMPU), cached per program.
++u16 ReferencedBoolUniforms(const Pica::ShaderSetup& setup, u64 program_hash) {
++    static std::unordered_map<u64, u16> cache;
++    if (const auto it = cache.find(program_hash); it != cache.end()) {
++        return it->second;
++    }
++    using nihstro::Instruction;
++    using nihstro::OpCode;
++    u16 mask = 0;
++    for (const u32 word : setup.GetProgramCode()) {
++        const Instruction instr{.hex = word};
++        switch (instr.opcode.Value().EffectiveOpCode()) {
++        case OpCode::Id::IFU:
++        case OpCode::Id::CALLU:
++        case OpCode::Id::JMPU:
++            mask |= static_cast<u16>(1u << instr.flow_control.bool_uniform_id);
++            break;
++        default:
++            break;
++        }
++    }
++    cache.emplace(program_hash, mask);
++    return mask;
++}
++
++} // namespace
++
+ void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
+     setup.DoProgramCodeFixup();
+     program_hash = setup.GetProgramCodeHash();
+     swizzle_hash = setup.GetSwizzleDataHash();
+     main_offset = regs.vs.main_offset;
+ 
++    bool_mask = 0;
++    bool_values = 0;
++    // Small draws only: there the GPU pays the program's run time for a handful of vertices
++    // and the specialized program is shorter. On large meshes the specialized program ran
++    // slower (Metroid at 2x: +4.7 ms a frame), so they keep the generic one.
++    if (regs.pipeline.num_vertices <= VsBoolSpecMaxVertices()) {
++        bool_mask = ReferencedBoolUniforms(setup, program_hash);
++        for (u32 j = 0; j < setup.uniforms.b.size(); j++) {
++            if ((bool_mask >> j) & 1u && setup.uniforms.b[j]) {
++                bool_values |= static_cast<u16>(1u << j);
++            }
++        }
++    }
++
+     lighting_disable = regs.lighting.disable;
+ 
+     num_outputs = 0;
+@@ -62,6 +120,61 @@
+     gs_state.Init(regs);
+ }
+ 
++void SetVsBoolSpecializationTitle(u64 title_id) {
++    // Whether the specialized programs are faster depends on the game: shorter for Kirby's
++    // hundreds of draws (all sizes: 3 points of speed at 2x over small draws only) and Senran
++    // Kagura's skinned characters (2.4 ms of GPU time a frame at 1x), slower on Metroid's large
++    // meshes (0.9-4.7 ms at 2x).
++    struct Entry {
++        u64 title_id;
++        u32 max_vertices;
++    };
++    static constexpr std::array<Entry, 3> table{{
++        {0x00040000000F4500, 0xFFFFFFFF}, // Senran Kagura Burst (Europe)
++        // Luigi's Mansion: Dark Moon: the 42k vertex environment VS (44 bool branches) drops
++        // from about 6.7 to 4 ms per draw at 2x, two such draws a frame.
++        {0x0004000000055F00, 0xFFFFFFFF},
++        {0x0004000000183600, 0xFFFFFFFF}, // Kirby: Planet Robobot (USA)
++    }};
++    u32 max_vertices = 0;
++    for (const Entry& e : table) {
++        if (e.title_id == title_id && e.title_id != 0) {
++            max_vertices = e.max_vertices;
++        }
++    }
++    // On a Mali GPU every title has it, for draws of any size: with the bool uniforms known
++    // the shader text leaves out the code they skip, which is most of the driver's compile time.
++    if (GLSL::MaliGpu()) {
++        max_vertices = 0xFFFFFFFF;
++    }
++    // persist.gammaos.azahar_nano.vs_bool_spec = 1 / 0 forces it on / off for every title;
++    // vs_bool_spec_max_verts sets the largest draw specialized when on.
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get("persist.gammaos.azahar_nano.vs_bool_spec", v);
++    if (v[0] == '0') {
++        max_vertices = 0;
++    } else if (v[0] == '1' && max_vertices == 0) {
++        max_vertices = 64;
++    }
++    char m[PROP_VALUE_MAX] = {};
++    __system_property_get("persist.gammaos.azahar_nano.vs_bool_spec_max_verts", m);
++    if (m[0] && max_vertices != 0) {
++        max_vertices = static_cast<u32>(atoi(m));
++    }
++    // Test switches, not kept: sys.gammaos.azahar_nano.vs_bool_spec / _max_verts win over both.
++    char sv[PROP_VALUE_MAX] = {};
++    if (__system_property_get("sys.gammaos.azahar_nano.vs_bool_spec", sv) > 0) {
++        max_vertices = sv[0] == '1' ? 64u : 0u;
++        char sm[PROP_VALUE_MAX] = {};
++        if (sv[0] == '1' && __system_property_get("sys.gammaos.azahar_nano.vs_bool_spec_max_verts", sm) > 0) {
++            max_vertices = static_cast<u32>(strtoul(sm, nullptr, 0));
++        }
++    }
++    g_vs_spec_max_vertices.store(max_vertices, std::memory_order_relaxed);
++    LOG_INFO(Render, "vertex shader bool specialization for {:016X}: up to {} vertices",
++             title_id, max_vertices);
++}
++
+ PicaVSConfig::PicaVSConfig(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
+     state.Init(regs, setup);
+ }
+--- a/src/video_core/shader/generator/shader_gen.h
++++ b/src/video_core/shader/generator/shader_gen.h
+@@ -96,6 +96,9 @@
+  * This struct contains common information to identify a GLSL vertex shader generated from
+  * PICA vertex shader.
+  */
++/// GammaOS: picks the vertex shader bool specialization for the game being loaded.
++void SetVsBoolSpecializationTitle(u64 title_id);
++
+ struct PicaVSConfigState {
+     void Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+ 
+@@ -104,6 +107,11 @@
+     u64 swizzle_hash;
+     u32 main_offset;
+ 
++    // GammaOS: the bool uniforms the program tests (mask) and their values, baked into the
++    // generated code so dead branches compile away. Zero when specialization is off.
++    u16 bool_mask;
++    u16 bool_values;
++
+     u32 num_outputs;
+ 
+     // output_map[output register index] -> output attribute index
+@@ -132,6 +140,7 @@
+                                    // fields
+                                    FIELD_HASH(lighting_disable), FIELD_HASH(program_hash),
+                                    FIELD_HASH(swizzle_hash), FIELD_HASH(main_offset),
++                                   FIELD_HASH(bool_mask), FIELD_HASH(bool_values),
+                                    FIELD_HASH(num_outputs), FIELD_HASH(output_map),
+                                    FIELD_HASH(used_input_vertex_attributes),
+                                    FIELD_HASH(input_vertex_attributes), FIELD_HASH(gs_state),
+--- a/src/video_core/shader/generator/shader_uniforms.cpp
++++ b/src/video_core/shader/generator/shader_uniforms.cpp
+@@ -21,6 +21,9 @@
+         f[j] = Common::MakeVec<f32>(value.x.ToFloat32(), value.y.ToFloat32(), value.z.ToFloat32(),
+                                     value.w.ToFloat32());
+     }
++    for (u32 j = static_cast<u32>(setup.uniforms.f.size()); j < f.size(); j++) {
++        f[j] = Common::MakeVec<f32>(1.f, 1.f, 1.f, 1.f);
++    }
+ }
+ 
+ } // namespace Pica::Shader::Generator
+--- a/src/video_core/shader/generator/shader_uniforms.h
++++ b/src/video_core/shader/generator/shader_uniforms.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <cstddef>
+ #include "common/vector_math.h"
+ #include "video_core/pica/regs_lighting.h"
+ 
+@@ -32,7 +33,9 @@
+  *       Not following that rule will cause problems on some AMD drivers.
+  */
+ struct FSUniformData {
+-    int framebuffer_scale;
++    // GammaOS: output pixels per 3DS pixel of the bound colour target (its resolution scale),
++    // for the sharp texture sampling modes (unused, int, in the stock emulator).
++    float framebuffer_scale;
+     int alphatest_ref;
+     float depth_scale;
+     float depth_offset;
+@@ -59,12 +62,31 @@
+     LightSrc light_src[8];
+     alignas(16) Common::Vec4f const_color[6]; // A vec4 color for each of the six tev stages
+     alignas(16) Common::Vec4f tev_combiner_buffer_color;
+-    alignas(16) Common::Vec3f tex_lod_bias;
++    // xyz: level of detail bias per texture unit. w (GammaOS, the vec3's padding, read by the
++    // ubershader; generated shaders have it baked in): how
++    // orthographic draws sample: 0 as the sampler, 1 the nearest texel, 2 sharp bilinear
++    // (TextureSampling::Nearest2DLinear3D / SharpBilinear2DLinear3D and
++    // SharpBilinear2DGameControlled3D, which differ in the sampler only); 3 sharp bilinear on
++    // every draw (SharpBilinearAll); 4 sharp bilinear for 2D and the nearest texel for 3D
++    // (SharpBilinear2DNearest3D).
++    alignas(16) Common::Vec4f tex_lod_bias;
+     alignas(16) Common::Vec4f tex_border_color[3];
+     alignas(16) Common::Vec4f blend_color;
++    // GammaOS: the FSConfig words for the fragment ubershader (uber_fs_shader_gen.h).
++    alignas(16) std::array<Common::Vec4u, 17> uber_config;
++    // GammaOS light skip: per light (by light number) the distance attenuation LUT entries
++    // below x and from y on are all zero (value and delta), so a lookup index outside [x, y)
++    // contributes nothing and the fragment shader skips that light. y = 256 when the table
++    // has no zero tail. z, w unused.
++    alignas(16) Common::Vec4i light_dist_skip[8];
++    // Combiner stages decoded on the CPU for the ubershader: color sources + op (op 15 =
++    // pass-through, skipped), alpha sources + op, modifiers (color 1-3, alpha packed),
++    // and (color multiplier, alpha multiplier, buffer rgb update, buffer alpha update).
+ };
+ 
+-static_assert(sizeof(FSUniformData) == 0x530,
++static_assert(offsetof(FSUniformData, light_dist_skip) == 0x640,
++              "light_dist_skip offset must match the SPIR-V uniform struct");
++static_assert(sizeof(FSUniformData) == 0x6C0,
+               "The size of the UniformData does not match the structure in the shader");
+ static_assert(sizeof(FSUniformData) < 16384,
+               "UniformData structure must be less than 16kb as per the OpenGL spec");
+@@ -73,6 +95,10 @@
+     u32 enable_clip1;
+     u32 flip_viewport;
+     alignas(16) Common::Vec4f clip_coef;
++    u32 vertex_depth;   // GammaOS: this draw takes its depth from the vertex stage
++    float depth_scale;
++    float depth_offset;
++    u32 pad;
+ #ifdef ENABLE_FREECAM
+     alignas(16) std::array<Common::Vec4f, 4> freecam_matrix{
+         Common::Vec4f{1.f, 0.f, 0.f, 0.f},
+@@ -84,10 +110,10 @@
+ #endif
+ };
+ #ifdef ENABLE_FREECAM
+-static_assert(sizeof(VSUniformData) == 112,
++static_assert(sizeof(VSUniformData) == 128,
+               "The size of the VSUniformData does not match the structure in the shader");
+ #else
+-static_assert(sizeof(VSUniformData) == 32,
++static_assert(sizeof(VSUniformData) == 48,
+               "The size of the VSUniformData does not match the structure in the shader");
+ #endif
+ static_assert(sizeof(VSUniformData) < 16384,
+@@ -102,9 +128,12 @@
+ 
+     u32 b;
+     alignas(16) std::array<Common::Vec4u, 4> i;
+-    alignas(16) std::array<Common::Vec4f, 96> f;
++    // GammaOS: 128 entries so that an address register read lands in the table for any
++    // 7 bit index; entries 96 to 127 hold the 1.0 the PICA returns there, which saves the
++    // vertex shader a compare and a vec4 select on every relative uniform read.
++    alignas(16) std::array<Common::Vec4f, 128> f;
+ };
+-static_assert(sizeof(VSPicaUniformData) == 1616,
++static_assert(sizeof(VSPicaUniformData) == 2128,
+               "The size of the VSPicaUniformData does not match the structure in the shader");
+ static_assert(sizeof(VSPicaUniformData) < 16384,
+               "VSPicaUniformData structure must be less than 16kb as per the OpenGL spec");
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -1,3 +1,6 @@
++#include <cstdlib>
++#include <sys/system_properties.h>
++#include <algorithm>
+ // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+@@ -6,8 +9,81 @@
+ #include "video_core/shader/generator/pica_fs_config.h"
+ #include "video_core/shader/generator/spv_fs_shader_gen.h"
+ 
++namespace {
++// GammaOS measurement switches (sys.gammaos.azahar_nano.fs_test, a bit mask read once; the
++// picture is NOT right with any of them, they only size a cost): 1 no rounding after the
++// combiner stages, 2 every 2D texture sampled at level 0 without the level-of-detail path,
++// 4 the rounding written as floor(x * 255 + 0.5).
++// sys.gammaos.azahar_nano.fs_grid: which rounds after the combiner stages are left out when the
++// value is known to be on the 8-bit grid already. 0: none (every stage rounds, as upstream).
++// 1 (the exact choice): only where the result is bit for bit the same (a stage that passes a rounded value on, the
++// last round after a rounded stage). 2: also sums, differences and one-minus of grid values,
++// which are on the grid within float rounding (for alpha only when the alpha test is off: the
++// test truncates alpha * 255). 3: also texture samples (not bit exact, see GridOfSource).
++// 4 (not bit exact): as 1, and the value that only the framebuffer reads is not rounded
++// in the shader at all: the last working stage's colour, and its alpha when the alpha test is
++// off, go out unrounded and the 8-bit attachment rounds them on the write. With blending on the
++// blend then works from the unrounded source, which can move a result by one level.
++// 5 (not bit exact, the default): as 4, and no working stage rounds its result: the combiners run on
++// unrounded values from the vertex colour to the output and the attachment rounds once. Each
++// round left out is worth up to half a level, so a result can end one level away, two after
++// several stages that add.
++unsigned FsGridMode() {
++    static const unsigned mode = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_grid", v);
++        // Level 5 unless set: the frontend publishes the Color Rounding choice here for every
++        // game (Fast 5, Balanced 4, Exact 1).
++        return v[0] ? static_cast<unsigned>(std::atoi(v)) : 5u;
++    }();
++    return mode;
++}
++
++// sys.gammaos.azahar_nano.fs_half: 0 off, 1 (the default) the colour path only, 2 colour and
++// alpha. The combiner stages' arithmetic (modifiers, combiner
++// operations, the scale and clamp, the rounds) is marked for reduced precision, which the
++// Adreno runs in 16-bit float registers. Values are 0 to 1 in steps of 1/255 and their products
++// with 255, which half floats hold to an eighth; a last bit can differ from full precision.
++int FsHalf() {
++    static const int level = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_half", v);
++        return v[0] ? std::atoi(v) : 1;
++    }();
++    return level;
++}
++
++// The parts of fs_grid 4, for narrowing it down (sys.gammaos.azahar_nano.fs_grid4, default 3):
++// 1 the vertex colour goes in unrounded, 2 the last working stage and the output are not rounded,
++// 4 with the alpha test on the alpha is not rounded either and the test rounds what it reads
++// (default 7: all three).
++unsigned FsGrid4Parts() {
++    static const unsigned parts = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_grid4", v);
++        return v[0] ? static_cast<unsigned>(std::atoi(v)) : 7u;
++    }();
++    return parts;
++}
++
++unsigned FsTestMask() {
++    static const unsigned mask = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_test", v);
++        return static_cast<unsigned>(std::atoi(v));
++    }();
++    return mask;
++}
++} // namespace
++
+ namespace Pica::Shader::Generator::SPIRV {
+ 
++u32 GeneratorVariant() {
++    // One value for every switch that changes the SPIR-V written for the same config.
++    return (FsGridMode() & 0xFu) | ((static_cast<u32>(FsHalf()) & 3u) << 4) | ((FsTestMask() & 0xFFu) << 8) |
++           ((FsGridMode() >= 4 ? FsGrid4Parts() & 7u : 0u) << 16);
++}
++
+ using Pica::FramebufferRegs;
+ using Pica::LightingRegs;
+ using Pica::RasterizerRegs;
+@@ -36,7 +112,58 @@
+ void FragmentModule::Generate() {
+     AddLabel(OpLabel());
+ 
+-    rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
++    // Reduced precision can move a stage's result by one 8-bit level. A stage that scales its
++    // result by 2 or 4, or the dot product (which scales by 4), turns that into several levels,
++    // so a shader with any such stage keeps full precision throughout.
++    // The last stage that does any work: what it writes is read by nothing but the tests and
++    // the framebuffer (see fs_grid 4).
++    last_working_stage = -1;
++    for (s32 n = 0; n < static_cast<s32>(config.texture.tev_stages.size()); n++) {
++        const TexturingRegs::TevStageConfig st = config.texture.tev_stages[n];
++        using St = TexturingRegs::TevStageConfig;
++        const bool passes_on = st.color_op == St::Operation::Replace &&
++                               st.alpha_op == St::Operation::Replace &&
++                               st.color_source1 == St::Source::Previous &&
++                               st.alpha_source1 == St::Source::Previous &&
++                               st.color_modifier1 == St::ColorModifier::SourceColor &&
++                               st.alpha_modifier1 == St::AlphaModifier::SourceAlpha &&
++                               st.GetColorMultiplier() == 1 && st.GetAlphaMultiplier() == 1;
++        if (!passes_on) {
++            last_working_stage = n;
++        }
++    }
++    half_allowed = true;
++    for (const TexturingRegs::TevStageConfig stage : config.texture.tev_stages) {
++        using Operation = TexturingRegs::TevStageConfig::Operation;
++        if (stage.GetColorMultiplier() != 1 || stage.GetAlphaMultiplier() != 1 ||
++            stage.color_op == Operation::Dot3_RGB || stage.color_op == Operation::Dot3_RGBA ||
++            stage.alpha_op == Operation::Dot3_RGB || stage.alpha_op == Operation::Dot3_RGBA) {
++            half_allowed = false;
++        }
++    }
++
++    // The vertex colour. The PICA hands the combiners 8-bit values, so it is rounded here. At
++    // fs_grid 4, in a shader where nothing scales a result up, the colour goes in unrounded: the
++    // difference is under half a level before the combiners and the one round at the end
++    // absorbs it or moves a pixel by one level. The alpha is still rounded when the alpha test
++    // is on, so the test reads the same value.
++    {
++        const Id raw_primary{OpLoad(vec_ids.Get(4), primary_color_id)};
++        const bool testing =
++            config.framebuffer.alpha_test_func != FramebufferRegs::CompareFunc::Always;
++        if (FsGridMode() >= 4 && half_allowed && (FsGrid4Parts() & 1u) &&
++            config.framebuffer.target_8bit) {
++            rounded_primary_color =
++                (testing && !(FsGrid4Parts() & 4u))
++                    ? OpCompositeInsert(vec_ids.Get(4),
++                                            Byteround(OpCompositeExtract(f32_id, raw_primary, 3), 1),
++                                            raw_primary, 3)
++                        : raw_primary;
++        } else {
++            rounded_primary_color = Byteround(raw_primary, 4);
++        }
++    }
++
+     primary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+     secondary_fragment_color = ConstF32(0.f, 0.f, 0.f, 0.f);
+ 
+@@ -51,8 +178,93 @@
+     WriteDepth();
+     WriteScissor();
+ 
+-    // Write shader bytecode to emulate all enabled PICA lights
+-    WriteLighting();
++    // GammaOS: a draw that writes no colour and tests no alpha needs none of the texturing,
++    // lighting and combiner work (games lay down depth this way in the middle of a scene, with
++    // the scene's full material still set).
++    if (config.framebuffer.colorless) {
++        OpStore(color_id, ConstF32(0.f, 0.f, 0.f, 0.f));
++        OpReturn();
++        OpFunctionEnd();
++        return;
++    }
++
++    // Measurement (fs_test bit 8, picture WRONG): a shader whose stages name three texture
++    // units writes a constant and nothing else, to see what such a draw costs without its
++    // shader. Bit 16: the same shaders sample their three units and write the first sample.
++    if (FsTestMask() & (8u | 16u)) {
++        using Source = TexturingRegs::TevStageConfig::Source;
++        bool unit_used[3] = {};
++        for (const TexturingRegs::TevStageConfig stage : config.texture.tev_stages) {
++            for (const Source src : {stage.color_source1.Value(), stage.color_source2.Value(),
++                                     stage.color_source3.Value(), stage.alpha_source1.Value(),
++                                     stage.alpha_source2.Value(), stage.alpha_source3.Value()}) {
++                if (src >= Source::Texture0 && src <= Source::Texture2) {
++                    unit_used[static_cast<u32>(src) - static_cast<u32>(Source::Texture0)] = true;
++                }
++            }
++        }
++        if (unit_used[0] && unit_used[1] && unit_used[2]) {
++            Id out{ConstF32(0.f, 0.f, 0.f, 0.f)};
++            if (FsTestMask() & 16u) {
++                const Id a{OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[0])};
++                const Id b{OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[1])};
++                const Id c{OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[2])};
++                out = OpFMul(vec_ids.Get(4), OpFAdd(vec_ids.Get(4), OpFAdd(vec_ids.Get(4), a, b), c),
++                             ConstF32(0.f, 0.f, 0.f, 0.f));
++            }
++            OpStore(color_id, out);
++            OpReturn();
++            OpFunctionEnd();
++            return;
++        }
++    }
++
++    // GammaOS: sample every texture unit the TEV stages or the lighting read once, here at
++    // the top level of main, so the stages share one sample per unit instead of calling the
++    // sampling function for every source that names the unit.
++    {
++        using Source = TexturingRegs::TevStageConfig::Source;
++        std::array<bool, NUM_TEX_UNITS> used{};
++        lighting_read = false;
++        for (const TexturingRegs::TevStageConfig stage : config.texture.tev_stages) {
++            for (const Source src : {stage.color_source1.Value(), stage.color_source2.Value(),
++                                     stage.color_source3.Value(), stage.alpha_source1.Value(),
++                                     stage.alpha_source2.Value(), stage.alpha_source3.Value()}) {
++                if (src >= Source::Texture0 && src <= Source::Texture3) {
++                    used[static_cast<u32>(src) - static_cast<u32>(Source::Texture0)] = true;
++                }
++                if (src == Source::PrimaryFragmentColor || src == Source::SecondaryFragmentColor) {
++                    lighting_read = true;
++                }
++            }
++        }
++        if (config.lighting.enable && lighting_read) {
++            if (config.lighting.bump_mode != LightingRegs::LightingBumpMode::None) {
++                used[config.lighting.bump_selector] = true;
++            }
++            if (config.lighting.enable_shadow) {
++                used[config.lighting.shadow_selector] = true;
++            }
++        }
++        for (u32 unit = 0; unit < NUM_TEX_UNITS; ++unit) {
++            if (used[unit]) {
++                tex_sample[unit] = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[unit]);
++            }
++        }
++    }
++
++    // Write shader bytecode to emulate all enabled PICA lights. Lighting only reaches the
++    // output through the fragment colors, so it is left out when no stage reads them.
++    // GammaOS experiment (persist.gammaos.azahar_nano.nolight_test=1, picture WRONG): leave
++    // lighting out to measure its share of the GPU time.
++    static const bool nolight_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.nolight_test", v);
++        return v[0] == '1';
++    }();
++    if (lighting_read && !nolight_test) {
++        WriteLighting();
++    }
+ 
+     combiner_buffer = ConstF32(0.f, 0.f, 0.f, 0.f);
+     next_combiner_buffer = GetShaderDataMember(vec_ids.Get(4), ConstS32(26));
+@@ -78,7 +290,27 @@
+         break;
+     }
+ 
+-    Id color{Byteround(combiner_output, 4)};
++    // The last round: left out when colour and alpha are both known to need none and nothing
++    // was mixed in after the stages (fog).
++    Id color{};
++    {
++        const unsigned mode = FsGridMode() >= 4 ? 1 : FsGridMode();
++        const bool truncating_test =
++            config.framebuffer.alpha_test_func != FramebufferRegs::CompareFunc::Always;
++        const bool untouched = config.texture.fog_mode == TexturingRegs::FogMode::None;
++        const bool keep_color =
++            (grid_prev_color == 2 && mode >= 1) || (grid_prev_color == 1 && mode >= 2);
++        const bool keep_alpha = (grid_prev_alpha == 2 && mode >= 1) ||
++                                (grid_prev_alpha == 1 && mode >= 2 && !truncating_test);
++        // fs_grid 4: nothing was mixed in after the stages, so the attachment's own rounding
++        // stands in for this one (the alpha the test read was rounded in its stage).
++        const bool to_attachment =
++            FsGridMode() >= 4 && (FsGrid4Parts() & 2u) && half_allowed &&
++            config.framebuffer.target_8bit && untouched;
++        color = ((untouched && keep_color && keep_alpha) || to_attachment)
++                    ? combiner_output
++                    : Byteround(combiner_output, 4);
++    }
+     switch (config.framebuffer.logic_op) {
+     case FramebufferRegs::LogicOp::Clear:
+         color = ConstF32(0.f, 0.f, 0.f, 0.f);
+@@ -121,11 +353,14 @@
+             OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
+         depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
+     }
+-    OpStore(gl_frag_depth_id, depth);
++    if (!config.framebuffer.vertex_depth) {
++        OpStore(gl_frag_depth_id, depth);
++    }
+ }
+ 
+ void FragmentModule::WriteScissor() {
+-    if (config.framebuffer.scissor_test_mode == RasterizerRegs::ScissorMode::Disabled) {
++    if (config.framebuffer.scissor_test_mode == RasterizerRegs::ScissorMode::Disabled ||
++        config.framebuffer.hw_scissor) {
+         return;
+     }
+ 
+@@ -229,7 +464,7 @@
+     // Compute fragment normals and tangents
+     const auto perturbation = [&]() -> Id {
+         const Id texel{
+-            OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.bump_selector])};
++            SampleTexUnit(lighting.bump_selector)};
+         const Id texel_rgb{OpVectorShuffle(vec_ids.Get(3), texel, texel, 0, 1, 2)};
+         const Id rgb_mul_two{OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(2.f))};
+         return OpFSub(vec_ids.Get(3), rgb_mul_two, ConstF32(1.f, 1.f, 1.f));
+@@ -326,8 +561,15 @@
+     const Id tangent{quaternion_rotate(normalized_normquat, surface_tangent)};
+ 
+     Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
+-    if (lighting.enable_shadow) {
+-        shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
++    // GammaOS experiment (persist.gammaos.azahar_nano.noshadow_test=1, picture WRONG): no
++    // shadow map sample, to measure its share of the GPU time.
++    static const bool noshadow_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.noshadow_test", v);
++        return v[0] == '1';
++    }();
++    if (lighting.enable_shadow && !noshadow_test) {
++        shadow = SampleTexUnit(lighting.shadow_selector);
+         if (lighting.shadow_invert) {
+             shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
+         }
+@@ -415,8 +657,14 @@
+         }
+     };
+ 
++    // GammaOS approximation (Profile::light_max): only the first light_max slots are
++    // emulated; the Fresnel term then applies to the last emulated slot.
++    const u32 num_lights = profile.light_max != 0
++                               ? std::min<u32>(lighting.src_num, profile.light_max)
++                               : static_cast<u32>(lighting.src_num);
++
+     // Write the code to emulate each enabled light
+-    for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
++    for (u32 light_index = 0; light_index < num_lights; ++light_index) {
+         const auto& light_config = lighting.lights[light_index];
+ 
+         const auto GetLightMember = [&](s32 member) -> Id {
+@@ -426,6 +674,17 @@
+             return GetShaderDataMember(member_type, ConstS32(24), light_num, ConstS32(member));
+         };
+ 
++        // GammaOS: a light the key says adds nothing gets no code (the Fresnel light is kept
++        // whole, as with the run time test below). Games set up all eight lights and leave
++        // most of them black: Luigi's Mansion: Dark Moon's scene shaders are a fifth of the
++        // size without them, and the driver compiles them in a fifth of the time.
++        if (light_config.adds_nothing &&
++            !(light_index == num_lights - 1 && lighting.lut_fr.enable &&
++              LightingRegs::IsLightingSamplerSupported(lighting.config,
++                                                       LightingRegs::LightingSampler::Fresnel))) {
++            continue;
++        }
++
+         // Compute light vector (directional or positional)
+         const Id light_position{GetLightMember(4)};
+         if (light_config.directional) {
+@@ -435,6 +694,106 @@
+         }
+ 
+         light_distance = OpLength(f32_id, light_vector);
++
++        const bool spot_enabled =
++            light_config.spot_atten_enable &&
++            LightingRegs::IsLightingSamplerSupported(
++                lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation);
++        const bool fresnel_light =
++            light_index == num_lights - 1 && lighting.lut_fr.enable &&
++            LightingRegs::IsLightingSamplerSupported(lighting.config,
++                                                     LightingRegs::LightingSampler::Fresnel);
++
++        // GammaOS light skip: every term of this light is multiplied by its distance and
++        // spotlight attenuation, so a pixel this light does not reach can skip the light's
++        // vector math, lookups and accumulation (a scene with eight attenuated lights usually
++        // has most of them out of reach of any one pixel). Two structured branches: one on the
++        // distance attenuation index falling in the table's zero head or tail (ranges computed
++        // when the table is uploaded, light_dist_skip), taken before the normalizations, and
++        // one on the attenuation product being zero after the lookups. The sums are merged
++        // back with phis; the result is exactly the unskipped one since zero adds zero.
++        const bool skip_light = profile.light_skip && (light_config.dist_atten_enable || spot_enabled);
++        struct SkipScope {
++            Id pre{}, merge{}, diffuse{}, specular{};
++        };
++        boost::container::small_vector<SkipScope, 2> skip_scopes;
++        const auto open_skip = [&](Id lit) {
++            SkipScope scope{};
++            scope.pre = OpLabel();
++            OpBranch(scope.pre);
++            AddLabel(scope.pre);
++            const Id lit_label{OpLabel()};
++            scope.merge = OpLabel();
++            scope.diffuse = diffuse_sum;
++            scope.specular = specular_sum;
++            OpSelectionMerge(scope.merge, spv::SelectionControlMask::MaskNone);
++            OpBranchConditional(lit, lit_label, scope.merge);
++            AddLabel(lit_label);
++            skip_scopes.push_back(scope);
++        };
++        const auto close_skips = [&]() {
++            while (!skip_scopes.empty()) {
++                const SkipScope scope{skip_scopes.back()};
++                skip_scopes.pop_back();
++                const Id lit_end_label{OpLabel()};
++                OpBranch(lit_end_label);
++                AddLabel(lit_end_label);
++                OpBranch(scope.merge);
++                AddLabel(scope.merge);
++                diffuse_sum = OpPhi(vec_ids.Get(4), diffuse_sum, lit_end_label, scope.diffuse,
++                                    scope.pre);
++                specular_sum = OpPhi(vec_ids.Get(4), specular_sum, lit_end_label,
++                                     scope.specular, scope.pre);
++            }
++        };
++
++        // GammaOS lighting term masks: what a light adds also depends on values no pixel
++        // changes, its colours and the lighting tables. Scenes are full of lights that are
++        // set up and add nothing (black colours, a spotlight or distribution table that is
++        // zero all over), and of lights without any specular term. The renderer works that
++        // out for each light on the CPU, from the registers and from a scan made when a table
++        // is uploaded, and hands it over as two bits beside the light's distance skip range
++        // (vk_rasterizer.cpp, SyncLightTermMasks): bit 0, the light adds nothing at all; bit
++        // 1, its two specular terms are zero. They are tested here with branches on a
++        // uniform, the same for every pixel of a draw, so one shader serves every state of
++        // the lights and nothing more has to be compiled when a game changes them. A term
++        // left out would have added zero: the result is the unmasked one. The Fresnel light
++        // is never left out as a whole (its alpha lookup stands apart from these sums).
++        Id term_mask{};
++        const bool facts_known = light_config.adds_nothing || light_config.no_specular;
++        if (profile.light_skip && !facts_known) {
++            const Id light_num{
++                ConstS32(static_cast<s32>(lighting.lights[light_index].num.Value()))};
++            term_mask = GetShaderDataMember(i32_id, ConstS32(30), light_num, ConstS32(2));
++            if (!fresnel_light) {
++                open_skip(OpIEqual(bool_id, OpBitwiseAnd(i32_id, term_mask, ConstS32(1)),
++                                   ConstS32(0)));
++            }
++        }
++
++        // Distance attenuation lookup index, and the early skip on its zero range (the
++        // Fresnel light keeps the late branch only: its lookup needs the vectors anyway).
++        Id dist_index_clamped{};
++        if (light_config.dist_atten_enable) {
++            const Id dist_atten_scale{GetLightMember(7)};
++            const Id dist_atten_bias{GetLightMember(6)};
++            const Id index{OpFma(f32_id, dist_atten_scale, light_distance, dist_atten_bias)};
++            dist_index_clamped = OpFClamp(f32_id, index, ConstF32(0.f), ConstF32(1.f));
++            if (skip_light && !fresnel_light) {
++                // The table index exactly as lookup_lighting_lut_unsigned computes it.
++                const Id pos_floor{OpFloor(f32_id, OpFMul(f32_id, dist_index_clamped, ConstF32(256.f)))};
++                const Id index_i{OpConvertFToS(
++                    i32_id, OpFClamp(f32_id, pos_floor, ConstF32(0.f), ConstF32(255.f)))};
++                const Id light_num{
++                    ConstS32(static_cast<s32>(lighting.lights[light_index].num.Value()))};
++                const Id lo{GetShaderDataMember(i32_id, ConstS32(30), light_num, ConstS32(0))};
++                const Id hi{GetShaderDataMember(i32_id, ConstS32(30), light_num, ConstS32(1))};
++                const Id in_range{OpLogicalAnd(bool_id, OpSGreaterThanEqual(bool_id, index_i, lo),
++                                               OpSLessThan(bool_id, index_i, hi))};
++                open_skip(in_range);
++            }
++        }
++
+         light_vector = OpNormalize(vec_ids.Get(3), light_vector);
+ 
+         spot_dir = GetLightMember(5);
+@@ -455,9 +814,7 @@
+ 
+         // If enabled, compute spot light attenuation value
+         Id spot_atten{ConstF32(1.f)};
+-        if (light_config.spot_atten_enable &&
+-            LightingRegs::IsLightingSamplerSupported(
+-                lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
++        if (spot_enabled) {
+             const Id value{
+                 get_lut_value(LightingRegs::SpotlightAttenuationSampler(light_config.num),
+                               light_config.num, lighting.lut_sp.type, lighting.lut_sp.abs_input)};
+@@ -467,13 +824,9 @@
+         // If enabled, compute distance attenuation value
+         Id dist_atten{ConstF32(1.f)};
+         if (light_config.dist_atten_enable) {
+-            const Id dist_atten_scale{GetLightMember(7)};
+-            const Id dist_atten_bias{GetLightMember(6)};
+-            const Id index{OpFma(f32_id, dist_atten_scale, light_distance, dist_atten_bias)};
+-            const Id clamped_index{OpFClamp(f32_id, index, ConstF32(0.f), ConstF32(1.f))};
+             const Id sampler{ConstS32(
+                 static_cast<s32>(LightingRegs::DistanceAttenuationSampler(light_config.num)))};
+-            dist_atten = lookup_lighting_lut_unsigned(sampler, clamped_index);
++            dist_atten = lookup_lighting_lut_unsigned(sampler, dist_index_clamped);
+         }
+ 
+         if (light_config.geometric_factor_0 || light_config.geometric_factor_1) {
+@@ -484,6 +837,33 @@
+             geo_factor = OpSelect(f32_id, is_geo_factor_zero, ConstF32(0.f), dot_div_geo);
+         }
+ 
++        // Fresnel
++        // Note: only the last entry in the light slots applies the Fresnel factor
++        if (fresnel_light) {
++            // Lookup fresnel LUT value
++            Id value{get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
++                                   lighting.lut_fr.type, lighting.lut_fr.abs_input)};
++            value = OpFMul(f32_id, ConstF32(lighting.lut_fr.GetScale()), value);
++
++            // Enabled for diffuse lighting alpha component
++            if (lighting.enable_primary_alpha) {
++                diffuse_sum = OpCompositeInsert(vec_ids.Get(4), value, diffuse_sum, 3);
++            }
++
++            // Enabled for the specular lighting alpha component
++            if (lighting.enable_secondary_alpha) {
++                specular_sum = OpCompositeInsert(vec_ids.Get(4), value, specular_sum, 3);
++            }
++        }
++
++        if (skip_light) {
++            const Id atten{OpFMul(f32_id, dist_atten, spot_atten)};
++            open_skip(OpFOrdGreaterThan(bool_id, atten, ConstF32(0.f)));
++        }
++
++        // The two specular terms, built by a function so that the term mask can leave them
++        // out as a whole (their lookups and the reflection tables with them).
++        const auto build_specular = [&]() -> Id {
+         // Specular 0 component
+         Id d0_lut_value{ConstF32(1.f)};
+         if (lighting.lut_d0.enable &&
+@@ -557,26 +937,32 @@
+         if (light_config.geometric_factor_1) {
+             specular_1 = OpVectorTimesScalar(vec_ids.Get(3), specular_1, geo_factor);
+         }
+-
+-        // Fresnel
+-        // Note: only the last entry in the light slots applies the Fresnel factor
+-        if (light_index == lighting.src_num - 1 && lighting.lut_fr.enable &&
+-            LightingRegs::IsLightingSamplerSupported(lighting.config,
+-                                                     LightingRegs::LightingSampler::Fresnel)) {
+-            // Lookup fresnel LUT value
+-            Id value{get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
+-                                   lighting.lut_fr.type, lighting.lut_fr.abs_input)};
+-            value = OpFMul(f32_id, ConstF32(lighting.lut_fr.GetScale()), value);
+-
+-            // Enabled for diffuse lighting alpha component
+-            if (lighting.enable_primary_alpha) {
+-                diffuse_sum = OpCompositeInsert(vec_ids.Get(4), value, diffuse_sum, 3);
+-            }
+-
+-            // Enabled for the specular lighting alpha component
+-            if (lighting.enable_secondary_alpha) {
+-                specular_sum = OpCompositeInsert(vec_ids.Get(4), value, specular_sum, 3);
+-            }
++        return OpFAdd(vec_ids.Get(3), specular_0, specular_1);
++        };
++        Id specular_01{};
++        if (light_config.no_specular) {
++            specular_01 = ConstF32(0.f, 0.f, 0.f);
++        } else if (profile.light_skip && !facts_known) {
++            const Id pre_label{OpLabel()};
++            OpBranch(pre_label);
++            AddLabel(pre_label);
++            const Id live_label{OpLabel()};
++            const Id merge_label{OpLabel()};
++            const Id live{OpIEqual(bool_id, OpBitwiseAnd(i32_id, term_mask, ConstS32(2)),
++                                   ConstS32(0))};
++            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++            OpBranchConditional(live, live_label, merge_label);
++            AddLabel(live_label);
++            const Id built{build_specular()};
++            const Id live_end_label{OpLabel()};
++            OpBranch(live_end_label);
++            AddLabel(live_end_label);
++            OpBranch(merge_label);
++            AddLabel(merge_label);
++            specular_01 = OpPhi(vec_ids.Get(3), built, live_end_label, ConstF32(0.f, 0.f, 0.f),
++                                pre_label);
++        } else {
++            specular_01 = build_specular();
+         }
+ 
+         const bool shadow_primary_enable = lighting.shadow_primary && light_config.shadow_enable;
+@@ -599,7 +985,6 @@
+         diffuse_sum_rgb = OpVectorTimesScalar(vec_ids.Get(3), diffuse_sum_rgb, spot_atten);
+ 
+         // Compute secondary fragment color (specular lighting) function
+-        const Id specular_01{OpFAdd(vec_ids.Get(3), specular_0, specular_1)};
+         Id specular_sum_rgb{OpVectorTimesScalar(vec_ids.Get(3), specular_01, clamp_highlights)};
+         specular_sum_rgb = OpVectorTimesScalar(vec_ids.Get(3), specular_sum_rgb, dist_atten);
+         specular_sum_rgb = OpVectorTimesScalar(vec_ids.Get(3), specular_sum_rgb, spot_atten);
+@@ -612,6 +997,8 @@
+         const Id specular_sum_rgba{PadVectorF32(specular_sum_rgb, vec_ids.Get(4), 0.f)};
+         diffuse_sum = OpFAdd(vec_ids.Get(4), diffuse_sum, diffuse_sum_rgba);
+         specular_sum = OpFAdd(vec_ids.Get(4), specular_sum, specular_sum_rgba);
++
++        close_skips();
+     }
+ 
+     // Apply shadow attenuation to alpha components if enabled
+@@ -653,17 +1040,66 @@
+     };
+ 
+     if (!is_passthrough_tev_stage(stage)) {
++        writing_last_stage = index == last_working_stage;
+         color_results_1 = AppendColorModifier(stage.color_modifier1, stage.color_source1, index);
+         color_results_2 = AppendColorModifier(stage.color_modifier2, stage.color_source2, index);
+         color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
+ 
++        // GammaOS: what the stage's result is known to be before its round (see GridRound).
++        using GSource = TevStageConfig::Source;
++        using GOp = TevStageConfig::Operation;
++        const auto operand_grid = [&](GSource source, bool wants_alpha, bool one_minus) -> u8 {
++            // (stage 0 reads its third source where it names the previous stage)
++            const GSource from = (index == 0 && source == GSource::Previous)
++                                     ? (wants_alpha ? stage.alpha_source3.Value()
++                                                    : stage.color_source3.Value())
++                                     : source;
++            const u8 g = GridOfSource(from, wants_alpha);
++            return one_minus ? std::min<u8>(g, 1) : g;
++        };
++        const auto color_operand = [&](GSource source, TevStageConfig::ColorModifier modifier) {
++            using M = TevStageConfig::ColorModifier;
++            const bool from_alpha = modifier == M::SourceAlpha || modifier == M::OneMinusSourceAlpha;
++            const bool one_minus =
++                modifier == M::OneMinusSourceColor || modifier == M::OneMinusSourceRed ||
++                modifier == M::OneMinusSourceGreen || modifier == M::OneMinusSourceBlue ||
++                modifier == M::OneMinusSourceAlpha;
++            return operand_grid(source, from_alpha, one_minus);
++        };
++        const auto alpha_operand = [&](GSource source, TevStageConfig::AlphaModifier modifier) {
++            using M = TevStageConfig::AlphaModifier;
++            const bool from_alpha = modifier == M::SourceAlpha || modifier == M::OneMinusSourceAlpha;
++            const bool one_minus =
++                modifier == M::OneMinusSourceAlpha || modifier == M::OneMinusSourceRed ||
++                modifier == M::OneMinusSourceGreen || modifier == M::OneMinusSourceBlue;
++            return operand_grid(source, from_alpha, one_minus);
++        };
++        const auto combined_grid = [](GOp op, u8 a, u8 b) -> u8 {
++            switch (op) {
++            case GOp::Replace:
++                return a;
++            case GOp::Add:
++            case GOp::Subtract:
++                return (a && b) ? u8{1} : u8{0};
++            default:
++                return 0;
++            }
++        };
++        u8 color_grid = combined_grid(stage.color_op,
++                                      color_operand(stage.color_source1, stage.color_modifier1),
++                                      color_operand(stage.color_source2, stage.color_modifier2));
++        u8 alpha_grid = combined_grid(stage.alpha_op,
++                                      alpha_operand(stage.alpha_source1, stage.alpha_modifier1),
++                                      alpha_operand(stage.alpha_source2, stage.alpha_modifier2));
++
+         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
+-        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
++        Id color_output{GridRound(AppendColorCombiner(stage.color_op), 3, color_grid, false)};
+         Id alpha_output{};
+ 
+         if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
+             // result of Dot3_RGBA operation is also placed to the alpha component
+-            alpha_output = OpCompositeExtract(f32_id, color_output, 0);
++            alpha_output = HalfA(OpCompositeExtract(f32_id, color_output, 0));
++            alpha_grid = color_grid;
+         } else {
+             alpha_results_1 =
+                 AppendAlphaModifier(stage.alpha_modifier1, stage.alpha_source1, index);
+@@ -672,28 +1108,36 @@
+             alpha_results_3 =
+                 AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
+ 
+-            alpha_output = Byteround(AppendAlphaCombiner(stage.alpha_op));
++            alpha_output = GridRound(AppendAlphaCombiner(stage.alpha_op), 1, alpha_grid, true);
+         }
+ 
+-        color_output = OpVectorTimesScalar(
+-            vec_ids.Get(3), color_output, ConstF32(static_cast<float>(stage.GetColorMultiplier())));
+-        color_output = OpFClamp(vec_ids.Get(3), color_output, ConstF32(0.f, 0.f, 0.f),
+-                                ConstF32(1.f, 1.f, 1.f));
++        color_output = Half(OpVectorTimesScalar(
++            vec_ids.Get(3), color_output, ConstF32(static_cast<float>(stage.GetColorMultiplier()))));
++        color_output = Half(OpFClamp(vec_ids.Get(3), color_output, ConstF32(0.f, 0.f, 0.f),
++                                ConstF32(1.f, 1.f, 1.f)));
+         alpha_output =
+-            OpFMul(f32_id, alpha_output, ConstF32(static_cast<float>(stage.GetAlphaMultiplier())));
+-        alpha_output = OpFClamp(f32_id, alpha_output, ConstF32(0.f), ConstF32(1.f));
+-        combiner_output = OpCompositeConstruct(vec_ids.Get(4), color_output, alpha_output);
++            HalfA(OpFMul(f32_id, alpha_output, ConstF32(static_cast<float>(stage.GetAlphaMultiplier()))));
++        alpha_output = HalfA(OpFClamp(f32_id, alpha_output, ConstF32(0.f), ConstF32(1.f)));
++        combiner_output = HalfA(OpCompositeConstruct(vec_ids.Get(4), color_output, alpha_output));
++        // A x2 or x4 scale (and its clamp to 1) keeps a grid value on the grid, not the bits.
++        grid_prev_color = stage.GetColorMultiplier() == 1 ? color_grid : std::min<u8>(color_grid, 1);
++        grid_prev_alpha = stage.GetAlphaMultiplier() == 1 ? alpha_grid : std::min<u8>(alpha_grid, 1);
+     }
+ 
++    writing_last_stage = false;
+     combiner_buffer = next_combiner_buffer;
++    grid_buffer_color = grid_next_buffer_color;
++    grid_buffer_alpha = grid_next_buffer_alpha;
+     if (config.TevStageUpdatesCombinerBufferColor(index)) {
+         next_combiner_buffer =
+-            OpVectorShuffle(vec_ids.Get(4), combiner_output, next_combiner_buffer, 0, 1, 2, 7);
++            HalfA(OpVectorShuffle(vec_ids.Get(4), combiner_output, next_combiner_buffer, 0, 1, 2, 7));
++        grid_next_buffer_color = grid_prev_color;
+     }
+ 
+     if (config.TevStageUpdatesCombinerBufferAlpha(index)) {
+         next_combiner_buffer =
+-            OpVectorShuffle(vec_ids.Get(4), next_combiner_buffer, combiner_output, 0, 1, 2, 7);
++            HalfA(OpVectorShuffle(vec_ids.Get(4), next_combiner_buffer, combiner_output, 0, 1, 2, 7));
++        grid_next_buffer_alpha = grid_prev_alpha;
+     }
+ }
+ 
+@@ -737,7 +1181,15 @@
+     case CompareFunc::GreaterThanOrEqual: {
+         const Id alpha_scaled{
+             OpFMul(f32_id, OpCompositeExtract(f32_id, combiner_output, 3), ConstF32(255.f))};
+-        const Id alpha_int{OpConvertFToS(i32_id, alpha_scaled)};
++        // fs_grid 4 leaves the alpha unrounded on its way here: the test rounds it itself, to
++        // the value the stage's round would have handed it.
++        const bool unrounded = FsGridMode() >= 4 && (FsGrid4Parts() & 4u) && half_allowed &&
++                               config.framebuffer.target_8bit;
++        const Id alpha_rounded{unrounded ? OpRound(f32_id, alpha_scaled) : alpha_scaled};
++        if (unrounded) {
++            alpha_test_round = alpha_rounded.value;
++        }
++        const Id alpha_int{OpConvertFToS(i32_id, alpha_rounded)};
+         const Id alphatest_ref{GetShaderDataMember(i32_id, ConstS32(1))};
+         const Id alpha_comp_ref{compare(alpha_int, alphatest_ref)};
+         const Id kill_label{OpLabel()};
+@@ -764,6 +1216,11 @@
+ }
+ 
+ Id FragmentModule::SampleShadow() {
++    // GammaOS approximation (Profile::no_shadow): the shadow map is not rendered, so a
++    // shadow sample reads as fully lit.
++    if (profile.no_shadow) {
++        return ConstF32(1.f, 1.f, 1.f, 1.f);
++    }
+     Id texcoord0{OpLoad(vec_ids.Get(2), texcoord_id[0])};
+     const Id texcoord0_w{OpLoad(f32_id, texcoord0_w_id)};
+     if (!config.texture.shadow_texture_orthographic) {
+@@ -783,8 +1240,19 @@
+     const Id coord{OpFma(vec_ids.Get(2), OpConvertSToF(vec_ids.Get(2), px_size), texcoord0,
+                          ConstF32(-0.5f, -0.5f))};
+     const Id coord_floor{OpFloor(vec_ids.Get(2), coord)};
+-    const Id f{OpFSub(vec_ids.Get(2), coord, coord_floor)};
+-    const Id i{OpConvertFToS(ivec_ids.Get(2), coord_floor)};
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    const Id lost_each{OpLogicalOr(bvec_ids.Get(2), OpIsNan(bvec_ids.Get(2), coord),
++                                   OpIsInf(bvec_ids.Get(2), coord))};
++    const Id lost{OpAny(bool_id, lost_each)};
++    const Id lost_2{OpCompositeConstruct(bvec_ids.Get(2), lost, lost)};
++    const Id f{OpSelect(vec_ids.Get(2), lost_2, ConstF32(0.f, 0.f),
++                        OpFSub(vec_ids.Get(2), coord, coord_floor))};
++    const Id i{OpSelect(ivec_ids.Get(2), lost_2, ConstS32(-2, -2),
++                        OpConvertFToS(ivec_ids.Get(2), coord_floor))};
+ 
+     const auto sample_shadow2D = [&](Id uv) -> Id {
+         const Id true_label{OpLabel()};
+@@ -976,21 +1444,202 @@
+     // This LOD formula is the same as the LOD lower limit defined in OpenGL.
+     // f(x, y) >= max{m_u, m_v, m_w}
+     // (See OpenGL 4.6 spec, 8.14.1 - Scale Factor and Level-of-Detail)
++    // GammaOS: emits "if (cond) value = then_fn(); else value = else_value;" as a structured
++    // selection (a condition that holds for a whole primitive skips the work for real) and
++    // returns the vec2 result.
++    const auto if_vec2 = [&](Id cond, auto&& then_fn, Id else_value) -> Id {
++        const Id pre_label{OpLabel()};
++        OpBranch(pre_label);
++        AddLabel(pre_label);
++        const Id then_label{OpLabel()};
++        const Id merge_label{OpLabel()};
++        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(cond, then_label, merge_label);
++        AddLabel(then_label);
++        const Id value{then_fn()};
++        const Id then_end_label{OpLabel()};
++        OpBranch(then_end_label);
++        AddLabel(then_end_label);
++        OpBranch(merge_label);
++        AddLabel(merge_label);
++        return OpPhi(vec_ids.Get(2), value, then_end_label, else_value, pre_label);
++    };
++    // GammaOS: the same with work on both sides: "value = cond ? then_fn() : else_fn();".
++    const auto if_else_vec2 = [&](Id cond, auto&& then_fn, auto&& else_fn) -> Id {
++        const Id then_label{OpLabel()};
++        const Id else_label{OpLabel()};
++        const Id merge_label{OpLabel()};
++        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(cond, then_label, else_label);
++        AddLabel(then_label);
++        const Id then_value{then_fn()};
++        const Id then_end_label{OpLabel()};
++        OpBranch(then_end_label);
++        AddLabel(then_end_label);
++        OpBranch(merge_label);
++        AddLabel(else_label);
++        const Id else_value{else_fn()};
++        const Id else_end_label{OpLabel()};
++        OpBranch(else_end_label);
++        AddLabel(else_end_label);
++        OpBranch(merge_label);
++        AddLabel(merge_label);
++        return OpPhi(vec_ids.Get(2), then_value, then_end_label, else_value, else_end_label);
++    };
++    // GammaOS: the coordinate a 2D sample uses under the GammaOS texture sampling modes, baked
++    // into the shader (tex_snap, pica_fs_config.h): the nearest texel or sharp bilinear for
++    // orthographic draws (clip w = 1, sprites and UI) and, by mode, for 3D; otherwise
++    // texcoord_in unchanged. Each shader carries only its own mode's code (the stock modes none
++    // at all: its registers slowed Metroid's lit scene by about 4 ms a frame at 2x even with
++    // its branches not taken; testing the mode per sample cost Kirby 0.3 ms a frame at 2x), and
++    // the work sits behind the 2D test where the mode leaves 3D alone, so that the size query
++    // and derivatives (in every sample they cost Kirby 8 ms per frame at 2x) and the sharp
++    // bilinear math only run for the pixels that use them.
++    // A unit bound to an image the GPU drew or an upscaled one keeps the game's sampling
++    // (tex_snap_skip).
++    const u32 tex_snap =
++        ((config.framebuffer.tex_snap_skip.Value() >> texture_unit) & 1u) != 0
++            ? 0u
++            : config.framebuffer.tex_snap.Value();
++    // The image size, the coordinate in texels and fwidth of it, when the caller has them
++    // already (the level of detail path computes the same derivatives): shared, not redone.
++    struct SnapInputs {
++        Id size;
++        Id texel;
++        Id fw;
++    };
++    const auto snap_coord = [&](Id sampled_image, Id texcoord_in,
++                                const SnapInputs* given = nullptr) -> Id {
++        if (tex_snap == 0) {
++            return texcoord_in;
++        }
++        const Id v2{vec_ids.Get(2)};
++        const auto splat = [&](float f) { return OpCompositeConstruct(v2, ConstF32(f), ConstF32(f)); };
++        // 2D pixels, for the modes that treat 2D and 3D differently: an orthographic draw (clip
++        // w = 1) without a depth test (tex_snap_3d).
++        const auto is_ortho = [&]() -> Id {
++            if (config.framebuffer.tex_snap_3d.Value() != 0) {
++                return ConstantFalse(bool_id);
++            }
++            const Id frag_w{OpLoad(f32_id, OpAccessChain(TypePointer(spv::StorageClass::Input, f32_id),
++                                                         gl_frag_coord_id, ConstU32(3u)))};
++            return OpFOrdLessThan(bool_id, OpFAbs(f32_id, OpFSub(f32_id, frag_w, ConstF32(1.0f))),
++                                  ConstF32(1e-4f));
++        };
++        // The image's size and the coordinate in texels.
++        const auto texels = [&]() -> std::pair<Id, Id> {
++            if (given) {
++                return {given->size, given->texel};
++            }
++            const Id size{OpConvertSToF(
++                v2, OpImageQuerySizeLod(ivec_ids.Get(2), OpImage(image2d_id, sampled_image),
++                                        ConstS32(0)))};
++            return {size, OpFMul(v2, texcoord_in, size)};
++        };
++        // Nearest: the texel centre.
++        const auto nearest = [&]() -> Id {
++            const auto [size, texel] = texels();
++            return OpFDiv(v2, OpFAdd(v2, OpFloor(v2, texel), splat(0.5f)), size);
++        };
++        // Sharp bilinear: each texel its own colour, blended with the next only across a seam
++        // band of `ramp` texels, linearly (the coordinate moves to the texel centre outside
++        // it), keeping the sharpness the 3DS itself showed: there a texel was blended over all
++        // but the one 3DS pixel (framebuffer_scale output pixels) a sample covers. So a texture
++        // the game draws at about its own size (a HUD, a sprite, a wall in the distance) stays
++        // crisp at any internal resolution, 1.5x included, and one it enlarges (clouds, a sky,
++        // a gradient, a close wall) stays as smooth as on the console instead of turning into
++        // blocks. fw is the size of an output pixel in texels; the band is at least one output
++        // pixel, so every texel is drawn the same width at any scale, and at most a texel:
++        // where a texel covers one output pixel or less it is plain linear at the game's level
++        // of detail, so nothing is dropped or doubled and the result meets the stock sampler
++        // without a step. No whole-number scale is rounded, so an exact 2x stays exact (the
++        // floor(1 / fw) this replaced came out 1 wherever a 2x2 block's derivative was a hair
++        // over 0.5, plain bilinear in scattered blocks).
++        const auto sharp = [&]() -> Id {
++            const auto [size, texel] = texels();
++            const Id fw{given ? given->fw : OpFwidth(v2, texel)};
++            const Id fb_scale{GetShaderDataMember(f32_id, ConstS32(0))};
++            const Id band{OpFSub(v2, splat(1.0f), OpVectorTimesScalar(v2, fw, fb_scale))};
++            const Id ramp{OpFClamp(v2, OpFMax(v2, fw, band), splat(1e-6f), splat(1.0f))};
++            const Id seam{OpFloor(v2, OpFAdd(v2, texel, splat(0.5f)))};
++            const Id blend{OpFClamp(v2, OpFDiv(v2, OpFSub(v2, texel, seam), ramp), splat(-0.5f),
++                                    splat(0.5f))};
++            return OpFDiv(v2, OpFAdd(v2, seam, blend), size);
++        };
++        switch (tex_snap) {
++        case 1: // Nearest 2D, Linear 3D
++            return if_vec2(is_ortho(), nearest, texcoord_in);
++        case 2: // Sharp Bilinear 2D, Linear 3D
++            return if_vec2(is_ortho(), sharp, texcoord_in);
++        case 3: // Sharp Bilinear 2D and 3D
++            return sharp();
++        case 4: // Sharp Bilinear 2D, Nearest 3D
++            return if_else_vec2(is_ortho(), sharp, nearest);
++        default:
++            return texcoord_in;
++        }
++    };
++
+     const auto sample_lod = [&](Id tex_id) {
+         const Id sampled_image{OpLoad(TypeSampledImage(image2d_id), tex_id)};
++        // GammaOS: the rasterizer sets the bias to 1e30 when the level of detail cannot change
++        // the sample (one mip level, same min and mag filter): sample level 0 directly and skip
++        // the size query, the derivatives and the log2.
++        // The texture sampling modes move the coordinate that is sampled (snap_coord); the level
++        // of detail still comes from the game's own coordinate, as PICA computes it and as the
++        // GLSL and ubershader generators do. On the level of detail path the sampling mode
++        // reuses its size query and derivatives: they were most of its cost (with every pixel
++        // sharpened, 1.3 ms of 1.5 ms a frame in Ridge Racer 3D at 1.5x).
++        const Id v2{vec_ids.Get(2)};
++        const Id bias_value{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(texture_unit))};
++        if (FsTestMask() & 2u) {
++            return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image,
++                                            snap_coord(sampled_image, texcoord),
++                                            spv::ImageOperandsMask::Lod, ConstF32(0.f));
++        }
++        // GammaOS: above 1x the GPU picks the level from its own derivatives, with the game's
++        // bias (TextureConfig::SetGpuLevel). Only the 1x draws and the sampling modes still go
++        // through the level worked out here.
++        if (tex_snap == 0 && config.texture.gpu_level.Value() != 0) {
++            return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image, texcoord,
++                                            spv::ImageOperandsMask::Bias, bias_value);
++        }
++        const Id lod_irrelevant{OpFOrdGreaterThan(bool_id, bias_value, ConstF32(1e29f))};
++        const Id fast_label{OpLabel()};
++        const Id slow_label{OpLabel()};
++        const Id merge_label{OpLabel()};
++        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(lod_irrelevant, fast_label, slow_label);
++        AddLabel(fast_label);
++        const Id fast_coord{snap_coord(sampled_image, texcoord)};
++        const Id fast_sample{OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, fast_coord,
++                                                      spv::ImageOperandsMask::Lod,
++                                                      ConstF32(0.f))};
++        const Id fast_end_label{OpLabel()};
++        OpBranch(fast_end_label);
++        AddLabel(fast_end_label);
++        OpBranch(merge_label);
++        AddLabel(slow_label);
+         const Id tex_image{OpImage(image2d_id, sampled_image)};
+-        const Id tex_size{OpImageQuerySizeLod(ivec_ids.Get(2), tex_image, ConstS32(0))};
+-        const Id coord{OpFMul(vec_ids.Get(2), texcoord, OpConvertSToF(vec_ids.Get(2), tex_size))};
+-        const Id abs_dfdx_coord{OpFAbs(vec_ids.Get(2), OpDPdx(vec_ids.Get(2), coord))};
+-        const Id abs_dfdy_coord{OpFAbs(vec_ids.Get(2), OpDPdy(vec_ids.Get(2), coord))};
+-        const Id d{OpFMax(vec_ids.Get(2), abs_dfdx_coord, abs_dfdy_coord)};
++        const Id tex_size{OpConvertSToF(v2, OpImageQuerySizeLod(ivec_ids.Get(2), tex_image, ConstS32(0)))};
++        const Id coord{OpFMul(v2, texcoord, tex_size)};
++        const Id abs_dfdx_coord{OpFAbs(v2, OpDPdx(v2, coord))};
++        const Id abs_dfdy_coord{OpFAbs(v2, OpDPdy(v2, coord))};
++        const Id d{OpFMax(v2, abs_dfdx_coord, abs_dfdy_coord)};
+         const Id dx_dy_max{
+             OpFMax(f32_id, OpCompositeExtract(f32_id, d, 0), OpCompositeExtract(f32_id, d, 1))};
+         const Id lod{OpLog2(f32_id, dx_dy_max)};
+-        const Id lod_bias{GetShaderDataMember(f32_id, ConstS32(27), ConstU32(texture_unit))};
+-        const Id biased_lod{OpFAdd(f32_id, lod, lod_bias)};
+-        return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, texcoord,
+-                                        spv::ImageOperandsMask::Lod, biased_lod);
++        const Id biased_lod{OpFAdd(f32_id, lod, bias_value)};
++        const SnapInputs shared{tex_size, coord, OpFAdd(v2, abs_dfdx_coord, abs_dfdy_coord)};
++        const Id slow_coord{snap_coord(sampled_image, texcoord, &shared)};
++        const Id slow_sample{OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, slow_coord,
++                                                      spv::ImageOperandsMask::Lod, biased_lod)};
++        const Id slow_end_label{OpLabel()};
++        OpBranch(slow_end_label);
++        AddLabel(slow_end_label);
++        OpBranch(merge_label);
++        AddLabel(merge_label);
++        return OpPhi(vec_ids.Get(4), fast_sample, fast_end_label, slow_sample, slow_end_label);
+     };
+ 
+     const auto sample_3d = [&](Id tex_id, bool projection) {
+@@ -999,8 +1648,15 @@
+         const Id texcoord0_w{OpLoad(f32_id, texcoord0_w_id)};
+         const Id coord{OpCompositeConstruct(vec_ids.Get(3), OpCompositeExtract(f32_id, texcoord, 0),
+                                             OpCompositeExtract(f32_id, texcoord, 1), texcoord0_w)};
+-        if (projection) {
++        if (projection && tex_snap == 0) {
+             return OpImageSampleProjImplicitLod(vec_ids.Get(4), sampled_image, coord);
++        } else if (projection) {
++            // Divided here (as textureProj does) so the GammaOS sampling modes apply to
++            // projected 2D textures too (games composite offscreen renders this way).
++            const Id w2{OpCompositeConstruct(vec_ids.Get(2), texcoord0_w, texcoord0_w)};
++            const Id projected{OpFDiv(vec_ids.Get(2), texcoord, w2)};
++            return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image,
++                                            snap_coord(sampled_image, projected));
+         } else {
+             return OpImageSampleImplicitLod(vec_ids.Get(4), sampled_image, coord);
+         }
+@@ -1149,15 +1805,103 @@
+     return final_color;
+ }
+ 
++
++u8 FragmentModule::GridOfSource(TevStageConfig::Source source, bool alpha) const {
++    using Source = TevStageConfig::Source;
++    switch (source) {
++    case Source::PrimaryColor:
++        return 2; // rounded where main begins
++    case Source::Constant:
++        return 1; // a byte over 255, as the uniform was computed
++    case Source::PreviousBuffer:
++        return alpha ? grid_buffer_alpha : grid_buffer_color;
++    case Source::Previous:
++        return alpha ? grid_prev_alpha : grid_prev_color;
++    case Source::Texture0:
++    case Source::Texture1:
++    case Source::Texture2: {
++        // Level 3 (changes the last bit of some pixels): a sample of an 8-bit texture is taken
++        // as a grid value. That is exact for a nearest sample; a filtered one lies between two
++        // grid values, as it does before this stage's round on the console's own filter output.
++        if (FsGridMode() < 3 || FsGridMode() >= 4) {
++            return 0;
++        }
++        using TextureType = TexturingRegs::TextureConfig::TextureType;
++        if (source == Source::Texture0) {
++            const auto type = config.texture.texture0_type.Value();
++            if (type != TextureType::Texture2D && type != TextureType::TextureCube &&
++                type != TextureType::Projection2D) {
++                return 0;
++            }
++        }
++        return 1;
++    }
++    default:
++        return 0; // the procedural texture, lighting
++    }
++}
++
++Id FragmentModule::GridRound(Id value, u32 size, u8& grid, bool alpha) {
++    const unsigned mode = FsGridMode() >= 4 ? 1 : FsGridMode();
++    const bool truncating_test =
++        config.framebuffer.alpha_test_func != FramebufferRegs::CompareFunc::Always;
++    if (FsGridMode() >= 4 && (FsGrid4Parts() & 2u) && half_allowed &&
++        config.framebuffer.target_8bit && (writing_last_stage || FsGridMode() >= 5) &&
++        !(alpha && truncating_test && !(FsGrid4Parts() & 4u))) {
++        // Only the framebuffer reads this value (see fs_grid 4).
++        return value;
++    }
++    const bool skip = (grid == 2 && mode >= 1) ||
++                      (grid == 1 && mode >= 2 && !(alpha && truncating_test));
++    if (skip) {
++        return value;
++    }
++    grid = 2;
++    return Byteround(value, size);
++}
++
++Id FragmentModule::Half(Id id) {
++    if (half_allowed && FsHalf() >= 1) {
++        Decorate(id, spv::Decoration::RelaxedPrecision);
++    }
++    return id;
++}
++
++Id FragmentModule::HalfA(Id id) {
++    if (half_allowed && FsHalf() >= 2) {
++        Decorate(id, spv::Decoration::RelaxedPrecision);
++    }
++    return id;
++}
++
+ Id FragmentModule::Byteround(Id variable_id, u32 size) {
++    // Three components are a colour; one or four carry alpha.
++    const auto H = [&](Id id) { return size == 3 ? Half(id) : HalfA(id); };
++    if (FsTestMask() & 1u) return variable_id;
++    if (FsTestMask() & 4u) {
++        // Round as floor(x * 255 + 0.5): the same value except on an exact tie, which the
++        // rounding instruction leaves to the implementation anyway.
++        if (size > 1) {
++            const Id scaled{H(OpVectorTimesScalar(vec_ids.Get(size), variable_id, ConstF32(255.f)))};
++            const Id half{ConstF32(0.5f)};
++            const Id halves{size == 3 ? ConstantComposite(vec_ids.Get(3), half, half, half)
++                            : size == 4 ? ConstantComposite(vec_ids.Get(4), half, half, half, half)
++                                        : ConstantComposite(vec_ids.Get(2), half, half)};
++            const Id floored{H(OpFloor(vec_ids.Get(size), H(OpFAdd(vec_ids.Get(size), scaled, halves))))};
++            return H(OpVectorTimesScalar(vec_ids.Get(size), floored, ConstF32(1.f / 255.f)));
++        }
++        const Id floored{H(OpFloor(f32_id, H(OpFAdd(f32_id, H(OpFMul(f32_id, variable_id, ConstF32(255.f))),
++                                                ConstF32(0.5f)))))};
++        return H(OpFMul(f32_id, floored, ConstF32(1.f / 255.f)));
++    }
+     if (size > 1) {
+         const Id scaled_vec_id{
+-            OpVectorTimesScalar(vec_ids.Get(size), variable_id, ConstF32(255.f))};
+-        const Id rounded_id{OpRound(vec_ids.Get(size), scaled_vec_id)};
+-        return OpVectorTimesScalar(vec_ids.Get(size), rounded_id, ConstF32(1.f / 255.f));
++            H(OpVectorTimesScalar(vec_ids.Get(size), variable_id, ConstF32(255.f)))};
++        const Id rounded_id{H(OpRound(vec_ids.Get(size), scaled_vec_id))};
++        return H(OpVectorTimesScalar(vec_ids.Get(size), rounded_id, ConstF32(1.f / 255.f)));
+     } else {
+-        const Id rounded_id{OpRound(f32_id, OpFMul(f32_id, variable_id, ConstF32(255.f)))};
+-        return OpFMul(f32_id, rounded_id, ConstF32(1.f / 255.f));
++        const Id rounded_id{H(OpRound(f32_id, H(OpFMul(f32_id, variable_id, ConstF32(255.f)))))};
++        return H(OpFMul(f32_id, rounded_id, ConstF32(1.f / 255.f)));
+     }
+ }
+ 
+@@ -1280,6 +2024,18 @@
+ }
+ 
+ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
++    // GammaOS experiment (persist.gammaos.azahar_nano.lut_const_test=1, picture WRONG): no
++    // texel buffer fetch, to measure the share of the lighting LUT fetches in the GPU time.
++    static const bool lut_const_test = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.lut_const_test", v);
++        return v[0] == '1';
++    }();
++    if (lut_const_test) {
++        const Id fake{OpConvertSToF(f32_id, OpIAdd(i32_id, lut_index, index))};
++        return OpFma(f32_id, fake, delta, ConstF32(0.5f));
++    }
++
+     // Only load the texture buffer lut once
+     if (!Sirit::ValidId(texture_buffer_lut_lf)) {
+         texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+@@ -1295,6 +2051,13 @@
+     return OpFma(f32_id, entry_g, delta, entry_r);
+ }
+ 
++Id FragmentModule::SampleTexUnit(u32 unit) {
++    if (tex_sample[unit].value != 0) {
++        return tex_sample[unit];
++    }
++    return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[unit]);
++}
++
+ Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
+     using Source = TevStageConfig::Source;
+     switch (source) {
+@@ -1305,13 +2068,13 @@
+     case Source::SecondaryFragmentColor:
+         return secondary_fragment_color;
+     case Source::Texture0:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[0]);
++        return SampleTexUnit(0);
+     case Source::Texture1:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[1]);
++        return SampleTexUnit(1);
+     case Source::Texture2:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[2]);
++        return SampleTexUnit(2);
+     case Source::Texture3:
+-        return OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[3]);
++        return SampleTexUnit(3);
+     case Source::PreviousBuffer:
+         return combiner_buffer;
+     case Source::Constant:
+@@ -1334,30 +2097,30 @@
+     const Id one_vec{ConstF32(1.f, 1.f, 1.f)};
+ 
+     const auto shuffle = [&](s32 r, s32 g, s32 b) -> Id {
+-        return OpVectorShuffle(vec_ids.Get(3), source_color, source_color, r, g, b);
++        return Half(OpVectorShuffle(vec_ids.Get(3), source_color, source_color, r, g, b));
+     };
+ 
+     switch (modifier) {
+     case ColorModifier::SourceColor:
+         return shuffle(0, 1, 2);
+     case ColorModifier::OneMinusSourceColor:
+-        return OpFSub(vec_ids.Get(3), one_vec, shuffle(0, 1, 2));
++        return Half(OpFSub(vec_ids.Get(3), one_vec, shuffle(0, 1, 2)));
+     case ColorModifier::SourceRed:
+         return shuffle(0, 0, 0);
+     case ColorModifier::OneMinusSourceRed:
+-        return OpFSub(vec_ids.Get(3), one_vec, shuffle(0, 0, 0));
++        return Half(OpFSub(vec_ids.Get(3), one_vec, shuffle(0, 0, 0)));
+     case ColorModifier::SourceGreen:
+         return shuffle(1, 1, 1);
+     case ColorModifier::OneMinusSourceGreen:
+-        return OpFSub(vec_ids.Get(3), one_vec, shuffle(1, 1, 1));
++        return Half(OpFSub(vec_ids.Get(3), one_vec, shuffle(1, 1, 1)));
+     case ColorModifier::SourceBlue:
+         return shuffle(2, 2, 2);
+     case ColorModifier::OneMinusSourceBlue:
+-        return OpFSub(vec_ids.Get(3), one_vec, shuffle(2, 2, 2));
++        return Half(OpFSub(vec_ids.Get(3), one_vec, shuffle(2, 2, 2)));
+     case ColorModifier::SourceAlpha:
+         return shuffle(3, 3, 3);
+     case ColorModifier::OneMinusSourceAlpha:
+-        return OpFSub(vec_ids.Get(3), one_vec, shuffle(3, 3, 3));
++        return Half(OpFSub(vec_ids.Get(3), one_vec, shuffle(3, 3, 3)));
+     default:
+         LOG_CRITICAL(Render, "Unknown color modifier op {}", modifier);
+         return one_vec;
+@@ -1373,25 +2136,25 @@
+     const Id source_alpha{GetSource(force_source3 ? stage.alpha_source3.Value() : source, index)};
+     const Id one_f32{ConstF32(1.f)};
+ 
+-    const auto component = [&](s32 c) -> Id { return OpCompositeExtract(f32_id, source_alpha, c); };
++    const auto component = [&](s32 c) -> Id { return HalfA(OpCompositeExtract(f32_id, source_alpha, c)); };
+ 
+     switch (modifier) {
+     case AlphaModifier::SourceAlpha:
+         return component(3);
+     case AlphaModifier::OneMinusSourceAlpha:
+-        return OpFSub(f32_id, one_f32, component(3));
++        return HalfA(OpFSub(f32_id, one_f32, component(3)));
+     case AlphaModifier::SourceRed:
+         return component(0);
+     case AlphaModifier::OneMinusSourceRed:
+-        return OpFSub(f32_id, one_f32, component(0));
++        return HalfA(OpFSub(f32_id, one_f32, component(0)));
+     case AlphaModifier::SourceGreen:
+         return component(1);
+     case AlphaModifier::OneMinusSourceGreen:
+-        return OpFSub(f32_id, one_f32, component(1));
++        return HalfA(OpFSub(f32_id, one_f32, component(1)));
+     case AlphaModifier::SourceBlue:
+         return component(2);
+     case AlphaModifier::OneMinusSourceBlue:
+-        return OpFSub(f32_id, one_f32, component(2));
++        return HalfA(OpFSub(f32_id, one_f32, component(2)));
+     default:
+         LOG_CRITICAL(Render, "Unknown alpha modifier op {}", modifier);
+         return one_f32;
+@@ -1410,35 +2173,35 @@
+         color = color_results_1;
+         break;
+     case Operation::Modulate:
+-        color = OpFMul(vec_ids.Get(3), color_results_1, color_results_2);
++        color = Half(OpFMul(vec_ids.Get(3), color_results_1, color_results_2));
+         break;
+     case Operation::Add:
+-        color = OpFAdd(vec_ids.Get(3), color_results_1, color_results_2);
++        color = Half(OpFAdd(vec_ids.Get(3), color_results_1, color_results_2));
+         break;
+     case Operation::AddSigned:
+-        color = OpFSub(vec_ids.Get(3), OpFAdd(vec_ids.Get(3), color_results_1, color_results_2),
+-                       half_vec);
++        color = Half(OpFSub(vec_ids.Get(3), Half(OpFAdd(vec_ids.Get(3), color_results_1, color_results_2)),
++                       half_vec));
+         break;
+     case Operation::Lerp:
+-        color = OpFMix(vec_ids.Get(3), color_results_2, color_results_1, color_results_3);
++        color = Half(OpFMix(vec_ids.Get(3), color_results_2, color_results_1, color_results_3));
+         break;
+     case Operation::Subtract:
+-        color = OpFSub(vec_ids.Get(3), color_results_1, color_results_2);
++        color = Half(OpFSub(vec_ids.Get(3), color_results_1, color_results_2));
+         break;
+     case Operation::MultiplyThenAdd:
+-        color = OpFma(vec_ids.Get(3), color_results_1, color_results_2, color_results_3);
++        color = Half(OpFma(vec_ids.Get(3), color_results_1, color_results_2, color_results_3));
+         break;
+     case Operation::AddThenMultiply:
+-        color = OpFMin(vec_ids.Get(3), OpFAdd(vec_ids.Get(3), color_results_1, color_results_2),
+-                       one_vec);
+-        color = OpFMul(vec_ids.Get(3), color, color_results_3);
++        color = Half(OpFMin(vec_ids.Get(3), Half(OpFAdd(vec_ids.Get(3), color_results_1, color_results_2)),
++                       one_vec));
++        color = Half(OpFMul(vec_ids.Get(3), color, color_results_3));
+         break;
+     case Operation::Dot3_RGB:
+     case Operation::Dot3_RGBA:
+-        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, half_vec),
+-                      OpFSub(vec_ids.Get(3), color_results_2, half_vec));
+-        color = OpFMul(f32_id, color, ConstF32(4.f));
+-        color = OpCompositeConstruct(vec_ids.Get(3), color, color, color);
++        color = Half(OpDot(f32_id, Half(OpFSub(vec_ids.Get(3), color_results_1, half_vec)),
++                      Half(OpFSub(vec_ids.Get(3), color_results_2, half_vec))));
++        color = Half(OpFMul(f32_id, color, ConstF32(4.f)));
++        color = Half(OpCompositeConstruct(vec_ids.Get(3), color, color, color));
+         break;
+     default:
+         color = zero_vec;
+@@ -1447,7 +2210,7 @@
+     }
+ 
+     // Clamp result to 0.0, 1.0
+-    return OpFClamp(vec_ids.Get(3), color, zero_vec, one_vec);
++    return Half(OpFClamp(vec_ids.Get(3), color, zero_vec, one_vec));
+ }
+ 
+ Id FragmentModule::AppendAlphaCombiner(TevStageConfig::Operation operation) {
+@@ -1459,26 +2222,26 @@
+         color = alpha_results_1;
+         break;
+     case Operation::Modulate:
+-        color = OpFMul(f32_id, alpha_results_1, alpha_results_2);
++        color = HalfA(OpFMul(f32_id, alpha_results_1, alpha_results_2));
+         break;
+     case Operation::Add:
+-        color = OpFAdd(f32_id, alpha_results_1, alpha_results_2);
++        color = HalfA(OpFAdd(f32_id, alpha_results_1, alpha_results_2));
+         break;
+     case Operation::AddSigned:
+-        color = OpFSub(f32_id, OpFAdd(f32_id, alpha_results_1, alpha_results_2), ConstF32(0.5f));
++        color = HalfA(OpFSub(f32_id, HalfA(OpFAdd(f32_id, alpha_results_1, alpha_results_2)), ConstF32(0.5f)));
+         break;
+     case Operation::Lerp:
+-        color = OpFMix(f32_id, alpha_results_2, alpha_results_1, alpha_results_3);
++        color = HalfA(OpFMix(f32_id, alpha_results_2, alpha_results_1, alpha_results_3));
+         break;
+     case Operation::Subtract:
+-        color = OpFSub(f32_id, alpha_results_1, alpha_results_2);
++        color = HalfA(OpFSub(f32_id, alpha_results_1, alpha_results_2));
+         break;
+     case Operation::MultiplyThenAdd:
+-        color = OpFma(f32_id, alpha_results_1, alpha_results_2, alpha_results_3);
++        color = HalfA(OpFma(f32_id, alpha_results_1, alpha_results_2, alpha_results_3));
+         break;
+     case Operation::AddThenMultiply:
+-        color = OpFMin(f32_id, OpFAdd(f32_id, alpha_results_1, alpha_results_2), ConstF32(1.f));
+-        color = OpFMul(f32_id, color, alpha_results_3);
++        color = HalfA(OpFMin(f32_id, HalfA(OpFAdd(f32_id, alpha_results_1, alpha_results_2)), ConstF32(1.f)));
++        color = HalfA(OpFMul(f32_id, color, alpha_results_3));
+         break;
+     default:
+         color = ConstF32(0.f);
+@@ -1486,7 +2249,7 @@
+         break;
+     }
+ 
+-    return OpFClamp(f32_id, color, ConstF32(0.f), ConstF32(1.f));
++    return HalfA(OpFClamp(f32_id, color, ConstF32(0.f), ConstF32(1.f)));
+ }
+ 
+ void FragmentModule::DefineArithmeticTypes() {
+@@ -1519,16 +2282,25 @@
+     const Id main_func{OpFunction(TypeVoid(), spv::FunctionControlMask::MaskNone, main_type)};
+ 
+     boost::container::small_vector<Id, 11> interface_ids{
+-        primary_color_id, texcoord_id[0], texcoord_id[1], texcoord_id[2],   texcoord0_w_id,
+-        normquat_id,      view_id,        color_id,       gl_frag_coord_id, gl_frag_depth_id,
++        primary_color_id, texcoord_id[0], texcoord_id[1], texcoord_id[2], texcoord0_w_id,
++        normquat_id,      view_id,        color_id,       gl_frag_coord_id,
+     };
++    // With the depth coming from the vertex stage the shader has no FragDepth
++    // output at all: a declared but unwritten FragDepth is undefined depth.
++    if (!config.framebuffer.vertex_depth) {
++        interface_ids.push_back(gl_frag_depth_id);
++    }
+     if (use_fragment_shader_barycentric) {
+         interface_ids.push_back(gl_bary_coord_id);
+     }
+ 
+     AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
+     AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
+-    AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    if (!config.framebuffer.vertex_depth) {
++        AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    } else if (EarlyTestsSwitch()) {
++        AddExecutionMode(main_func, spv::ExecutionMode::EarlyFragmentTests);
++    }
+ }
+ 
+ void FragmentModule::DefineUniformStructs() {
+@@ -1540,23 +2312,27 @@
+     const Id lighting_lut_array_id{TypeArray(ivec_ids.Get(4), ConstU32(NUM_LIGHTING_SAMPLERS / 4))};
+     const Id const_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_TEV_STAGES))};
+     const Id border_color_array_id{TypeArray(vec_ids.Get(4), ConstU32(NUM_NON_PROC_TEX_UNITS))};
++    const Id light_dist_skip_array_id{TypeArray(ivec_ids.Get(4), ConstU32(NUM_LIGHTS))};
+ 
+     const Id shader_data_struct_id{
+-        TypeStruct(i32_id, i32_id, f32_id, f32_id, f32_id, f32_id, i32_id, i32_id, i32_id, i32_id,
++        TypeStruct(f32_id, i32_id, f32_id, f32_id, f32_id, f32_id, i32_id, i32_id, i32_id, i32_id,
+                    i32_id, i32_id, i32_id, i32_id, i32_id, i32_id, f32_id, i32_id,
+                    lighting_lut_array_id, vec_ids.Get(3), vec_ids.Get(2), vec_ids.Get(2),
+                    vec_ids.Get(2), vec_ids.Get(3), light_src_array_id, const_color_array_id,
+-                   vec_ids.Get(4), vec_ids.Get(3), border_color_array_id, vec_ids.Get(4))};
++                   vec_ids.Get(4), vec_ids.Get(4), border_color_array_id, vec_ids.Get(4),
++                   light_dist_skip_array_id)};
+ 
+     constexpr std::array light_src_offsets{0u, 16u, 32u, 48u, 64u, 80u, 92u, 96u};
+     constexpr std::array shader_data_offsets{
+         0u,  4u,  8u,  12u, 16u,  20u,  24u,  28u,  32u,  36u,  40u,   44u,   48u,   52u,   56u,
+-        60u, 64u, 68u, 80u, 176u, 192u, 200u, 208u, 224u, 240u, 1136u, 1232u, 1248u, 1264u, 1312u};
++        60u, 64u, 68u, 80u, 176u, 192u, 200u, 208u, 224u, 240u, 1136u, 1232u, 1248u, 1264u, 1312u,
++        1600u};
+ 
+     Decorate(lighting_lut_array_id, spv::Decoration::ArrayStride, 16u);
+     Decorate(light_src_array_id, spv::Decoration::ArrayStride, 112u);
+     Decorate(const_color_array_id, spv::Decoration::ArrayStride, 16u);
+     Decorate(border_color_array_id, spv::Decoration::ArrayStride, 16u);
++    Decorate(light_dist_skip_array_id, spv::Decoration::ArrayStride, 16u);
+     for (u32 i = 0; i < static_cast<u32>(light_src_offsets.size()); i++) {
+         MemberDecorate(light_src_struct_id, i, spv::Decoration::Offset, light_src_offsets[i]);
+     }
+@@ -1613,19 +2389,293 @@
+ 
+     // Define built-ins
+     gl_frag_coord_id = DefineVar(vec_ids.Get(4), spv::StorageClass::Input);
+-    gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
+     Decorate(gl_frag_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragCoord);
+-    Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
++    if (!config.framebuffer.vertex_depth) {
++        gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
++        Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
++    }
+     if (use_fragment_shader_barycentric) {
+         gl_bary_coord_id = DefineVar(vec_ids.Get(3), spv::StorageClass::Input);
+         Decorate(gl_bary_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::BaryCoordKHR);
+     }
+ }
+ 
++namespace {
++
++// GammaOS: medium precision for the generated fragment shader (Profile::fs_mediump). Marks
++// every 32-bit float result in the function bodies RelaxedPrecision, which lets the driver run
++// that math in fp16 (about twice the ALU rate on Adreno 6xx), except the values that need full
++// precision: everything that flows into a texture coordinate or LOD (a texel would be off on
++// large textures), into a float to integer conversion (lookup table indices) and into a
++// built-in output (depth). Those are found by walking the data flow backwards from the sinks,
++// through loads and stores of function variables. Operand words are taken as ids whenever
++// they name a defined id, so a literal that happens to match an id only keeps more math at
++// full precision: the pass can err towards accuracy, never against it.
++void RelaxFloatPrecision(std::vector<u32>& code, u32 rounded_alpha) {
++    constexpr u32 OpExtInst = 12, OpTypeFloat = 22, OpTypeVector = 23, OpVariable = 59,
++                  OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpInBoundsAccessChain = 66,
++                  OpDecorate = 71, OpFunction = 54, OpConvertFToU = 109, OpConvertFToS = 110,
++                  OpImageSampleImplicitLod = 87, OpImageQueryLod = 105, OpImageQuerySize = 104,
++                  OpImageQuerySizeLod = 103, OpImageFetch = 95, OpImageGather = 96,
++                  OpImageDrefGather = 97, OpImageRead = 98, OpImageWrite = 99,
++                  OpSampledImage = 86, OpImage = 100;
++    constexpr u32 DecorationRelaxedPrecision = 0, DecorationBuiltIn = 11;
++    constexpr u32 StorageClassOutput = 3, StorageClassFunction = 7;
++    if (code.size() < 5) {
++        return;
++    }
++    const u32 bound = code[3];
++    struct Inst {
++        u32 at;
++        u32 op;
++        u32 count;
++    };
++    std::vector<Inst> insts;
++    for (u32 at = 5; at < code.size();) {
++        const u32 count = code[at] >> 16;
++        if (count == 0 || at + count > code.size()) {
++            return; // malformed: leave the shader alone
++        }
++        insts.push_back({at, code[at] & 0xffffu, count});
++        at += count;
++    }
++    // Instructions with a result type and a result id (word 1, word 2).
++    const auto has_result = [](u32 op) {
++        switch (op) {
++        case OpFunction: case OpVariable: case OpLoad: case OpAccessChain:
++        case OpInBoundsAccessChain: case OpExtInst: case OpSampledImage: case OpImage:
++            return true;
++        default:
++            // Arithmetic, conversions, composites, image ops, phi, select, comparisons...
++            return (op >= 79 && op <= 81) || (op >= 86 && op <= 105 && op != OpImageWrite) ||
++                   (op >= 109 && op <= 202) || (op >= 207 && op <= 215) || op == 245 || op == 61;
++        }
++    };
++    std::vector<s32> def(bound, -1);  // id -> instruction index
++    std::vector<u8> is_float_type(bound, 0);
++    std::vector<u8> type_width(bound, 1); // components of a vector type (1 for anything else)
++    std::vector<u32> var_class(bound, ~0u);
++    std::vector<u8> builtin(bound, 0);
++    u32 first_type_at = 0;
++    u32 first_function = static_cast<u32>(insts.size());
++    for (u32 i = 0; i < insts.size(); i++) {
++        const Inst& in = insts[i];
++        const u32* w = &code[in.at];
++        if (in.op == OpTypeFloat && in.count >= 3 && w[2] == 32) {
++            is_float_type[w[1]] = 1;
++        } else if (in.op == OpTypeVector && in.count >= 3 && w[2] < bound && is_float_type[w[2]]) {
++            is_float_type[w[1]] = 1;
++        }
++        if (in.op == OpTypeVector && in.count >= 4 && w[1] < bound) {
++            type_width[w[1]] = static_cast<u8>(w[3]);
++        }
++        if (!first_type_at && in.op >= 19 && in.op <= 39) {
++            first_type_at = in.at;
++        }
++        if (in.op == OpDecorate && in.count >= 3 && w[2] == DecorationBuiltIn && w[1] < bound) {
++            builtin[w[1]] = 1;
++        }
++        if (in.op == OpFunction && first_function == insts.size()) {
++            first_function = i;
++        }
++        if (in.op == OpVariable && in.count >= 4 && w[2] < bound) {
++            var_class[w[2]] = w[3];
++        }
++        if (has_result(in.op) && in.count >= 3 && w[2] < bound) {
++            def[w[2]] = static_cast<s32>(i);
++        }
++    }
++    if (!first_type_at) {
++        return;
++    }
++    // Root variable behind a pointer (through access chains).
++    const auto root_var = [&](u32 ptr) {
++        for (int guard = 0; guard < 16 && ptr < bound && def[ptr] >= 0; guard++) {
++            const Inst& in = insts[def[ptr]];
++            if (in.op == OpAccessChain || in.op == OpInBoundsAccessChain) {
++                ptr = code[in.at + 3];
++            } else {
++                break;
++            }
++        }
++        return ptr;
++    };
++    // Values stored to each function variable.
++    std::vector<std::vector<u32>> stored(bound);
++    std::vector<u8> high(bound, 0);
++    std::vector<u32> work;
++    const auto mark = [&](u32 id) {
++        if (id < bound && def[id] >= 0 && !high[id]) {
++            high[id] = 1;
++            work.push_back(id);
++        }
++    };
++    for (u32 i = first_function; i < insts.size(); i++) {
++        const Inst& in = insts[i];
++        const u32* w = &code[in.at];
++        if (in.op == OpStore && in.count >= 3) {
++            const u32 var = root_var(w[1]);
++            if (var < bound) {
++                stored[var].push_back(w[2]);
++                // A built-in output (depth) keeps full precision.
++                if (var_class[var] == StorageClassOutput && builtin[var]) {
++                    mark(w[2]);
++                }
++            }
++        } else if (in.op == OpConvertFToU || in.op == OpConvertFToS) {
++            if (rounded_alpha != 0 && w[3] == rounded_alpha && w[3] < bound) {
++                // The alpha test's alpha, rounded to the nearest 1/255 step before it is
++                // compared: the rounded value is kept at full precision, what feeds it is not.
++                // The combiner stages hand it multiples of 1/255 (each stage rounds), which a
++                // half float holds to well within half a step (at most 0.06 of a step at 255),
++                // so the round lands on the same step (the colour path is reduced the same
++                // way; sys.gammaos.azahar_nano.fs_alpha_half=0 keeps the alpha at full precision).
++                high[w[3]] = 1;
++            } else {
++                mark(w[3]);
++            }
++        } else if ((in.op >= OpImageSampleImplicitLod && in.op <= OpImageQueryLod) &&
++                   in.op != OpImage && in.op != OpImageQuerySize && in.op != OpSampledImage) {
++            // Coordinates, LOD, gradients and offsets: every operand after the image.
++            for (u32 k = 4; k < in.count; k++) {
++                mark(w[k]);
++            }
++        } else if (in.op == OpAccessChain || in.op == OpInBoundsAccessChain) {
++            for (u32 k = 4; k < in.count; k++) {
++                mark(w[k]);
++            }
++        }
++    }
++    // One component of a value: followed into the part of a construct or a shuffle it comes
++    // from, so that the alpha the test reads keeps full precision without the colour beside
++    // it in the same vector (the colour path of an alpha tested draw was all full precision).
++    constexpr u32 OpCompositeConstruct = 80, OpCompositeExtract = 81, OpVectorShuffle = 79;
++    const auto width_of = [&](u32 id) -> u32 {
++        if (id >= bound || def[id] < 0) {
++            return 1;
++        }
++        const u32 type = code[insts[def[id]].at + 1];
++        return type < bound ? type_width[type] : 1u;
++    };
++    const auto mark_component = [&](auto& self, u32 id, u32 comp, int depth) -> void {
++        if (id >= bound || def[id] < 0 || depth > 8) {
++            mark(id);
++            return;
++        }
++        const Inst& in = insts[def[id]];
++        const u32* w = &code[in.at];
++        if (in.op == OpCompositeConstruct) {
++            u32 first = 0;
++            for (u32 k = 3; k < in.count; k++) {
++                const u32 n = width_of(w[k]);
++                if (comp < first + n) {
++                    if (n == 1) {
++                        mark(w[k]);
++                    } else {
++                        self(self, w[k], comp - first, depth + 1);
++                    }
++                    return;
++                }
++                first += n;
++            }
++            mark(id);
++        } else if (in.op == OpVectorShuffle && in.count >= 5 && 5 + comp < in.count) {
++            const u32 pick = w[5 + comp];
++            const u32 n1 = width_of(w[3]);
++            if (pick == 0xFFFFFFFFu) {
++                return; // an undefined component: nothing behind it
++            }
++            if (pick < n1) {
++                self(self, w[3], pick, depth + 1);
++            } else {
++                self(self, w[4], pick - n1, depth + 1);
++            }
++        } else {
++            mark(id);
++        }
++    };
++    while (!work.empty()) {
++        const u32 id = work.back();
++        work.pop_back();
++        const Inst& in = insts[def[id]];
++        const u32* w = &code[in.at];
++        if (in.op == OpCompositeExtract && in.count == 5) {
++            mark_component(mark_component, w[3], w[4], 0);
++            continue;
++        }
++        if (in.op == OpLoad && in.count >= 4) {
++            const u32 var = root_var(w[3]);
++            if (var < bound && var_class[var] == StorageClassFunction) {
++                for (const u32 v : stored[var]) {
++                    mark(v);
++                }
++            }
++            continue;
++        }
++        for (u32 k = 3; k < in.count; k++) {
++            mark(w[k]);
++        }
++    }
++    std::vector<u32> decorations;
++    for (u32 i = first_function; i < insts.size(); i++) {
++        const Inst& in = insts[i];
++        const u32* w = &code[in.at];
++        if (!has_result(in.op) || in.op == OpVariable || in.op == OpFunction || in.count < 3) {
++            continue;
++        }
++        const u32 type = w[1], id = w[2];
++        if (type < bound && id < bound && is_float_type[type] && !high[id]) {
++            decorations.insert(decorations.end(),
++                               {(3u << 16) | OpDecorate, id, DecorationRelaxedPrecision});
++        }
++    }
++    code.insert(code.begin() + first_type_at, decorations.begin(), decorations.end());
++}
++
++} // Anonymous namespace
++
++u32 PictureTestSwitches() {
++    static const u32 bits = [] {
++        u32 b = 0;
++        const char* const names[] = {"persist.gammaos.azahar_nano.nolight_test",
++                                     "persist.gammaos.azahar_nano.noshadow_test",
++                                     "persist.gammaos.azahar_nano.lut_const_test"};
++        for (u32 i = 0; i < 3; i++) {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get(names[i], v);
++            b |= v[0] == '1' ? 1u << i : 0u;
++        }
++        return b;
++    }();
++    return bits;
++}
++
++bool AlphaHalfSwitch() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_alpha_half", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
++
++bool EarlyTestsSwitch() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.fs_early", v);
++        return v[0] == '1';
++    }();
++    return on;
++}
++
+ std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile) {
+     FragmentModule module{config, profile};
+     module.Generate();
+-    return module.Assemble();
++    std::vector<u32> code = module.Assemble();
++    if (profile.fs_mediump) {
++        RelaxFloatPrecision(code, AlphaHalfSwitch() ? module.alpha_test_round : 0u);
++    }
++    return code;
+ }
+ 
+ } // namespace Pica::Shader::Generator::SPIRV
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.h
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.h
+@@ -281,6 +281,41 @@
+     Id alpha_results_3{};
+ 
+     Id sample_tex_unit_func[NUM_TEX_UNITS]{};
++
++    // GammaOS: what is known about the 8-bit grid (multiples of 1/255) of the values the
++    // combiner stages pass on, so a round that cannot change anything is not written
++    // (GridRound, spv_fs_shader_gen.cpp). 2: bit for bit a rounded value, 1: on the grid
++    // within float rounding, 0: unknown.
++    u8 grid_prev_color{2};
++    u8 grid_prev_alpha{2};
++    u8 grid_buffer_color{2};
++    u8 grid_buffer_alpha{2};
++    u8 grid_next_buffer_color{1};
++    u8 grid_next_buffer_alpha{1};
++    u8 GridOfSource(Pica::TexturingRegs::TevStageConfig::Source source, bool alpha) const;
++    Id GridRound(Id value, u32 size, u8& grid, bool alpha);
++    /// GammaOS: marks a result for reduced precision when sys.gammaos.azahar_nano.fs_half is on.
++    Id Half(Id id);
++    /// The same for the alpha path, only at fs_half 2.
++    Id HalfA(Id id);
++    /// GammaOS: each texture unit the shader reads, sampled once at the top of main
++    /// (the sampling is a pure function of fixed coordinates; every use shares the result).
++    Id tex_sample[NUM_TEX_UNITS]{};
++    Id SampleTexUnit(u32 unit);
++    /// GammaOS: a combiner stage reads the fragment lighting colors.
++    bool lighting_read = false;
++    /// GammaOS: whether this shader may use reduced precision (see Generate).
++    bool half_allowed = true;
++
++public:
++    /// GammaOS: the alpha test's rounded alpha (0 when the test reads it unrounded), for
++    /// RelaxFloatPrecision: what feeds it may run at reduced precision (see there).
++    u32 alpha_test_round = 0;
++
++private:
++    /// GammaOS (fs_grid 4): the last stage that does work, and whether it is being written.
++    s32 last_working_stage = -1;
++    bool writing_last_stage = false;
+     Id noise1d_table{};
+     Id noise2d_table{};
+     Id lut_offsets{};
+@@ -293,6 +328,24 @@
+  * @param separable_shader generates shader that can be used for separate shader object
+  * @returns String of the shader source code
+  */
++/// GammaOS: the state of the generator's switches (sys.gammaos.azahar_nano.fs_grid, fs_half,
++/// fs_test). Shaders written under one value must not be reused under another, so the disk
++/// cache carries it in its version.
++u32 GeneratorVariant();
++
+ std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile);
+ 
++/// Test switch sys.gammaos.azahar_nano.fs_early=1 (measurement only): every shader whose depth
++/// comes from the vertex stage asks for the depth and stencil tests before it runs. The shaders
++/// go to cache files of their own (suffix _ef) so the usual ones are left as they are.
++bool EarlyTestsSwitch();
++
++/// sys.gammaos.azahar_nano.fs_alpha_half (default on): with half precision shaders, the math
++/// that feeds a rounded alpha test is reduced too (see RelaxFloatPrecision).
++bool AlphaHalfSwitch();
++/// The experiments that leave part of the picture out (nolight_test, noshadow_test,
++/// lut_const_test), one bit each: 0 when none is on. Part of the disk cache's version, so the
++/// shaders they write are never read back by a normal run.
++u32 PictureTestSwitches();
++
+ } // namespace Pica::Shader::Generator::SPIRV
+--- a/src/video_core/shader/shader_jit_a64_compiler.cpp
++++ b/src/video_core/shader/shader_jit_a64_compiler.cpp
+@@ -541,19 +541,19 @@
+ 
+ void JitShader::Compile_EX2(Instruction instr) {
+     Compile_SwizzleSrc(instr, 1, instr.common.src1, SRC1);
+-    STR(X30, SP, POST_INDEXED, -16);
++    STR(X30, SP, PRE_INDEXED, -16);
+     exp2_used = true;
+     BL(exp2_subroutine);
+-    LDR(X30, SP, PRE_INDEXED, 16);
++    LDR(X30, SP, POST_INDEXED, 16);
+     Compile_DestEnable(instr, SRC1);
+ }
+ 
+ void JitShader::Compile_LG2(Instruction instr) {
+     Compile_SwizzleSrc(instr, 1, instr.common.src1, SRC1);
+-    STR(X30, SP, POST_INDEXED, -16);
++    STR(X30, SP, PRE_INDEXED, -16);
+     log2_used = true;
+     BL(log2_subroutine);
+-    LDR(X30, SP, PRE_INDEXED, 16);
++    LDR(X30, SP, POST_INDEXED, 16);
+     Compile_DestEnable(instr, SRC1);
+ }
+ 
+@@ -692,6 +692,8 @@
+         u32(offsetof(ShaderUnit, address_registers)));
+     STR(LOOPCOUNT_REG.toW(), STATE, u32(offsetof(ShaderUnit, address_registers[2])));
+ 
++    // Unwind any active CALL/nested-LOOP stack frames before restoring callee-saved registers.
++    ADD(SP, X29, 0);
+     ABI_PopRegisters(*this, ABI_ALL_CALLEE_SAVED, 16);
+     RET();
+ }
+@@ -708,14 +710,14 @@
+ void JitShader::Compile_CALL(Instruction instr) {
+     // Push offset of the return and link-register
+     MOV(XSCRATCH0, instr.flow_control.dest_offset + instr.flow_control.num_instructions);
+-    STP(XSCRATCH0, X30, SP, POST_INDEXED, -16);
++    STP(XSCRATCH0, X30, SP, PRE_INDEXED, -16);
+ 
+     // Call the subroutine
+     BL(instruction_labels[instr.flow_control.dest_offset]);
+ 
+     // Restore the link-register
+     // Skip over the return offset that's on the stack
+-    LDP(XZR, X30, SP, PRE_INDEXED, 16);
++    LDP(XZR, X30, SP, POST_INDEXED, 16);
+ }
+ 
+ void JitShader::Compile_CALLC(Instruction instr) {
+@@ -920,7 +922,7 @@
+ 
+ void JitShader::Compile_Return() {
+     // Peek return offset on the stack and check if we're at that offset
+-    LDR(XSCRATCH0, SP, 16);
++    LDR(XSCRATCH0, SP, 0);
+     CMP(XSCRATCH0.toW(), program_counter);
+ 
+     // If so, jump back to before CALL
+@@ -1002,12 +1004,12 @@
+     // Find all `CALL` instructions and identify return locations
+     FindReturnOffsets();
+ 
+-    // The stack pointer is 8 modulo 16 at the entry of a procedure
+-    // We reserve 16 bytes and assign a dummy value to the first 8 bytes, to catch any potential
+-    // return checks (see Compile_Return) that happen in shader main routine.
++    // Reserve 16 bytes and write a sentinel return offset (-1) at [SP + 0] to catch any
++    // return checks (see Compile_Return) that happen in the shader main routine.
+     ABI_PushRegisters(*this, ABI_ALL_CALLEE_SAVED, 16);
++    ADD(X29, SP, 0);
+     MVN(XSCRATCH0, XZR);
+-    STR(XSCRATCH0, SP, 8);
++    STR(XSCRATCH0, SP, 0);
+ 
+     MOV(UNIFORMS, ABI_PARAM1);
+     MOV(STATE, ABI_PARAM2);

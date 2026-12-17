@@ -81,6 +81,28 @@ AZAHAR_NANO = {
     "extra": "",
 }
 
+MELONDS_NANO = {
+    # melonds-nano - эмулятор DS оболочки GammaOS Nano (melonDS), вшит в образ, переделан под
+    # один экран RG52. Из обычного Android его запускает прокладка MelonDsSf
+    # (packages/apps/MelonDsSf): путь к ROM - в extra ROM. Игры в zip и 7z он открывает сам.
+    "name": "nds - melonds-nano (GammaOS)",
+    "uniqueId": "nds.com.gammaos.melondssf",
+    "description": "melonds-nano, the DS emulator built into GammaOS (melonDS). "
+                   "Supported extensions: nds, dsi, ids, srl, zip, 7z.",
+    "acceptedFilenameRegex": "^(.*)\\.(?:nds|dsi|ids|srl|zip|7z)$",
+    "amStartArguments": "-n com.gammaos.melondssf/.MelonDsSfActivity\n"
+                        " -a android.intent.action.MAIN\n"
+                        " -e ROM {file.path}\n",
+    "killPackageProcesses": False,
+    "killPackageProcessesWarning": True,
+    "extra": "",
+}
+
+# Эмуляторы GammaOS для платформ, которые уже есть в исходной базе: (unique_id платформы,
+# эмулятор). Встают первыми в список платформы; эмулятор по умолчанию не меняется (для NDS
+# так и остаётся DraStic).
+EXTRA_PLAYERS = [("nds", MELONDS_NANO)]
+
 # (описание, имя в библиотеке, папки ROMs, эмулятор по умолчанию, регулярка платформы, обои BB-1 Dark)
 # Эмуляторы по умолчанию проверены запуском на консоли 17.10.2026. Atomiswave - ядро flycast
 # RetroArch: BIOS берёт из общей ROMs/bios/dc, у отдельного Flycast своя папка данных.
@@ -163,6 +185,14 @@ def player_vals(pl):
         q(bool(pl["killPackageProcessesWarning"])), q(pl["acceptedFilenameRegex"]), q(pl.get("extra") or ""))
 
 
+def prepend_player(platform_uid, player_id):
+    # номер эмулятора - первым в список платформы, если его там ещё нет
+    return ("UPDATE PlatformEntity SET player_id_list = '[' || %s || CASE WHEN player_id_list = '[]' "
+            "THEN ']' ELSE ',' || substr(player_id_list, 2) END WHERE unique_id = %s AND NOT EXISTS "
+            "(SELECT 1 FROM json_each(PlatformEntity.player_id_list) WHERE value = %s);"
+            % (player_id, q(platform_uid), player_id))
+
+
 def platform_vals(p, name, regex, wallpaper, default_id, id_list, paths):
     return "%s, %s, %s, %s, %d, 1, %s, NULL, NULL, NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s" % (
         q(p["uniqueId"]), q(name), q(p["shortname"]), q(p.get("description")),
@@ -209,6 +239,15 @@ for pid, p, name, players, di, paths, regex, wall in plan:
     walls[pid] = wall
     print("-- %d %s: %d players, default %d, %d paths%s" % (
         pid, name, len(ids), ids[di], len(paths), ", hidden" if p["shortname"] in HIDDEN else ""))
+have_players = {r[0] for r in db.execute("select unique_id from PlayerEntity")}
+for puid, pl in EXTRA_PLAYERS:
+    if pl["uniqueId"] in have_players:
+        print("-- skip %s: already present" % pl["uniqueId"])
+        continue
+    print("INSERT INTO PlayerEntity (id, %s) VALUES (%d, %s);" % (PCOLS, plid, player_vals(pl)))
+    print(prepend_player(puid, str(plid)))
+    print("-- %s: player %d %s" % (puid, plid, pl["uniqueId"]))
+    plid += 1
 # и для платформ, добавленных прежним запуском (GameCube скрыт позже, чем добавлен)
 print("UPDATE PlatformEntity SET is_visible = 0 WHERE shortname IN (%s) AND is_visible = 1;"
       % ", ".join(q(s) for s in sorted(HIDDEN)))
@@ -243,3 +282,11 @@ if MIGRATE:
                     "WHERE unique_id = %s AND wallpaper_path IS NULL;\n" % uid)
             o.write("COMMIT;\n")
             w.write("%s %d\n" % (p["uniqueId"], pid))
+        for puid, pl in EXTRA_PLAYERS:
+            pq = q(pl["uniqueId"])
+            o.write("\n-- %s for %s\nBEGIN;\n" % (pl["uniqueId"], puid))
+            o.write("INSERT INTO PlayerEntity (%s) SELECT %s WHERE NOT EXISTS (SELECT 1 FROM PlayerEntity "
+                    "WHERE unique_id = %s) AND EXISTS (SELECT 1 FROM PlatformEntity WHERE unique_id = %s);\n"
+                    % (PCOLS, player_vals(pl), pq, q(puid)))
+            o.write(prepend_player(puid, "(SELECT MIN(id) FROM PlayerEntity WHERE unique_id = %s)" % pq) + "\n")
+            o.write("COMMIT;\n")

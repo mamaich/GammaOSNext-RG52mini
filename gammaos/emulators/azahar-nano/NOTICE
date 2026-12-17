@@ -1,0 +1,34 @@
+azahar-nano (GammaOS Next)
+==========================
+
+azahar-nano is the Azahar Nintendo 3DS emulator built for GammaOS Nano: the Azahar core with
+the GammaOS changes to it (patches/, core/) and the GammaOS frontend (frontend/). It is
+licensed under the GNU General Public License, version 3 or later (see LICENSE).
+
+Azahar
+======
+
+upstream/azahar is Azahar by the Azahar and Citra contributors,
+https://github.com/azahar-emu/azahar, unmodified; our changes to its files are the patches in
+patches/. Azahar brings many libraries of its own (its externals/ folder), each under its own
+licence, noted in its folder there.
+
+Shared GammaOS files
+====================
+
+The frontend is compiled with files of the shared GammaOS code (the folder common/src; the
+list is common.files): the display colour reader, the 3DS ROM and theme pack readers, the
+on-screen keyboard layouts, the registration state and badge picture. They are Copyright (C)
+2026 GammaOS, under the Apache License, Version 2.0, as each file says, which is compatible
+with the GPL version 3 that covers the program as a whole.
+
+The frontend is built against headers of the Android Open Source Project and LineageOS
+(common/platform/include), which are under the Apache License, Version 2.0 unless a file
+says otherwise; each keeps its own notice. The link stubs in common/platform/lib hold no code.
+
+GPU drivers
+===========
+
+The driver packages GammaOS ships with azahar-nano (prebuilt/gpu_drivers: Mesa Turnip for
+the Adreno 610, malisx2 for the Mali-G52) are separate works under their own licences and
+are not built from this repository.

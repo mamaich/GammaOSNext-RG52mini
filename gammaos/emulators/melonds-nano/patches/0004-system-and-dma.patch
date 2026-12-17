@@ -1,0 +1,2599 @@
+--- a/src/DMA.cpp
++++ b/src/DMA.cpp
+@@ -17,6 +17,8 @@
+ */
+ 
+ #include <stdio.h>
++#include <cstdlib>
++#include <algorithm>
+ #include "NDS.h"
+ #include "DSi.h"
+ #include "DMA.h"
+@@ -50,11 +52,60 @@
+ // TODO: timings are nonseq when address is fixed/decrementing
+ 
+ 
++// The main RAM bursts of an incrementing 32-bit transfer (MRAMRead32Bursts[0] and [1] for
++// a main RAM source, the GX FIFO DMA among them, MRAMWrite32Bursts[0] and [1] for a main RAM
++// destination) as running sums: Sum[j] is the time of the burst's units 0..j-1, Len the
++// units before its 0 entry, AtLeast[v] the smallest j with Sum[j] >= v. Built once from
++// the tables, by the first DMA constructed.
++struct GXBurstSums
++{
++    const u8* Table = nullptr;
++    u32 Len = 0;
++    u16 Sum[257] {};
++    u16 AtLeast[1024] {};
++};
++static GXBurstSums GXBursts[4];
++
++static bool InitGXBurstSums() noexcept
++{
++    for (int t = 0; t < 4; t++)
++    {
++        GXBurstSums& b = GXBursts[t];
++        const u8* table = (t < 2) ? DMATiming::MRAMRead32Bursts[t].data()
++                                  : DMATiming::MRAMWrite32Bursts[t - 2].data();
++        u32 len = 0;
++        u32 sum = 0;
++        b.Sum[0] = 0;
++        while (len < 256 && table[len] != 0)
++        {
++            sum += table[len];
++            len++;
++            b.Sum[len] = (u16)sum;
++        }
++        // a table without its 0 entry or with sums past AtLeast is timed unit by unit
++        if (len == 256 || sum >= 1024)
++        {
++            b.Table = nullptr;
++            continue;
++        }
++        u32 j = 0;
++        for (u32 v = 0; v <= sum; v++)
++        {
++            while (b.Sum[j] < v) j++;
++            b.AtLeast[v] = (u16)j;
++        }
++        b.Len = len;
++        b.Table = table;
++    }
++    return true;
++}
++
+ DMA::DMA(u32 cpu, u32 num, melonDS::NDS& nds) :
+     CPU(cpu),
+     Num(num),
+     NDS(nds)
+ {
++    [[maybe_unused]] static const bool burstSumsBuilt = InitGXBurstSums();
+     if (cpu == 0)
+         CountMask = 0x001FFFFF;
+     else
+@@ -81,7 +132,18 @@
+     Executing = false;
+     InProgress = false;
+     MRAMBurstCount = 0;
+-    MRAMBurstTable = DMATiming::MRAMDummy;
++    MRAMBurstTable = DMATiming::MRAMDummy.data();
++    UpdateModeMasks();
++}
++
++void DMA::UpdateModeMasks() noexcept
++{
++    if (CPU != 0) return;
++    const u32 bit = 1u << Num;
++    if (IsInMode(0x07)) NDS.GXFIFODMAMask |= bit;
++    else                NDS.GXFIFODMAMask &= ~bit;
++    if (IsInMode(0x05)) NDS.CardDMAMask9 |= bit;
++    else                NDS.CardDMAMask9 &= ~bit;
+ }
+ 
+ void DMA::DoSavestate(Savestate* file)
+@@ -109,7 +171,30 @@
+     file->Bool32(&Executing);
+     file->Bool32(&Stall);
+ 
+-    file->VarArray(MRAMBurstTable.data(), sizeof(MRAMBurstTable));
++    // the burst pattern is stored by value, a loaded one is matched back to its timing table
++    if (file->Saving)
++    {
++        memcpy(MRAMBurstTableLoaded.data(), MRAMBurstTable, MRAMBurstTableLoaded.size());
++        file->VarArray(MRAMBurstTableLoaded.data(), MRAMBurstTableLoaded.size());
++    }
++    else
++    {
++        file->VarArray(MRAMBurstTableLoaded.data(), MRAMBurstTableLoaded.size());
++        MRAMBurstTable = FindBurstTable(MRAMBurstTableLoaded);
++        UpdateModeMasks();
++    }
++}
++
++const u8* DMA::FindBurstTable(const std::array<u8, 256>& pattern) const noexcept
++{
++    if (pattern == DMATiming::MRAMDummy) return DMATiming::MRAMDummy.data();
++    for (const auto& t : DMATiming::MRAMRead16Bursts) if (pattern == t) return t.data();
++    for (const auto& t : DMATiming::MRAMRead32Bursts) if (pattern == t) return t.data();
++    for (const auto& t : DMATiming::MRAMWrite16Bursts) if (pattern == t) return t.data();
++    for (const auto& t : DMATiming::MRAMWrite32Bursts) if (pattern == t) return t.data();
++
++    // not one of ours, keep using the loaded copy
++    return MRAMBurstTableLoaded.data();
+ }
+ 
+ void DMA::WriteCnt(u32 val)
+@@ -143,6 +228,10 @@
+         else
+             StartMode = ((Cnt >> 28) & 0x3) | 0x10;
+ 
++        // before CheckFIFODMA below, which starts this channel in GX FIFO mode when the FIFO
++        // is less than half full
++        UpdateModeMasks();
++
+         if ((StartMode & 0x7) == 0)
+             Start();
+         else if (StartMode == 0x05 || StartMode == 0x12)
+@@ -153,6 +242,8 @@
+         if (StartMode==0x06 || StartMode==0x13)
+             Log(LogLevel::Warn, "UNIMPLEMENTED ARM%d DMA%d START MODE %02X, %08X->%08X\n", CPU?7:9, Num, StartMode, SrcAddr, DstAddr);
+     }
++
++    UpdateModeMasks();
+ }
+ 
+ void DMA::Start()
+@@ -192,7 +283,7 @@
+     Running = 2;
+ 
+     // safety measure
+-    MRAMBurstTable = DMATiming::MRAMDummy;
++    MRAMBurstTable = DMATiming::MRAMDummy.data();
+ 
+     InProgress = true;
+     NDS.StopCPU(CPU, 1<<Num);
+@@ -226,12 +317,12 @@
+                 if (dst_rgn == Mem9_GBAROM)
+                 {
+                     if (dst_s == 4)
+-                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[1];
++                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[1].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[2].data();
+                 }
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMRead16Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMRead16Bursts[0].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -255,12 +346,12 @@
+                 if (src_rgn == Mem9_GBAROM)
+                 {
+                     if (src_s == 4)
+-                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[1];
++                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[1].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[2].data();
+                 }
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMWrite16Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMWrite16Bursts[0].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -312,14 +403,14 @@
+                 if (dst_rgn == Mem9_GBAROM)
+                 {
+                     if (dst_s == 8)
+-                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[2].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[3];
++                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[3].data();
+                 }
+                 else if (dst_n == 2)
+-                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[0].data();
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[1];
++                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[1].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -343,14 +434,14 @@
+                 if (src_rgn == Mem9_GBAROM)
+                 {
+                     if (src_s == 8)
+-                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[2].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[3];
++                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[3].data();
+                 }
+                 else if (src_n == 2)
+-                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[0].data();
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[1];
++                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[1].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -404,12 +495,12 @@
+                 if (dst_rgn == Mem7_GBAROM || dst_rgn == Mem7_Wifi0 || dst_rgn == Mem7_Wifi1)
+                 {
+                     if (dst_s == 4)
+-                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[1];
++                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[1].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMRead16Bursts[2].data();
+                 }
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMRead16Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMRead16Bursts[0].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -433,12 +524,12 @@
+                 if (src_rgn == Mem7_GBAROM || src_rgn == Mem7_Wifi0 || src_rgn == Mem7_Wifi1)
+                 {
+                     if (src_s == 4)
+-                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[1];
++                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[1].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMWrite16Bursts[2].data();
+                 }
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMWrite16Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMWrite16Bursts[0].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -490,14 +581,14 @@
+                 if (dst_rgn == Mem7_GBAROM || dst_rgn == Mem7_Wifi0 || dst_rgn == Mem7_Wifi1)
+                 {
+                     if (dst_s == 8)
+-                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[2].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[3];
++                        MRAMBurstTable = DMATiming::MRAMRead32Bursts[3].data();
+                 }
+                 else if (dst_n == 2)
+-                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[0].data();
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[1];
++                    MRAMBurstTable = DMATiming::MRAMRead32Bursts[1].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -521,14 +612,14 @@
+                 if (src_rgn == Mem7_GBAROM || src_rgn == Mem7_Wifi0 || src_rgn == Mem7_Wifi1)
+                 {
+                     if (src_s == 8)
+-                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[2];
++                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[2].data();
+                     else
+-                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[3];
++                        MRAMBurstTable = DMATiming::MRAMWrite32Bursts[3].data();
+                 }
+                 else if (src_n == 2)
+-                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[0];
++                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[0].data();
+                 else
+-                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[1];
++                    MRAMBurstTable = DMATiming::MRAMWrite32Bursts[1].data();
+             }
+ 
+             u32 ret = MRAMBurstTable[MRAMBurstCount++];
+@@ -552,6 +643,386 @@
+     }
+ }
+ 
++// Times count main RAM to GX FIFO units from the burst table state (table, pos, first),
++// stopping after the unit that brings stamp to target; returns the units timed. Exactly the
++// per unit steps of UnitTimings9_32's main RAM read path: a burst restarts (the destination's
++// pattern from its start) on the first unit and at a 0 entry, each unit adds its entry.
++// Within the burst's pattern the units up to its 0 entry are timed from its running sums:
++// all of them in one step when they stay below target, else the unit that reaches it found
++// from the sums (the first j with Sum[j] - Sum[pos] >= the target's distance in units of
++// 1 << shift, rounded up). A table from before the burst restarts goes unit by unit.
++static inline u32 TimeGXFIFOUnits(u32 count, u64& stamp, u64 target, u32 shift,
++                                  const GXBurstSums& b, const u8*& table, u32& pos, bool& first) noexcept
++{
++    u32 i = 0;
++    while (i < count)
++    {
++        if (first || table[pos] == 0)
++        {
++            pos = 0;
++            table = b.Table;
++            first = false;
++        }
++
++        if (table != b.Table) [[unlikely]]
++        {
++            stamp += (u64)table[pos++] << shift;
++            i++;
++            if (stamp >= target) break;
++            continue;
++        }
++
++        const u32 n = std::min(count - i, b.Len - pos);
++        const u32 base = b.Sum[pos];
++        const u64 all = stamp + ((u64)(b.Sum[pos + n] - base) << shift);
++        if (all < target)
++        {
++            stamp = all;
++            pos += n;
++            i += n;
++            continue;
++        }
++
++        // the units needed to reach the target, at least the one the unit steps always take
++        // (the callers start below the target, this keeps AtLeast in range if one did not)
++        const u64 need = (target > stamp) ? ((target - stamp + ((1ull << shift) - 1)) >> shift) : 1;
++        const u32 q = b.AtLeast[base + need];
++        stamp += (u64)(b.Sum[q] - base) << shift;
++        i += q - pos;
++        pos = q;
++        break;
++    }
++    return i;
++}
++
++// The GX FIFO DMA from incrementing main RAM: the units are timed per 16 KB source block
++// (one region lookup), up to the unit reaching the ARM9's target, then written to the GX
++// FIFO in one call straight from main RAM; when a word stalls the FIFO, the timing is redone
++// for the units written. Returns true when the target was reached.
++bool DMA::RunGXFIFOWords(bool& burststart)
++{
++    const u32 dstId = CurDstAddr >> 14;
++    const GXBurstSums& burst = GXBursts[(NDS.ARM9MemTimings[dstId][6] == 2) ? 0 : 1];
++    if (!burst.Table) [[unlikely]]
++        return false;
++    const u32 shift = NDS.ARM9ClockShift;
++    u64 target = NDS.ARM9Target;
++    GPU3D& gpu3d = NDS.GPU.GPU3D;
++    const u8* mainRAM = NDS.MainRAM;
++    const u32 mainRAMMask = NDS.MainRAMMask;
++
++    // the words of this slice and the next ones: a stream the hardware prefetcher is not given
++    // the time to pick up between slices (a hint, nothing that changes what is read). The
++    // parameter loads of the block write wait on these lines, so the hint reaches 512 bytes
++    // ahead, past what a slice moves, and the next slice finds its first lines in the cache.
++    {
++        const u8* next = &mainRAM[(CurSrcAddr & ~0x3) & mainRAMMask];
++        for (u32 o = 0; o < 512; o += 64)
++            __builtin_prefetch(next + o);
++    }
++
++    u64 stamp = NDS.ARM9Timestamp;
++    const u8* table = MRAMBurstTable;
++    u32 pos = MRAMBurstCount;
++    bool first = burststart;
++    bool reachedTarget = false;
++
++    while (IterCount > 0 && !Stall)
++    {
++        const u32 addr = CurSrcAddr;
++        if ((addr & 0xFF000000) != 0x02000000 || NDS.ARM9Regions[addr >> 14] != Mem9_MainRAM)
++            break;
++
++        const u32 n = std::min<u32>(IterCount, (0x4000 - (addr & 0x3FFC)) >> 2);
++        NDS.GPU.CaptureHoldTouch((addr & ~0x3) & mainRAMMask, n << 2, GPU::CapSettle_DMA);
++
++        const u64 stamp0 = stamp;
++        const u8* table0 = table;
++        const u32 pos0 = pos;
++        const bool first0 = first;
++
++        u32 k = TimeGXFIFOUnits(n, stamp, target, shift, burst, table, pos, first);
++        const bool hit = stamp >= target;
++
++        u32 m = k;
++        if (gpu3d.GeometryEnabled)
++        {
++            const u32* src = (const u32*)&mainRAM[(addr & ~0x3) & mainRAMMask];
++            m = gpu3d.WriteToGXFIFOBlock(src, k, Stall);
++            if (m < k) [[unlikely]]
++            {
++                // the first k-1 units stayed below the target, so the m written did too
++                stamp = stamp0;
++                table = table0;
++                pos = pos0;
++                first = first0;
++                TimeGXFIFOUnits(m, stamp, target, shift, burst, table, pos, first);
++            }
++        }
++
++        CurSrcAddr = addr + (m << 2);
++        IterCount -= m;
++        RemCount -= m;
++
++        if (m < k)
++            break;
++        if (hit)
++        {
++            NDS.ARM9Timestamp = stamp;
++            if (IterCount == 0 || Stall || !NDS.DMASliceBoundary(Num))
++            {
++                reachedTarget = true;
++                break;
++            }
++            target = NDS.ARM9Target;
++        }
++    }
++
++    NDS.ARM9Timestamp = stamp;
++    MRAMBurstTable = table;
++    MRAMBurstCount = pos;
++    burststart = first;
++    return reachedTarget;
++}
++
++// A 32-bit, incrementing ARM9 transfer between main RAM and VRAM (either way, or main
++// RAM to main RAM), in runs that stay inside one 16 KB slot of both ends: every unit is
++// timed as the word loop below times it (UnitTimings9_32 per word, up to the one that
++// reaches the ARM9's target), then the run's words are moved at once, with the code
++// invalidation, capture sync and dirty tracking the ARM9Read32/ARM9Write32 pair gives
++// them. Returns true when the target was reached.
++// Run9's 16 bit unit loop for an incrementing main RAM to VRAM transfer: per
++// run of units inside one 16 KB slot of both ends (UnitTimings9_16 only looks
++// at the slots), the units up to the one that reaches the target are timed
++// with UnitTimings9_16 one by one as the loop does, then written in one go
++// (the JIT invalidation and the VRAM writes each ARM9Write16 makes). Returns
++// whether the target was reached; leaves any other transfer to the loop.
++bool DMA::RunMemoryHalfwords(bool& burststart)
++{
++    GPU& gpu = NDS.GPU;
++    u8* mainRAM = NDS.MainRAM;
++    const u32 mainRAMMask = NDS.MainRAMMask;
++    const u32 shift = NDS.ARM9ClockShift;
++    u64 target = NDS.ARM9Target;
++    bool reachedTarget = false;
++
++    while (IterCount > 0 && !Stall)
++    {
++        const u32 src = CurSrcAddr & ~0x1;
++        const u32 dst = CurDstAddr & ~0x1;
++        if ((src & 0xFF000000) != 0x02000000 || (dst & 0xFF000000) != 0x06000000)
++            break;
++        const u32 srcRgn = NDS.ARM9Regions[CurSrcAddr >> 14];
++        const u32 dstRgn = NDS.ARM9Regions[CurDstAddr >> 14];
++        if (srcRgn != Mem9_MainRAM || dstRgn == Mem9_MainRAM || dstRgn == Mem9_GBAROM)
++            break;
++
++        u32 n = std::min<u32>(IterCount, (0x4000 - (src & 0x3FFE)) >> 1);
++        n = std::min<u32>(n, (0x4000 - (dst & 0x3FFE)) >> 1);
++
++        u64 stamp = NDS.ARM9Timestamp;
++        u32 k = 0;
++        while (k < n)
++        {
++            stamp += (u64)UnitTimings9_16(burststart) << shift;
++            burststart = false;
++            k++;
++            if (stamp >= target)
++                break;
++        }
++        NDS.ARM9Timestamp = stamp;
++        reachedTarget = stamp >= target;
++
++        // the halfwords the ARM9 side of the destination holds code in are
++        // invalidated one by one, as the writes would
++        const u32 local0 = (dst & 0xFFFFF) | (ARMJIT_Memory::memregion_VRAM << 27);
++        for (u32 r = local0 & ~0x1FF; r < local0 + k * 2; r += 0x200)
++        {
++            if (!NDS.JIT.CodeChunks(ARMJIT_Memory::memregion_VRAM, r)) continue;
++            const u32 first = std::max(r, local0), last = std::min(r + 0x200, local0 + k * 2);
++            for (u32 a = first; a < last; a += 2)
++                NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_VRAM>(dst + (a - local0));
++        }
++        gpu.CaptureHoldTouch(src & mainRAMMask, k << 1, GPU::CapSettle_DMA);
++        gpu.WriteVRAMHalfwords(dst, (const u16*)&mainRAM[src & mainRAMMask], k);
++
++        CurSrcAddr += k << 1;
++        CurDstAddr += k << 1;
++        IterCount -= k;
++        RemCount -= k;
++
++        if (reachedTarget)
++        {
++            if (IterCount == 0 || Stall || !NDS.DMASliceBoundary(Num))
++                break;
++            target = NDS.ARM9Target;
++            reachedTarget = false;
++        }
++    }
++    return reachedTarget;
++}
++
++bool DMA::RunMemoryWords(bool& burststart)
++{
++    static const bool batchSlices = !(getenv("MELONDS_DMA_BATCH") && getenv("MELONDS_DMA_BATCH")[0] == '0');
++    GPU& gpu = NDS.GPU;
++    u8* mainRAM = NDS.MainRAM;
++    const u32 mainRAMMask = NDS.MainRAMMask;
++    const u32 shift = NDS.ARM9ClockShift;
++    u64 target = NDS.ARM9Target;
++    bool reachedTarget = false;
++
++    while (IterCount > 0 && !Stall)
++    {
++        const u32 src = CurSrcAddr & ~0x3;
++        const u32 dst = CurDstAddr & ~0x3;
++        const u32 srcRegion = src & 0xFF000000;
++        const u32 dstRegion = dst & 0xFF000000;
++        if ((srcRegion != 0x02000000 && srcRegion != 0x06000000)
++            || (dstRegion != 0x02000000 && dstRegion != 0x06000000)
++            || (srcRegion == 0x06000000 && dstRegion == 0x06000000))
++            break;
++
++        // the unit timings of UnitTimings9_32 for these ends: 18 between main RAM
++        // addresses, otherwise the main RAM end's burst, chosen by the other end's
++        // nonsequential time (the regions do not change inside a 16 KB slot)
++        const u32 srcRgn = NDS.ARM9Regions[src >> 14];
++        const u32 dstRgn = NDS.ARM9Regions[dst >> 14];
++        const GXBurstSums* burst = nullptr;
++        if (srcRgn == Mem9_MainRAM)
++        {
++            if (dstRgn != Mem9_MainRAM)
++            {
++                if (dstRgn == Mem9_GBAROM) break;
++                burst = &GXBursts[(NDS.ARM9MemTimings[dst >> 14][6] == 2) ? 0 : 1];
++            }
++        }
++        else if (dstRgn == Mem9_MainRAM)
++        {
++            if (srcRgn == Mem9_GBAROM) break;
++            burst = &GXBursts[2 + ((NDS.ARM9MemTimings[src >> 14][6] == 2) ? 0 : 1)];
++        }
++        else
++            break;
++        if (burst && !burst->Table) [[unlikely]]
++            break;
++
++        u32 n = std::min<u32>(IterCount, (0x4000 - (src & 0x3FFC)) >> 2);
++        n = std::min<u32>(n, (0x4000 - (dst & 0x3FFC)) >> 2);
++
++        // The units of this stretch are timed first, slice by slice: up to the unit that
++        // reaches the target, then the slice end DMASliceBoundary() makes, and on with the
++        // next slice's units while the stretch lasts. Their words move once, after the last
++        // of those slices. Nothing can look at them in between: such a slice end only moves
++        // the clocks, with the ARM9 stopped, the ARM7 halted, the geometry engine idle and
++        // no event due; anything else ends the stretch here.
++        // (MELONDS_DMA_SPAN=0 has no such slice ends: one slice at a time. MELONDS_DMA_BATCH=0:
++        // every slice moves its own words before its end, for comparisons.)
++        u64 stamp = NDS.ARM9Timestamp;
++        u32 k = 0;
++        bool sliceEnd = false;      // the target was reached and its slice end is still to be made
++        for (;;)
++        {
++            u32 units;
++            if (burst)
++            {
++                const u8* table = MRAMBurstTable;
++                u32 pos = MRAMBurstCount;
++                bool first = burststart;
++                units = TimeGXFIFOUnits(n - k, stamp, target, shift, *burst, table, pos, first);
++                MRAMBurstTable = table;
++                MRAMBurstCount = pos;
++                burststart = first;
++            }
++            else
++            {
++                const u64 unit = 18ull << shift;
++                const u64 need = (target > stamp) ? ((target - stamp + unit - 1) / unit) : 1;
++                units = (need < n - k) ? (u32)need : (n - k);
++                stamp += units * unit;
++                burststart = false;
++            }
++            k += units;
++            NDS.ARM9Timestamp = stamp;
++            reachedTarget = stamp >= target;
++            if (!reachedTarget)
++                break;
++            // the last unit of the stretch (or of the transfer) reached the target: its
++            // slice end comes after the words, as for a slice on its own
++            // (and so does a slice end that has the geometry engine run commands: only the
++            // slice ends of an idle engine are made ahead of the words)
++            if (k == n || !batchSlices || !NDS.GPU.GPU3D.IsIdle())
++            {
++                sliceEnd = true;
++                break;
++            }
++            if (Stall || !NDS.DMASliceBoundary(Num))
++                break;
++            target = NDS.ARM9Target;
++            reachedTarget = false;
++        }
++        CurSrcAddr += k << 2;
++        CurDstAddr += k << 2;
++        IterCount -= k;
++        RemCount -= k;
++
++        // the words the ARM9 side of the destination holds code in are invalidated one
++        // by one, as the word writes would
++        if (dstRegion == 0x02000000)
++        {
++            const u32 local0 = (dst & mainRAMMask) | (ARMJIT_Memory::memregion_MainRAM << 27);
++            for (u32 r = local0 & ~0x1FF; r < local0 + k * 4; r += 0x200)
++            {
++                if (!NDS.JIT.CodeChunks(ARMJIT_Memory::memregion_MainRAM, r)) continue;
++                const u32 first = std::max(r, local0), last = std::min(r + 0x200, local0 + k * 4);
++                for (u32 a = first; a < last; a += 4)
++                    NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(dst + (a - local0));
++            }
++        }
++        else
++        {
++            const u32 local0 = (dst & 0xFFFFF) | (ARMJIT_Memory::memregion_VRAM << 27);
++            for (u32 r = local0 & ~0x1FF; r < local0 + k * 4; r += 0x200)
++            {
++                if (!NDS.JIT.CodeChunks(ARMJIT_Memory::memregion_VRAM, r)) continue;
++                const u32 first = std::max(r, local0), last = std::min(r + 0x200, local0 + k * 4);
++                for (u32 a = first; a < last; a += 4)
++                    NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_VRAM>(dst + (a - local0));
++            }
++        }
++
++        if (srcRegion == 0x02000000)
++        {
++            gpu.CaptureHoldTouch(src & mainRAMMask, k << 2, GPU::CapSettle_DMA);
++            if (dstRegion == 0x02000000)
++                gpu.CaptureHoldTouch(dst & mainRAMMask, k << 2, GPU::CapSettle_DMA);
++            const u32* from = (const u32*)&mainRAM[src & mainRAMMask];
++            if (dstRegion == 0x02000000)
++            {
++                // the word order of the loop: a run that overlaps its source forward
++                // copies what it wrote
++                u32* to = (u32*)&mainRAM[dst & mainRAMMask];
++                for (u32 i = 0; i < k; i++)
++                    to[i] = from[i];
++            }
++            else
++                gpu.WriteVRAMWords(dst, from, k);
++        }
++        else if (!gpu.HoldCaptureWords(src, dst & mainRAMMask, k, IterCount))
++            gpu.ReadVRAMWords(src, (u32*)&mainRAM[dst & mainRAMMask], k);
++
++        if (reachedTarget)
++        {
++            if (!sliceEnd || IterCount == 0 || Stall || !NDS.DMASliceBoundary(Num))
++                break;
++            target = NDS.ARM9Target;
++            reachedTarget = false;
++        }
++    }
++
++    return reachedTarget;
++}
++
+ void DMA::Run9()
+ {
+     if (NDS.ARM9Timestamp >= NDS.ARM9Target) return;
+@@ -564,7 +1035,13 @@
+ 
+     if (!(Cnt & (1<<26)))
+     {
+-        while (IterCount > 0 && !Stall)
++        // main RAM to VRAM (a frame of a bitmap BG): the units in runs, timed
++        // and written as the unit loop below does
++        bool reachedTarget = false;
++        if (NDS.ConsoleType == 0 && SrcAddrInc == 1 && DstAddrInc == 1)
++            reachedTarget = RunMemoryHalfwords(burststart);
++
++        while (!reachedTarget && IterCount > 0 && !Stall)
+         {
+             NDS.ARM9Timestamp += (UnitTimings9_16(burststart) << NDS.ARM9ClockShift);
+             burststart = false;
+@@ -576,24 +1053,67 @@
+             IterCount--;
+             RemCount--;
+ 
+-            if (NDS.ARM9Timestamp >= NDS.ARM9Target) break;
++            if (NDS.ARM9Timestamp >= NDS.ARM9Target)
++            {
++                if (IterCount == 0 || Stall || !NDS.DMASliceBoundary(Num))
++                    break;
++            }
+         }
+     }
+     else
+     {
+-        while (IterCount > 0 && !Stall)
++        // on the DS the main RAM read and the GX FIFO write below take the same
++        // path ARM9Read32/ARM9Write32 would, without the per word dispatch
++        const bool directPaths = NDS.ConsoleType == 0;
++        GPU3D& gpu3d = NDS.GPU.GPU3D;
++        bool reachedTarget = false;
++
++        // main RAM (incrementing) to the GX FIFO: UnitTimings9_32 always takes the
++        // main RAM read burst path here, with a burst pattern that only depends on
++        // the fixed destination
++        const u32 dstId = CurDstAddr >> 14;
++        if (directPaths && (CurDstAddr & 0xFFFFFFC0) == 0x04000400 && DstAddrInc == 0 && SrcAddrInc > 0
++            && NDS.ARM9Regions[dstId] != Mem9_MainRAM && NDS.ARM9Regions[dstId] != Mem9_GBAROM)
++        {
++            reachedTarget = RunGXFIFOWords(burststart);
++        }
++        else if (directPaths && SrcAddrInc == 1 && DstAddrInc == 1)
++        {
++            reachedTarget = RunMemoryWords(burststart);
++        }
++
++        while (!reachedTarget && IterCount > 0 && !Stall)
+         {
+             NDS.ARM9Timestamp += (UnitTimings9_32(burststart) << NDS.ARM9ClockShift);
+             burststart = false;
+ 
+-            NDS.ARM9Write32(CurDstAddr, NDS.ARM9Read32(CurSrcAddr));
++            u32 val;
++            if (directPaths && (CurSrcAddr & 0xFF000000) == 0x02000000)
++            {
++                NDS.GPU.CaptureHoldTouch((CurSrcAddr & ~0x3) & NDS.MainRAMMask, 4, GPU::CapSettle_DMA);
++                val = *(u32*)&NDS.MainRAM[(CurSrcAddr & ~0x3) & NDS.MainRAMMask];
++            }
++            else
++                val = NDS.ARM9Read32(CurSrcAddr);
++
++            if (directPaths && (CurDstAddr & 0xFFFFFFC0) == 0x04000400)
++            {
++                if (gpu3d.GeometryEnabled)
++                    gpu3d.WriteToGXFIFO(val);
++            }
++            else
++                NDS.ARM9Write32(CurDstAddr, val);
+ 
+             CurSrcAddr += SrcAddrInc<<2;
+             CurDstAddr += DstAddrInc<<2;
+             IterCount--;
+             RemCount--;
+ 
+-            if (NDS.ARM9Timestamp >= NDS.ARM9Target) break;
++            if (NDS.ARM9Timestamp >= NDS.ARM9Target)
++            {
++                if (IterCount == 0 || Stall || !NDS.DMASliceBoundary(Num))
++                    break;
++            }
+         }
+     }
+ 
+@@ -615,7 +1135,10 @@
+     }
+ 
+     if (!(Cnt & (1<<25)))
++    {
+         Cnt &= ~(1<<31);
++        UpdateModeMasks();
++    }
+ 
+     if (Cnt & (1<<30))
+         NDS.SetIRQ(0, IRQ_DMA0 + Num);
+--- a/src/DMA.h
++++ b/src/DMA.h
+@@ -21,6 +21,7 @@
+ 
+ #include <array>
+ #include "types.h"
++#include "DMA_Timings.h"
+ 
+ namespace melonDS
+ {
+@@ -48,6 +49,9 @@
+     void Run();
+     void Run9();
+     void Run7();
++    bool RunGXFIFOWords(bool& burststart);
++    bool RunMemoryWords(bool& burststart);
++    bool RunMemoryHalfwords(bool& burststart);
+ 
+     bool IsInMode(u32 mode) const noexcept
+     {
+@@ -65,9 +69,16 @@
+     void StopIfNeeded(u32 mode)
+     {
+         if (mode == StartMode)
++        {
+             Cnt &= ~0x80000000;
++            UpdateModeMasks();
++        }
+     }
+ 
++    // keeps this channel's bits of NDS::GXFIFODMAMask and NDS::CardDMAMask9 equal to
++    // IsInMode(0x07) and IsInMode(0x05) (ARM9 channels)
++    void UpdateModeMasks() noexcept;
++
+     void StallIfRunning()
+     {
+         if (Executing) Stall = true;
+@@ -100,7 +111,11 @@
+     bool IsGXFIFODMA {};
+ 
+     u32 MRAMBurstCount {};
+-    std::array<u8, 256> MRAMBurstTable;
++    // points into the DMATiming tables, MRAMBurstTableLoaded only backs savestates
++    const u8* MRAMBurstTable = DMATiming::MRAMDummy.data();
++    std::array<u8, 256> MRAMBurstTableLoaded {};
++
++    const u8* FindBurstTable(const std::array<u8, 256>& pattern) const noexcept;
+ };
+ 
+ }
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -44,6 +44,9 @@
+ #include "DSi_DSP.h"
+ #include "ARMJIT.h"
+ #include "ARMJIT_Memory.h"
++#if defined(JIT_ENABLED) && defined(__aarch64__)
++#include "ARMJIT_A64/ARMJIT_LinkageOffsets.h"
++#endif
+ 
+ namespace melonDS
+ {
+@@ -52,6 +55,108 @@
+ const s32 kMaxIterationCycles = 64;
+ const s32 kIterationCycleMargin = 8;
+ 
++// The Fast accuracy setting (the in-game menu's System > Accuracy, NDS::SetFastMode) trades
++// timing accuracy for speed; Accurate (the default) is melonDS's own timing, untouched. Fast
++// is made of pieces, a mask (CoarseParts, 0 in Accurate):
++//   1 long slices: the ARM9's slices last up to CoarseSliceLen system cycles (default 2130,
++//     one scanline) instead of kMaxIterationCycles, only while nothing else can watch the ARM9
++//     mid-slice: the ARM7 halted with no interrupt pending, the geometry engine idle and the
++//     ARM9 not halted. Otherwise the slices are the normal ones, made by the same rule as
++//     NextTarget. A long slice still ends at the next scheduled event and, on the grid of the
++//     short slices, after the next timer overflow (also one a timer started in the slice sets).
++//   2 IPC/GXSTAT sync: the ARM9 ends a long slice after it touches the IPC registers or writes
++//     GXSTAT, on the same grid, so the ARM7 wakes and the geometry engine's FIFO interrupt arms
++//     where they would with the short slices.
++//   4 instant divider/square root: the result is there at once.
++//   128 untimed geometry (GPU3D::SetUntimed): the geometry engine's commands take no time and
++//     run as soon as the FIFO is half full, at every slice end and before any access to the
++//     engine's registers, so the FIFO reads empty, its interrupt and the GX FIFO DMA come at
++//     once and the CPU never waits on a full FIFO (a swap still holds the engine to VBlank).
++//     The engine is then idle at every slice start, so piece 1 gets its long slices in 3D
++//     scenes too. Long slices with the timed engine would hold its interrupt and DMA refills
++//     back to the slice's end (why piece 1 waits for an idle engine: Golden Sun's in-game 3D
++//     was not drawn); with no command time they come earlier, never later. Checked against
++//     Accurate (2026-12-06), the pictures stay frame for frame the same in Golden Sun (from
++//     boot through its intro, and in game), the Okamiden intro, Sonic Rush, Yoshi's Island and
++//     Pokemon White 2.
++// Not in Fast, found to change how games run and kept for tests:
++//   64 long slices with both CPUs running: the ARM7 running is no reason for a short slice.
++//     The two CPUs then take turns of a scanline instead of 64 cycles, the way a DS emulator
++//     built for speed interleaves them; what one CPU writes reaches the other up to a turn
++//     later, the ARM9's IPC writes still end its turn on the grid (piece 2). Worth 1 to 2 % of
++//     the emulation time, but the Okamiden intro runs slower with it (70 frames behind after
++//     a minute, 160 after 100 s), also when every IPC register access makes the next slice a
++//     short one, when the ARM9's halts and idle loops end a long turn at the end of the short
++//     slice they fall in, and when the ARM9's IPC FIFO words reach the ARM7 only at their send
++//     times (the pictures stay those of plain piece 64, 2026-12-06).
++//   (A piece that gave the ARM7 long slices while the ARM9 sleeps, ending them where the ARM7
++//   wakes the ARM9, schedules an event or starts a timer, was tried too: no gain measured, the
++//   Okamiden intro 20 to 40 frames behind after 100 s, and its checks cost Accurate time.)
++// Not in Fast either, found to break games in a check of 19 titles (2026-11-10):
++//   8 (RTC ticks in one event) shifts what a game reads from a hardware timer by a tick: Mario
++//     Kart DS then fills its music stream one sample off and crackles, and the Okamiden intro
++//     runs a few frames ahead; 16 (card words in 0x200 byte batches with a card DMA) moves the
++//     timing of card loads by frames (Diddy Kong Racing, Yoshi's Island, Zelda Phantom
++//     Hourglass, Sonic Rush); 32 (a DMA slice going on with the ARM9) lets a Golden Sun
++//     cutscene run up to two seconds ahead.
++// Piece 64 widens piece 1 and is for the DS only (a DSi's DSP and NDMA follow the ARM9's time).
++// For tests the environment decides instead of the setting: MELONDS_COARSE=1 forces Fast,
++// MELONDS_COARSE=0 Accurate; MELONDS_COARSE_PARTS (a mask) replaces Fast's pieces and
++// MELONDS_COARSE_SLICE its slice length.
++static constexpr u32 kFastParts = 0x87;
++namespace
++{
++struct CoarseEnvironment
++{
++    int Forced = -1;            // -1 the setting decides, 0 Accurate, 1 Fast
++    u32 Parts = kFastParts;
++    u64 SliceLen = 2130;
++    CoarseEnvironment()
++    {
++        if (const char* e = getenv("MELONDS_COARSE"); e && *e)
++            Forced = atoi(e) > 0 ? 1 : 0;
++        if (const char* p = getenv("MELONDS_COARSE_PARTS"))
++            Parts = (u32)strtoul(p, nullptr, 0);
++        // on with no piece still turns the mode on
++        if (!Parts)
++            Parts = 0x80000000u;
++        if (const char* e = getenv("MELONDS_COARSE_SLICE"))
++            SliceLen = strtoull(e, nullptr, 0);
++        if (SliceLen < (u64)kMaxIterationCycles)
++            SliceLen = kMaxIterationCycles;
++    }
++};
++const CoarseEnvironment& CoarseEnv()
++{
++    static const CoarseEnvironment env;
++    return env;
++}
++}
++
++bool NDS::SetFastMode(bool fast) noexcept
++{
++    const CoarseEnvironment& env = CoarseEnv();
++    if (env.Forced >= 0)
++        fast = env.Forced != 0;
++    u32 parts = fast ? env.Parts : 0;
++    if (ConsoleType != 0)
++        parts &= ~(u32)64;
++    if (fast && !parts)
++        parts = 0x80000000u;
++    CoarseSliceLen = env.SliceLen;
++    if (parts == CoarseParts)
++        return fast;
++    CoarseParts = parts;
++    // (between frames: no slice of the old mode is under way)
++    CoarseLong = false;
++    GPU.GPU3D.SetUntimed((parts & 128) != 0);
++#ifdef JIT_ENABLED
++    if (EnableJIT)
++        JIT.SlicePartsChanged();
++#endif
++    return fast;
++}
++
+ // timing notes
+ //
+ // * this implementation is technically wrong for VRAM
+@@ -136,6 +241,8 @@
+ 
+ NDS::~NDS() noexcept
+ {
++    // the JIT's helper may still be generating code for the CPUs going now
++    JIT.WaitForCodegen();
+     UnregisterEventFuncs(Event_Div);
+     UnregisterEventFuncs(Event_Sqrt);
+     // The destructor for each component is automatically called by the compiler
+@@ -144,6 +251,8 @@
+ 
+ void NDS::SetARM9RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswidth, int nonseq, int seq)
+ {
++    // the JIT's code generation reads this (see ARMJIT::WaitForCodegen)
++    JIT.WaitForCodegen();
+     addrstart >>= 2;
+     addrend   >>= 2;
+ 
+@@ -186,6 +295,8 @@
+ 
+ void NDS::SetARM7RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswidth, int nonseq, int seq)
+ {
++    // the JIT's code generation reads this (see ARMJIT::WaitForCodegen)
++    JIT.WaitForCodegen();
+     addrstart >>= 3;
+     addrend   >>= 3;
+ 
+@@ -437,12 +548,22 @@
+ 
+ void NDS::Reset()
+ {
++    // nothing of the old state may still be read by the JIT's code generation
++    JIT.WaitForCodegen();
+     Platform::FileHandle* f;
+     u32 i;
+ 
+     RunningGame = false;
+     LastSysClockCycles = 0;
+ 
++    {
++        static const bool spanOff = [] {
++            const char* env = getenv("MELONDS_DMA_SPAN");
++            return env && env[0] == '0';
++        }();
++        DMASpanEnabled = !spanOff && ConsoleType == 0;
++    }
++
+     // BIOS files are now loaded by the frontend
+ 
+     JIT.Reset();
+@@ -521,6 +642,10 @@
+     TimerCheckMask[1] = 0;
+     TimerTimestamp[0] = 0;
+     TimerTimestamp[1] = 0;
++    TimerCounterTime[0] = 0;
++    TimerCounterTime[1] = 0;
++    TimerOverflowAt[0] = UINT64_MAX;
++    TimerOverflowAt[1] = UINT64_MAX;
+ 
+     for (i = 0; i < 8; i++) DMAs[i].Reset();
+     memset(DMA9Fill, 0, 4*4);
+@@ -534,6 +659,7 @@
+         evt.Param = 0;
+     }
+     SchedListMask = 0;
++    SchedMinValid = false;
+ 
+     KeyInput = 0x007F03FF;
+     KeyCnt[0] = 0;
+@@ -630,6 +756,8 @@
+ 
+ bool NDS::DoSavestate(Savestate* file)
+ {
++    // a load replaces state the JIT's code generation reads
++    JIT.WaitForCodegen();
+     file->Section("NDSG");
+ 
+     u32 config = GetSavestateConfig();
+@@ -648,7 +776,28 @@
+         }
+     }
+ 
+-    file->VarArray(MainRAM, MainRAMMaxSize);
++#ifdef JIT_ENABLED
++    // the code memory before the load replaces it (see ARMJIT::BeginStateLoad)
++    if (!file->Saving)
++        JIT.BeginStateLoad();
++#endif
++
++    // a card read batch's words not taken yet go into the scheduler state
++    if (file->Saving)
++        NDSCartSlot.PrepareSavestate();
++
++    if (GPU.CapHold.Active)
++        GPU.SettleCaptureHold(GPU::CapSettle_State);
++    // a DS has 4 MB of main RAM: the rest of the 16 MB block is out of the game's
++    // reach (every access wraps with MainRAMMask) and only a load writes it, so a
++    // save can leave that part for its caller to copy in later
++    if (file->Saving && MainRAMMask + 1 < MainRAMMaxSize)
++    {
++        file->VarArray(MainRAM, MainRAMMask + 1);
++        file->DeferArray(MainRAM + MainRAMMask + 1, MainRAMMaxSize - (MainRAMMask + 1));
++    }
++    else
++        file->VarArray(MainRAM, MainRAMMaxSize);
+     file->VarArray(SharedWRAM, SharedWRAMSize);
+     file->VarArray(ARM7WRAM, ARM7WRAMSize);
+ 
+@@ -682,8 +831,40 @@
+     file->Var16(&DivCnt);
+     file->Var16(&SqrtCnt);
+ 
++    // The divider's and the square root unit's operands and results, in the
++    // state from 14.1 on. Games read them back (the SDK's interrupt code
++    // keeps them in a context in main RAM, a division still running finishes
++    // from them), and a load of a state without them used to leave whatever
++    // the console had before: the session's last operands after a load in a
++    // running session, zeros after a fresh start. An older state sets them to
++    // zero, as a fresh start has them.
++    if (file->Saving || file->IsAtLeastVersion(14, 1))
++    {
++        file->VarArray(DivNumerator, sizeof(DivNumerator));
++        file->VarArray(DivDenominator, sizeof(DivDenominator));
++        file->VarArray(DivQuotient, sizeof(DivQuotient));
++        file->VarArray(DivRemainder, sizeof(DivRemainder));
++        file->VarArray(SqrtVal, sizeof(SqrtVal));
++        file->Var32(&SqrtRes);
++    }
++    else
++    {
++        memset(DivNumerator, 0, sizeof(DivNumerator));
++        memset(DivDenominator, 0, sizeof(DivDenominator));
++        memset(DivQuotient, 0, sizeof(DivQuotient));
++        memset(DivRemainder, 0, sizeof(DivRemainder));
++        memset(SqrtVal, 0, sizeof(SqrtVal));
++        SqrtRes = 0;
++    }
++
+     file->Var32(&CPUStop);
+ 
++    if (file->Saving)
++    {
++        // the counters as the per-slice update had them
++        SyncTimers(0);
++        SyncTimers(1);
++    }
+     for (int i = 0; i < 8; i++)
+     {
+         Timer* timer = &Timers[i];
+@@ -695,6 +876,14 @@
+     }
+     file->VarArray(TimerCheckMask, 2*sizeof(u8));
+     file->VarArray(TimerTimestamp, 2*sizeof(u64));
++    if (!file->Saving)
++    {
++        for (u32 cpu = 0; cpu < 2; cpu++)
++        {
++            TimerCounterTime[cpu] = TimerTimestamp[cpu];
++            UpdateTimerOverflow(cpu);
++        }
++    }
+ 
+     file->VarArray(DMA9Fill, 4*sizeof(u32));
+ 
+@@ -707,6 +896,7 @@
+         file->Var32(&evt.Param);
+     }
+     file->Var32(&SchedListMask);
++    SchedMinValid = false;
+     file->Var64(&ARM9Timestamp);
+     file->Var64(&ARM9Target);
+     file->Var64(&ARM7Timestamp);
+@@ -763,13 +953,30 @@
+         SPU.SetPowerCnt(PowerControl7 & 0x0001);
+         Wifi.SetPowerCnt(PowerControl7 & 0x0002);
+ 
++        // A CPU's IRQ line is not in the state: it follows IME, IE and IF
++        // (IE2 and IF2 on the DSi), so it is set from the loaded registers
++        // here. Left as it was, a load in a running session kept the line of
++        // the moment before the load: with an IRQ pending then, the loaded
++        // game took one at once that the same state loaded at the start never
++        // takes (the JIT looks at the line only between blocks, so it is
++        // often still up at the end of a frame). The idle loop flag is the
++        // JIT's for the slice it is set in: none is pending after a load
++        UpdateIRQ(0);
++        UpdateIRQ(1);
++        ARM9.IdleLoop = 0;
++        ARM7.IdleLoop = 0;
++
+ #ifdef JIT_ENABLED
+-        JIT.Reset();
++        JIT.EndStateLoad();
+ #endif
+     }
+ 
+     file->Finish();
+ 
++    // saving leaves the running console as it was
++    if (file->Saving)
++        NDSCartSlot.FinishSavestate();
++
+     return true;
+ }
+ 
+@@ -813,23 +1020,33 @@
+     ARM9BIOSNative = CRC32(ARM9BIOS.data(), ARM9BIOS.size()) == ARM9BIOSCRC32;
+ }
+ 
+-u64 NDS::NextTarget()
++u64 NDS::SchedMinUpdate()
+ {
+     u64 minEvent = UINT64_MAX;
+ 
++    // only the scheduled events are visited
+     u32 mask = SchedListMask;
+-    for (int i = 0; i < Event_MAX; i++)
++    while (mask)
+     {
+-        if (!mask) break;
+-        if (mask & 0x1)
+-        {
+-            if (SchedList[i].Timestamp < minEvent)
+-                minEvent = SchedList[i].Timestamp;
+-        }
++        int i = __builtin_ctz(mask);
++        mask &= mask - 1;
+ 
+-        mask >>= 1;
++        if (SchedList[i].Timestamp < minEvent)
++            minEvent = SchedList[i].Timestamp;
+     }
+ 
++    SchedMinTimestamp = minEvent;
++    SchedMinValid = true;
++    return minEvent;
++}
++
++u64 NDS::NextTarget()
++{
++    u64 minEvent = SchedMinValid ? SchedMinTimestamp : SchedMinUpdate();
++
++    if (CoarseSlices()) [[unlikely]]
++        return CoarseTarget(minEvent);
++
+     u64 max = SysTimestamp + kMaxIterationCycles;
+ 
+     if (minEvent < max + kIterationCycleMargin)
+@@ -838,29 +1055,232 @@
+     return max;
+ }
+ 
++// Both CPUs halted with no interrupt pending, no DMA, an idle geometry
++// engine and no timer about to overflow: every slice until the next event
++// only moves the timestamps and timer counters forward, by the same amounts
++// the slice loop in RunFrame would. Those slices are applied here in one go,
++// the slice holding the next event or timer overflow still runs normally.
++void NDS::SkipHaltedSlices()
++{
++    if (CPUStop || ARM9.Halted != 1 || ARM7.Halted != 1)
++        return;
++
++    u64 s = SysTimestamp;
++    if (ARM9Timestamp != (s << ARM9ClockShift) || ARM7Timestamp != s ||
++        TimerTimestamp[0] != s || TimerTimestamp[1] != s)
++        return;
++
++    if (HaltInterrupted(0) || HaltInterrupted(1) || !GPU.GPU3D.IsIdle())
++        return;
++
++    u64 minEvent = SchedMinValid ? SchedMinTimestamp : SchedMinUpdate();
++    const u64 sliceWithMargin = kMaxIterationCycles + kIterationCycleMargin;
++    if (minEvent < s + sliceWithMargin)
++        return;
++
++    // slices that end on SysTimestamp + kMaxIterationCycles, before the next event
++    u64 slices = (minEvent - s - sliceWithMargin) / kMaxIterationCycles + 1;
++
++    // no timer may overflow at the last skipped slice's end
++    for (u32 cpu = 0; cpu < 2; cpu++)
++    {
++        u64 ovf = TimerOverflowAt[cpu];
++        if (ovf <= s)
++            return;
++        u64 room = (ovf - 1 - s) / kMaxIterationCycles;
++        if (room < slices)
++            slices = room;
++    }
++
++    if (slices == 0)
++        return;
++
++    u64 t = s + slices * kMaxIterationCycles;
++
++    ARM9Target = t << ARM9ClockShift;
++    ARM9Timestamp = ARM9Target;
++    TimerTimestamp[0] = t;
++    GPU.GPU3D.Timestamp = t;
++    ARM7Target = t;
++    ARM7Timestamp = t;
++    TimerTimestamp[1] = t;
++    CurCPU = 1;
++    SysTimestamp = t;
++}
++
++// While an ARM9 DMA runs, the slices are the DMA's words up to the target, then the
++// slice end (timers, geometry engine, ARM7, events) and the next target. When the ARM7
++// is halted without an interrupt and nothing is due at this slice end (no event, no timer
++// overflowing), the slice end only moves the times and runs the geometry engine; the next
++// slice starts with this channel again when it is the lowest ARM9 DMA running and nothing
++// else stops the CPU. That slice end and the next slice's start are made here, the same
++// steps SliceEnd and SliceStart make, and the channel goes on with its words: the words,
++// their times and every run of the geometry engine are the same, without leaving the
++// DMA's loop for each slice. The geometry engine's run can only start a GX FIFO DMA or
++// let a stalled FIFO go, which the checks rule out.
++bool NDS::DMASliceBoundary(u32 num)
++{
++    if (!DMASpanOn)
++        return false;
++
++    const u32 stop = CPUStop;
++    if ((stop & ~(u32)0xF) || (stop & ((1u << num) - 1)))
++        return false;
++    if (ARM7.Halted != 1 || HaltInterrupted(1) || !Running)
++        return false;
++
++    const u64 t = ARM9Timestamp >> ARM9ClockShift;
++    if (t >= TimerOverflowAt[0])
++        return false;
++    const bool moveARM7 = ARM7Timestamp < t;
++    if (moveARM7 && t >= TimerOverflowAt[1])
++        return false;
++
++    const u64 minEvent = SchedMinValid ? SchedMinTimestamp : SchedMinUpdate();
++    if (minEvent <= t)
++        return false;
++
++    GPU3D& gx = GPU.GPU3D;
++    if (!gx.IsIdle() && (gx.CmdStallQueue.NumOccupied || !GXFIFODMAsAllRunning()))
++        return false;
++
++    // SliceEnd: RunTimers(0) with no overflow, the geometry engine, the halted ARM7
++    // moved to t (RunTimers(1) with no overflow), RunSystem with nothing due
++    TimerTimestamp[0] = t;
++    SliceEndGX();
++    CurCPU = 1;
++    if (moveARM7)
++    {
++        ARM7Target = t;
++        ARM7Timestamp = t;
++        TimerTimestamp[1] = t;
++    }
++    SysTimestamp = t;
++
++    // SliceStart: the CPU is stopped, so SkipHaltedSlices has nothing to skip
++    ARM9Target = NextTarget() << ARM9ClockShift;
++    CurCPU = 0;
++    return true;
++}
++
+ void NDS::RunSystem(u64 timestamp)
+ {
+     SysTimestamp = timestamp;
++    // (everything this console sends from here on, the events due now included, is stamped
++    // this time or later, see NDS.h)
++    LinkClock.store(timestamp, std::memory_order_relaxed);
++
++    // nothing is due yet, which is the case for most slices
++    if (SchedMinValid && SchedMinTimestamp > timestamp)
++        return;
+ 
++    // walks the events that were scheduled on entry, lowest id first,
++    // events scheduled by a handler are picked up on the next call
+     u32 mask = SchedListMask;
+-    for (int i = 0; i < Event_MAX; i++)
++    while (mask)
+     {
+-        if (!mask) break;
+-        if (mask & 0x1)
+-        {
+-            SchedEvent& evt = SchedList[i];
++        int i = __builtin_ctz(mask);
++        mask &= mask - 1;
+ 
+-            if (evt.Timestamp <= SysTimestamp)
+-            {
+-                SchedListMask &= ~(1<<i);
++        SchedEvent& evt = SchedList[i];
+ 
+-                EventFunc func = evt.Funcs[evt.FuncID];
+-                func(evt.That, evt.Param);
+-            }
++        if (evt.Timestamp <= SysTimestamp)
++        {
++            SchedListMask &= ~(1<<i);
++            SchedMinValid = false;
++
++            EventFunc func = evt.Funcs[evt.FuncID];
++            func(evt.That, evt.Param);
+         }
++    }
++}
+ 
+-        mask >>= 1;
++u64 NDS::CoarseTarget(u64 minEvent) noexcept
++{
++    const u64 now = SysTimestamp;
++    CoarseSliceStart = now;
++
++    // the normal slice (NextTarget's rule) while the ARM9 is halted (not held by a DMA), the
++    // ARM7 runs or has an interrupt to take, or the geometry engine has work: the ARM7 would
++    // see the ARM9's writes late, and the FIFO interrupt and its DMA refills would come only
++    // at the slice's end (Golden Sun's in-game 3D stops being drawn). Piece 64 lets the ARM7
++    // run beside a long slice.
++    if ((ARM9.Halted && !(CPUStop & CPUStop_DMA9)) ||
++        (!(CoarseParts & 64) && (ARM7.Halted != 1 || HaltInterrupted(1))) ||
++        !GPU.GPU3D.IsIdle())
++    {
++        CoarseLong = false;
++        const u64 max = now + kMaxIterationCycles;
++        return minEvent < max + kIterationCycleMargin ? minEvent : max;
++    }
++
++    u64 max = now + CoarseSliceLen;
++    if (minEvent < max + kIterationCycleMargin)
++    {
++        CoarseLong = minEvent > now + kMaxIterationCycles + kIterationCycleMargin;
++        return minEvent;
++    }
++
++    // a timer overflow (and its interrupt) is handled at the end of the short slice it would
++    // fall in
++    for (u32 cpu = 0; cpu < 2; cpu++)
++    {
++        u64 ovf = TimerOverflowAt[cpu];
++        if (ovf <= now)
++            continue;
++        ovf = CoarseGrid(ovf);
++        if (ovf < max)
++            max = ovf;
+     }
++    CoarseLong = max > now + kMaxIterationCycles;
++    return max;
++}
++
++// the end of the short slice t falls in, counted from the long slice's start
++u64 NDS::CoarseGrid(u64 t) const noexcept
++{
++    const u64 start = CoarseSliceStart;
++    if (t <= start)
++        return start;
++    // no overflow to come (UINT64_MAX, no timer running): rounding up would wrap to a time
++    // long past and the slice would never end anywhere else
++    if (t > UINT64_MAX - kMaxIterationCycles)
++        return t;
++    return start + ((t - start + kMaxIterationCycles - 1) / kMaxIterationCycles) * kMaxIterationCycles;
++}
++
++// A timer the ARM9 started or changed in its long slice: its overflow is handled at the end of
++// the short slice it falls in, as at a slice start (CoarseTarget)
++void NDS::CoarseTimerMoved(u32 cpu) noexcept
++{
++    if (cpu != 0 || CurCPU != 0)
++        return;
++    const u64 at = CoarseGrid(TimerOverflowAt[0]);
++    if (at < (ARM9Target >> ARM9ClockShift))
++        ARM9Target = at << ARM9ClockShift;
++}
++
++// the ARM9 touched what the ARM7 shares with it, or armed the GX FIFO interrupt: a long slice
++// ends at the end of the short slice this falls in (counted from the slice's start)
++void NDS::CoarseSync() noexcept
++{
++    if (!CoarseLong || CurCPU != 0)
++        return;
++    const u64 step = (u64)kMaxIterationCycles << ARM9ClockShift;
++    const u64 start = CoarseSliceStart << ARM9ClockShift;
++    u64 t = ARM9Timestamp;
++    if (t > start)
++        t = start + ((t - start + step - 1) / step) * step;
++    if (t < ARM9Target)
++        ARM9Target = t;
++}
++
++// at the ARM9's IPC register cases (IPCSYNC, IPCFIFOCNT, the FIFO send and receive ports)
++// and GXSTAT writes, so other registers pay nothing for it
++inline void NDS::CoarseIPCSync() noexcept
++{
++    if (CoarseIPC()) [[unlikely]]
++        CoarseSync();
+ }
+ 
+ u64 NDS::NextTargetSleep()
+@@ -904,6 +1324,7 @@
+                 if (evt.Timestamp <= SysTimestamp)
+                 {
+                     SchedListMask &= ~(1<<i);
++                    SchedMinValid = false;
+ 
+                     EventFunc func = evt.Funcs[evt.FuncID];
+                     func(evt.That, evt.Param);
+@@ -915,6 +1336,7 @@
+             if (SchedList[i].Timestamp <= SysTimestamp)
+             {
+                 SchedList[i].Timestamp += offset;
++                SchedMinValid = false;
+             }
+         }
+ 
+@@ -922,11 +1344,280 @@
+     }
+ }
+ 
++// The slice loop of RunFrame in three pieces: SliceStart sets the next
++// slice's target, SliceARM9 does what the ARM9 does in it when that is not
++// running code (returns true when ARM9.Execute is to be called), SliceEnd
++// brings the timers, the geometry engine and the ARM7 to the time the ARM9
++// got to and runs the events due. JitSliceEnd runs the same pieces.
++template <CPUExecuteMode cpuMode>
++[[gnu::always_inline]] inline void NDS::SliceStart()
++{
++    // a halted CPU without a pending interrupt only has its time moved
++    // to its target by Execute(), done here without the call
++    constexpr bool fastHalt = cpuMode != CPUExecuteMode::InterpreterGDB;
++
++    if (fastHalt && ConsoleType == 0 && !CPUStop &&
++        ARM9.Halted == 1 && ARM7.Halted == 1)
++        SkipHaltedSlices();
++
++    u64 target = NextTarget();
++    ARM9Target = target << ARM9ClockShift;
++    CurCPU = 0;
++}
++
++template <CPUExecuteMode cpuMode>
++[[gnu::always_inline]] inline bool NDS::SliceARM9()
++{
++    constexpr bool fastHalt = cpuMode != CPUExecuteMode::InterpreterGDB;
++
++    if (CPUStop) [[unlikely]]
++    {
++        if (CPUStop & CPUStop_GXStall)
++        {
++            // GXFIFO stall
++            s32 cycles = GPU.GPU3D.CyclesToRunFor();
++
++            ARM9Timestamp = std::min(ARM9Target, ARM9Timestamp+(cycles<<ARM9ClockShift));
++            return false;
++        }
++        else if (CPUStop & CPUStop_DMA9)
++        {
++            // a channel's CPUStop bit is set exactly while it runs (Start sets
++            // both, Run9 clears both), and Run() returns at once for one that does
++            // not: only the ones with their bit set are called, the bits read
++            // again before each as the calls in turn would find them
++            if (CPUStop & (1<<0)) DMAs[0].Run();
++            if ((CPUStop & (CPUStop_GXStall | (1<<1))) == (1<<1)) DMAs[1].Run();
++            if ((CPUStop & (CPUStop_GXStall | (1<<2))) == (1<<2)) DMAs[2].Run();
++            if ((CPUStop & (CPUStop_GXStall | (1<<3))) == (1<<3)) DMAs[3].Run();
++            if (ConsoleType == 1)
++            {
++                auto& dsi = dynamic_cast<melonDS::DSi&>(*this);
++                dsi.RunNDMAs(0);
++            }
++            if (!CoarseDMAGoOn() || ConsoleType != 0)
++                return false;
++
++            // MELONDS_COARSE: the slice goes on with the channels started meanwhile (a card
++            // DMA restarted for its next word) and then with the ARM9's code, up to its target
++            for (;;)
++            {
++                if (ARM9Timestamp >= ARM9Target || (CPUStop & CPUStop_GXStall))
++                    return false;
++                if (!(CPUStop & CPUStop_DMA9))
++                    break;
++                const u64 before = ARM9Timestamp;
++                if (CPUStop & (1<<0)) DMAs[0].Run();
++                if ((CPUStop & (CPUStop_GXStall | (1<<1))) == (1<<1)) DMAs[1].Run();
++                if ((CPUStop & (CPUStop_GXStall | (1<<2))) == (1<<2)) DMAs[2].Run();
++                if ((CPUStop & (CPUStop_GXStall | (1<<3))) == (1<<3)) DMAs[3].Run();
++                if (ARM9Timestamp == before)
++                    return false;
++            }
++            if (CPUStop)
++                return false;
++        }
++    }
++
++    if (fastHalt && ARM9.Halted == 1 && !HaltInterrupted(0))
++    {
++        ARM9Timestamp = ARM9Target;
++        return false;
++    }
++    return true;
++}
++
++template <CPUExecuteMode cpuMode>
++[[gnu::always_inline]] inline void NDS::SliceEnd()
++{
++    constexpr bool fastHalt = cpuMode != CPUExecuteMode::InterpreterGDB;
++
++    RunTimers(0);
++
++    // what GPU3D::Run() does when the geometry engine has nothing to do
++    SliceEndGX();
++
++    u64 target = ARM9Timestamp >> ARM9ClockShift;
++
++    CurCPU = 1;
++
++    while (ARM7Timestamp < target)
++    {
++        ARM7Target = target; // might be changed by a reschedule
++
++        if (CPUStop & CPUStop_DMA7) [[unlikely]]
++        {
++            DMAs[4].Run();
++            DMAs[5].Run();
++            DMAs[6].Run();
++            DMAs[7].Run();
++            if (ConsoleType == 1)
++            {
++                auto& dsi = dynamic_cast<melonDS::DSi&>(*this);
++                dsi.RunNDMAs(1);
++            }
++        }
++        else if (fastHalt && ARM7.Halted == 1 && !HaltInterrupted(1))
++            ARM7Timestamp = target;
++        else
++        {
++            ARM7.Execute<cpuMode>();
++        }
++
++        RunTimers(1);
++    }
++
++    // RunSystem() with nothing due only sets the time
++    if (SchedMinValid && SchedMinTimestamp > target)
++        SysTimestamp = target;
++    else
++        RunSystem(target);
++}
++
++#ifdef JIT_ENABLED
++// what ARMv5::Execute<JIT> does before its block loop (defined here to be
++// inlined into JitSliceEnd): false when the CPU stays halted. JitEntryBase
++// and JitMemBase are the same for as long as the JIT exists: JitSliceEnd,
++// running inside the ARM_Dispatch of an Execute that set them, leaves them
++// (bases = false).
++template <bool bases>
++[[gnu::always_inline]] inline bool ARMv5::JitSliceStart()
++{
++    if (Halted)
++    {
++        if (Halted == 2)
++        {
++            Halted = 0;
++        }
++        else if (NDS.HaltInterrupted(0))
++        {
++            Halted = 0;
++            if (NDS.IME[0] & 0x1)
++                TriggerIRQ();
++        }
++        else
++        {
++            NDS.ARM9Timestamp = NDS.ARM9Target;
++            return false;
++        }
++    }
++
++    if constexpr (bases)
++    {
++        NDS.JIT.ABStep();
++        JitEntryBase = NDS.JIT.GetEntryBase();
++        JitMemBase = NDS.JIT.Memory.GetFastMemStart(0);
++    }
++    else if (JitSliceGo & JitSliceAB) [[unlikely]]
++    {
++        // ABStep does nothing without the A/B (JitSliceGo has it)
++        NDS.JIT.ABStep();
++    }
++    return true;
++}
++
++bool ARMv5::JitExecuteStart()
++{
++    return JitSliceStart<true>();
++}
++
++// From ARM_Ret when the ARM9 of a DS stops for an IRQ it takes (its stop
++// request holds only the IRQ), the block's cycles in Cycles: what the block
++// loop of ARMv5::Execute does then, TriggerIRQ, the cycles into the
++// timestamp at the end of the loop's turn, and on at the top of the loop
++// when the slice goes on (1: ARM_Ret looks up the next block; 0: the slice
++// ends there, Cycles = 0).
++extern "C" u32 ARMJIT_TakeIRQ(ARM* cpu)
++{
++    melonDS::NDS& nds = cpu->NDS;
++    nds.ARM9.TriggerIRQ();
++    nds.ARM9Timestamp += nds.ARM9.Cycles;
++    nds.ARM9.Cycles = 0;
++    if (nds.ARM9Timestamp >= nds.ARM9Target)
++        return 0;
++    if (nds.ARM9.ITCMSize != nds.ARM9.JitITCMSize) [[unlikely]]
++        nds.JIT.MappingChanged();
++    return 1;
++}
++
++// Called by ARM_Ret (ARMJIT_A64/ARMJIT_Linkage.S) when the ARM9 of a DS gets
++// to the end of a slice in compiled code, with all of its state in the CPU
++// (the CPSR, r0-r3 and Cycles too) as ARMv5::Execute would leave it there:
++// the timestamp at or past the target (or the CPU halted, or an idle loop
++// left), StopExecution clear or holding an IRQ the CPU masks. This goes on
++// with RunFrame's slice loop from there, slice after slice, for as long as
++// the ARM9 does not run code (halted, a DMA, a stalled geometry FIFO), and
++// returns true when the ARM9 is to run code again: ARM_Ret then takes up
++// the CPU's state again and looks up its next block as Execute's loop
++// would. It returns false where RunFrame's loop ends (the frame done, sleep,
++// the console stopped), with ARM9.JitSliceDone set: Execute then returns at
++// once and RunFrame goes on after the end of that slice.
++bool NDS::JitSliceEnd()
++{
++    constexpr CPUExecuteMode mode = CPUExecuteMode::JIT;
++    for (;;)
++    {
++        SliceEnd<mode>();
++
++        if ((CPUStop & CPUStop_Sleep) || !Running || GPU.TotalScanlines != 0)
++        {
++            ARM9.JitSliceDone = 1;
++            return false;
++        }
++
++        SliceStart<mode>();
++        if (SliceARM9<mode>() && ARM9.JitSliceStart<false>() && ARM9Timestamp < ARM9Target)
++        {
++            // the top of Execute's block loop
++            if (ARM9.ITCMSize != ARM9.JitITCMSize) [[unlikely]]
++                JIT.MappingChanged();
++            return true;
++        }
++    }
++}
++
++// The pointers ARM_Ret's own slice end uses (ARMJIT_Linkage.S, .Lquick) and
++// the layout it reads them with: the NDS fields from ARM9Timestamp (the ARM9's
++// JitTimestamp) and from SchedListMask on, the geometry engine's fields.
++void NDS::JitQuickSliceSetup(ARM* cpu)
++{
++#if defined(__aarch64__)
++    static_assert(offsetof(NDS, ARM9Target) - offsetof(NDS, ARM9Timestamp) == NDS_ARM9Target_rel, "");
++    static_assert(offsetof(NDS, ARM7Timestamp) - offsetof(NDS, ARM9Timestamp) == NDS_ARM7Timestamp_rel, "");
++    static_assert(offsetof(NDS, ARM7Target) - offsetof(NDS, ARM9Timestamp) == NDS_ARM7Target_rel, "");
++    static_assert(offsetof(NDS, ARM9ClockShift) - offsetof(NDS, ARM9Timestamp) == NDS_ARM9ClockShift_rel, "");
++    static_assert(offsetof(NDS, IE) + 4 - offsetof(NDS, ARM9Timestamp) == NDS_IE1_rel, "");
++    static_assert(offsetof(NDS, IF) + 4 - offsetof(NDS, ARM9Timestamp) == NDS_IF1_rel, "");
++    static_assert(offsetof(NDS, CPUStop) - offsetof(NDS, ARM9Timestamp) == NDS_CPUStop_rel, "");
++    static_assert(offsetof(NDS, SchedMinTimestamp) - offsetof(NDS, SchedListMask) == NDS_SchedMinTimestamp_rel, "");
++    static_assert(offsetof(NDS, SchedMinValid) - offsetof(NDS, SchedListMask) == NDS_SchedMinValid_rel, "");
++    static_assert(offsetof(NDS, Running) - offsetof(NDS, SchedListMask) == NDS_Running_rel, "");
++    static_assert(offsetof(NDS, SysTimestamp) - offsetof(NDS, SchedListMask) == NDS_SysTimestamp_rel, "");
++    static_assert(offsetof(NDS, TimerTimestamp) - offsetof(NDS, SchedListMask) == NDS_TimerTimestamp_rel, "");
++    static_assert(offsetof(NDS, TimerOverflowAt) - offsetof(NDS, SchedListMask) == NDS_TimerOverflowAt_rel, "");
++    static_assert(sizeof(SchedMinValid) == 1 && sizeof(Running) == 1, "read together as a halfword");
++    GPU3D::CheckJitOffsets();
++#endif
++    cpu->JitQuickSched = (u8*)&SchedListMask;
++    cpu->JitQuickGX = (u8*)&GPU.GPU3D;
++    cpu->JitQuickFlush = (u32*)GPU.GPU3D.FlushRequestField();
++    cpu->JitQuickARM7 = (u8*)&ARM7;
++}
++
++// 1 when the ARM9 goes on with its next block (a u32 for the cbz in ARM_Ret)
++extern "C" u32 ARMJIT_SliceEnd(ARM* cpu)
++{
++    return cpu->NDS.JitSliceEnd() ? 1 : 0;
++}
++#endif
++
+ template <CPUExecuteMode cpuMode>
+ u32 NDS::RunFrame()
+ {
+     Current = this;
+ 
++    DMASpanOn = DMASpanEnabled && cpuMode != CPUExecuteMode::InterpreterGDB;
++
+     FrameStartTimestamp = SysTimestamp;
+ 
+     GPU.TotalScanlines = 0;
+@@ -951,8 +1642,15 @@
+ 
+                 ARM9Timestamp = target << ARM9ClockShift;
+                 ARM7Timestamp = target;
++                // the counters don't move while asleep
++                SyncTimers(0);
++                SyncTimers(1);
+                 TimerTimestamp[0] = target;
+                 TimerTimestamp[1] = target;
++                TimerCounterTime[0] = target;
++                TimerCounterTime[1] = target;
++                UpdateTimerOverflow(0);
++                UpdateTimerOverflow(1);
+                 GPU.GPU3D.Timestamp = target;
+                 RunSystemSleep(target);
+ 
+@@ -979,65 +1677,17 @@
+ 
+             while (Running && GPU.TotalScanlines==0)
+             {
+-                u64 target = NextTarget();
+-                ARM9Target = target << ARM9ClockShift;
+-                CurCPU = 0;
+-
+-                if (CPUStop & CPUStop_GXStall)
+-                {
+-                    // GXFIFO stall
+-                    s32 cycles = GPU.GPU3D.CyclesToRunFor();
+-
+-                    ARM9Timestamp = std::min(ARM9Target, ARM9Timestamp+(cycles<<ARM9ClockShift));
+-                }
+-                else if (CPUStop & CPUStop_DMA9)
+-                {
+-                    DMAs[0].Run();
+-                    if (!(CPUStop & CPUStop_GXStall)) DMAs[1].Run();
+-                    if (!(CPUStop & CPUStop_GXStall)) DMAs[2].Run();
+-                    if (!(CPUStop & CPUStop_GXStall)) DMAs[3].Run();
+-                    if (ConsoleType == 1)
+-                    {
+-                        auto& dsi = dynamic_cast<melonDS::DSi&>(*this);
+-                        dsi.RunNDMAs(0);
+-                    }
+-                }
+-                else
+-                {
++                SliceStart<cpuMode>();
++                if (SliceARM9<cpuMode>())
+                     ARM9.Execute<cpuMode>();
+-                }
+-
+-                RunTimers(0);
+-                GPU.GPU3D.Run();
+-
+-                target = ARM9Timestamp >> ARM9ClockShift;
+-                CurCPU = 1;
+ 
+-                while (ARM7Timestamp < target)
+-                {
+-                    ARM7Target = target; // might be changed by a reschedule
+-
+-                    if (CPUStop & CPUStop_DMA7)
+-                    {
+-                        DMAs[4].Run();
+-                        DMAs[5].Run();
+-                        DMAs[6].Run();
+-                        DMAs[7].Run();
+-                        if (ConsoleType == 1)
+-                        {
+-                            auto& dsi = dynamic_cast<melonDS::DSi&>(*this);
+-                            dsi.RunNDMAs(1);
+-                        }
+-                    }
+-                    else
+-                    {
+-                        ARM7.Execute<cpuMode>();
+-                    }
+-
+-                    RunTimers(1);
+-                }
+-
+-                RunSystem(target);
++#ifdef JIT_ENABLED
++                // the end of a slice the ARM9 finished in compiled code, run by JitSliceEnd
++                if (cpuMode == CPUExecuteMode::JIT && ARM9.JitSliceDone) [[unlikely]]
++                    ARM9.JitSliceDone = 0;
++                else
++#endif
++                    SliceEnd<cpuMode>();
+ 
+                 if (CPUStop & CPUStop_Sleep)
+                 {
+@@ -1059,7 +1709,11 @@
+         break;
+     }
+ 
++    GPU.GetRenderer().FrameReturned();
++
+     // Ensure the last audio samples produced for this frame are available to the frontend immediately
++    // (with batched sound events, the samples due by now are made first)
++    SPU.CatchUpTo(SysTimestamp);
+     SPU.BufferAudio();
+ 
+     // In the context of TASes, frame count is traditionally the primary measure of emulated time,
+@@ -1076,20 +1730,30 @@
+ 
+ u32 NDS::RunFrame()
+ {
++    // (the card keep-awake only looks whether it moved: a second console linked in the same
++    // process adds its frames too)
++    NDSCart::ROMFramesRun.fetch_add(1, std::memory_order_relaxed);
++    if (FrameHook) [[unlikely]]
++        FrameHook(*this, false, FrameHookCtx);
++    u32 lines;
+ #ifdef JIT_ENABLED
+     if (EnableJIT)
+-        return RunFrame<CPUExecuteMode::JIT>();
++        lines = RunFrame<CPUExecuteMode::JIT>();
+     else
+ #endif
+ #ifdef GDBSTUB_ENABLED
+     if (EnableGDBStub)
+     {
+-        return RunFrame<CPUExecuteMode::InterpreterGDB>();
++        lines = RunFrame<CPUExecuteMode::InterpreterGDB>();
+     } else
+ #endif
+     {
+-        return RunFrame<CPUExecuteMode::Interpreter>();
++        lines = RunFrame<CPUExecuteMode::Interpreter>();
+     }
++    LinkClock.store(SysTimestamp, std::memory_order_relaxed);
++    if (FrameHook) [[unlikely]]
++        FrameHook(*this, true, FrameHookCtx);
++    return lines;
+ }
+ 
+ void NDS::Reschedule(u64 target)
+@@ -1152,12 +1816,16 @@
+     evt.Param = param;
+ 
+     SchedListMask |= (1<<id);
++    if (SchedMinValid && evt.Timestamp < SchedMinTimestamp)
++        SchedMinTimestamp = evt.Timestamp;
+ 
+     Reschedule(evt.Timestamp);
+ }
+ 
+ void NDS::CancelEvent(u32 id)
+ {
++    if ((SchedListMask & (1<<id)) && SchedList[id].Timestamp == SchedMinTimestamp)
++        SchedMinValid = false;
+     SchedListMask &= ~(1<<id);
+ }
+ 
+@@ -1295,6 +1963,8 @@
+ {
+     if (val == WRAMCnt)
+         return;
++    // the JIT's code generation reads this (see ARMJIT::WaitForCodegen)
++    JIT.WaitForCodegen();
+ 
+     JIT.Memory.RemapSWRAM();
+ 
+@@ -1694,22 +2364,49 @@
+     }
+ }
+ 
+-void NDS::RunTimers(u32 cpu)
++void NDS::SyncTimers(u32 cpu)
+ {
+     u32 timermask = TimerCheckMask[cpu];
+-    s32 cycles;
+ 
+-    if (cpu == 0)
+-        cycles = (ARM9Timestamp >> ARM9ClockShift) - TimerTimestamp[0];
+-    else
+-        cycles = ARM7Timestamp - TimerTimestamp[1];
++    if (timermask)
++    {
++        // no counter can cross 1<<26 between TimerCounterTime and the earlier
++        // calls, so one step over the whole span gives the same counters
++        s32 cycles = (s32)(TimerTimestamp[cpu] - TimerCounterTime[cpu]);
+ 
+-    if (timermask & 0x1) RunTimer((cpu<<2)+0, cycles);
+-    if (timermask & 0x2) RunTimer((cpu<<2)+1, cycles);
+-    if (timermask & 0x4) RunTimer((cpu<<2)+2, cycles);
+-    if (timermask & 0x8) RunTimer((cpu<<2)+3, cycles);
++        if (timermask & 0x1) RunTimer((cpu<<2)+0, cycles);
++        if (timermask & 0x2) RunTimer((cpu<<2)+1, cycles);
++        if (timermask & 0x4) RunTimer((cpu<<2)+2, cycles);
++        if (timermask & 0x8) RunTimer((cpu<<2)+3, cycles);
++    }
+ 
+-    TimerTimestamp[cpu] += cycles;
++    TimerCounterTime[cpu] = TimerTimestamp[cpu];
++    UpdateTimerOverflow(cpu);
++}
++
++void NDS::UpdateTimerOverflow(u32 cpu)
++{
++    // a counter overflows on the first call whose span takes it to 1<<26:
++    // after ceil(((1<<26) - Counter) / (1<<CycleShift)) cycles
++    u64 at = UINT64_MAX;
++    u32 timermask = TimerCheckMask[cpu];
++    while (timermask)
++    {
++        int i = __builtin_ctz(timermask);
++        timermask &= timermask - 1;
++
++        const Timer& timer = Timers[(cpu << 2) + i];
++        u32 step = 1u << timer.CycleShift;
++        u64 left = 0;
++        if (timer.Counter < (1u << 26))
++            left = ((1u << 26) - timer.Counter + step - 1) >> timer.CycleShift;
++        u64 t = TimerCounterTime[cpu] + left;
++        if (t < at)
++            at = t;
++    }
++    TimerOverflowAt[cpu] = at;
++    if (CoarseLong) [[unlikely]]
++        CoarseTimerMoved(cpu);
+ }
+ 
+ const s32 TimerPrescaler[4] = {0, 6, 8, 10};
+@@ -1717,6 +2414,7 @@
+ u16 NDS::TimerGetCounter(u32 timer)
+ {
+     RunTimers(timer>>2);
++    SyncTimers(timer>>2);
+     u32 ret = Timers[timer].Counter;
+ 
+     return ret >> 10;
+@@ -1729,6 +2427,7 @@
+     u16 newstart = cnt & (1<<7);
+ 
+     RunTimers(id>>2);
++    SyncTimers(id>>2);
+ 
+     timer->Cnt = cnt;
+     timer->CycleShift = 10 - TimerPrescaler[cnt & 0x03];
+@@ -1742,6 +2441,8 @@
+         TimerCheckMask[id>>2] |= 0x01 << (id&0x3);
+     else
+         TimerCheckMask[id>>2] &= ~(0x01 << (id&0x3));
++
++    UpdateTimerOverflow(id>>2);
+ }
+ 
+ 
+@@ -1770,11 +2471,13 @@
+ 
+ void NDS::CheckDMAs(u32 cpu, u32 mode)
+ {
++    // Start() returns at once for a running DMA
+     cpu <<= 2;
+-    DMAs[cpu+0].StartIfNeeded(mode);
+-    DMAs[cpu+1].StartIfNeeded(mode);
+-    DMAs[cpu+2].StartIfNeeded(mode);
+-    DMAs[cpu+3].StartIfNeeded(mode);
++    for (u32 i = cpu; i < cpu + 4; i++)
++    {
++        if (DMAs[i].IsInMode(mode) && !DMAs[i].IsRunning())
++            DMAs[i].Start();
++    }
+ }
+ 
+ void NDS::StopDMAs(u32 cpu, u32 mode)
+@@ -1870,6 +2573,12 @@
+ {
+     CancelEvent(Event_Div);
+     DivCnt |= 0x8000;
++    // MELONDS_COARSE: the result is there at once (no busy time, no event ending the slice)
++    if (CoarseMath()) [[unlikely]]
++    {
++        DivDone(0);
++        return;
++    }
+     ScheduleEvent(Event_Div, false, ((DivCnt&0x3)==0) ? 18:34, 0, 0);
+ }
+ 
+@@ -1879,7 +2588,7 @@
+     u64 val;
+     u32 res = 0;
+     u64 rem = 0;
+-    u32 prod = 0;
++    u64 prod = 0;
+     u32 nbits, topshift;
+ 
+     SqrtCnt &= ~0x8000;
+@@ -1903,7 +2612,7 @@
+         val <<= 2;
+         res <<= 1;
+ 
+-        prod = (res << 1) + 1;
++        prod = ((u64)res << 1) + 1;
+         if (rem >= prod)
+         {
+             rem -= prod;
+@@ -1918,6 +2627,11 @@
+ {
+     CancelEvent(Event_Sqrt);
+     SqrtCnt |= 0x8000;
++    if (CoarseMath()) [[unlikely]]
++    {
++        SqrtDone(0);
++        return;
++    }
+     ScheduleEvent(Event_Sqrt, false, 13, 0, 0);
+ }
+ 
+@@ -1983,6 +2697,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 1, GPU::CapSettle_Bus);
+         return *(u8*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2044,6 +2759,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 2, GPU::CapSettle_Bus);
+         return *(u16*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2104,6 +2820,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 4, GPU::CapSettle_Bus);
+         return *(u32*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2160,6 +2877,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 1, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u8*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+@@ -2201,6 +2919,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 2, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u16*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+@@ -2261,6 +2980,7 @@
+     switch (addr & 0xFF000000)
+     {
+     case 0x02000000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 4, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u32*)&MainRAM[addr & MainRAMMask] = val;
+         return ;
+@@ -2366,6 +3086,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 1, GPU::CapSettle_Bus);
+         return *(u8*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2433,6 +3154,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 2, GPU::CapSettle_Bus);
+         return *(u16*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2499,6 +3221,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 4, GPU::CapSettle_Bus);
+         return *(u32*)&MainRAM[addr & MainRAMMask];
+ 
+     case 0x03000000:
+@@ -2556,6 +3279,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 1, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u8*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+@@ -2615,6 +3339,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 2, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u16*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+@@ -2685,6 +3410,7 @@
+     {
+     case 0x02000000:
+     case 0x02800000:
++        GPU.CaptureHoldTouch(addr & MainRAMMask, 4, GPU::CapSettle_Bus);
+         JIT.CheckAndInvalidate<1, ARMJIT_Memory::memregion_MainRAM>(addr);
+         *(u32*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+@@ -2832,8 +3558,8 @@
+     case 0x04000132: return KeyCnt[0] & 0xFF;
+     case 0x04000133: return KeyCnt[0] >> 8;
+ 
+-    case 0x04000180: return IPCSync9 & 0xFF;
+-    case 0x04000181: return IPCSync9 >> 8;
++    case 0x04000180: CoarseIPCSync(); return IPCSync9 & 0xFF;
++    case 0x04000181: CoarseIPCSync(); return IPCSync9 >> 8;
+ 
+     case 0x040001A0: return NDSCartSlots[0]->ReadSPICnt(0) & 0xFF;
+     case 0x040001A1: return NDSCartSlots[0]->ReadSPICnt(0) >> 8;
+@@ -2943,8 +3669,9 @@
+     case 0x04000130: LagFrameFlag = false; return KeyInput & 0xFFFF;
+     case 0x04000132: return KeyCnt[0];
+ 
+-    case 0x04000180: return IPCSync9;
++    case 0x04000180: CoarseIPCSync(); return IPCSync9;
+     case 0x04000184:
++        CoarseIPCSync();
+         {
+             u16 val = IPCFIFOCnt9;
+             if (IPCFIFO9.IsEmpty())     val |= 0x0001;
+@@ -3026,8 +3753,64 @@
+     return 0;
+ }
+ 
++// See NDS.h; keep in step with ARM9IORead16 and ARM9IORead32 (a register
++// listed here must stay a plain read of the field there).
++const void* NDS::ARM9IOPlainField(u32 addr, u32 size) const
++{
++    if (ConsoleType != 0)
++        return nullptr;
++
++    if (size == 32)
++    {
++        switch (addr)
++        {
++        case 0x040001A4: return NDSCartSlots[0]->ROMCntField(0);
++        case 0x04000208: return &IME[0];
++        case 0x04000210: return &IE[0];
++        case 0x04000214: return &IF[0];
++        }
++    }
++    else if (size == 16)
++    {
++        switch (addr)
++        {
++        case 0x04000208: return &IME[0];
++        case 0x04000210: return &IE[0];
++        case 0x04000214: return &IF[0];
++        case 0x04000280: return &DivCnt;
++        case 0x040002B0: return &SqrtCnt;
++        }
++    }
++    return nullptr;
++}
++
++bool NDS::ARM9IOReadMathWords(u32 addr, u64* data, u32 num) const
++{
++    // the registers from 0x04000290 to 0x040002BC, the order of the cases of ARM9IORead32
++    if (ConsoleType != 0 || addr < 0x04000290 || addr >= 0x040002C0 || addr + num * 4 > 0x040002C0)
++        return false;
++    const u32 regs[12] =
++    {
++        DivNumerator[0], DivNumerator[1], DivDenominator[0], DivDenominator[1],
++        DivQuotient[0], DivQuotient[1], DivRemainder[0], DivRemainder[1],
++        SqrtCnt, SqrtRes, SqrtVal[0], SqrtVal[1]
++    };
++    const u32 first = (addr - 0x04000290) >> 2;
++    for (u32 i = 0; i < num; i++)
++        data[i] = regs[first + i];
++    return true;
++}
++
+ u32 NDS::ARM9IORead32(u32 addr)
+ {
++    // ROMCNT is polled thousands of times a frame while a card transfer runs
++    if (addr == 0x040001A4)
++        return NDSCartSlots[0]->ReadROMCnt(0);
++
++    // no case of the switch below is in the geometry engine's range
++    if (addr - 0x04000320 < (0x040006A4 - 0x04000320))
++        return GPU.GPU3D.Read32(addr);
++
+     switch (addr)
+     {
+     case 0x04000004: return GPU.DispStat[0] | (GPU.VCount << 16);
+@@ -3064,8 +3847,8 @@
+ 
+     case 0x04000130: LagFrameFlag = false; return (KeyInput & 0xFFFF) | (KeyCnt[0] << 16);
+ 
+-    case 0x04000180: return IPCSync9;
+-    case 0x04000184: return NDS::ARM9IORead16(addr);
++    case 0x04000180: CoarseIPCSync(); return IPCSync9;
++    case 0x04000184: CoarseIPCSync(); return NDS::ARM9IORead16(addr);
+ 
+     case 0x040001A0: return NDSCartSlots[0]->ReadSPICnt(0) | (NDSCartSlots[0]->ReadSPIData(0) << 16);
+     case 0x040001A4: return NDSCartSlots[0]->ReadROMCnt(0);
+@@ -3097,6 +3880,7 @@
+     case 0x04000304: return PowerControl9;
+ 
+     case 0x04100000:
++        CoarseIPCSync();
+         if (IPCFIFOCnt9 & 0x8000)
+         {
+             u32 ret;
+@@ -3182,6 +3966,7 @@
+         return;
+ 
+     case 0x04000181:
++        CoarseIPCSync();
+         IPCSync7 &= 0xFFF0;
+         IPCSync7 |= (val & 0x0F);
+         IPCSync9 &= 0xB0FF;
+@@ -3193,6 +3978,7 @@
+         return;
+ 
+     case 0x04000188:
++        CoarseIPCSync();
+         NDS::ARM9IOWrite32(addr, val | (val << 8) | (val << 16) | (val << 24));
+         return;
+ 
+@@ -3263,6 +4049,8 @@
+     if (addr >= 0x04000320 && addr < 0x040006A4)
+     {
+         GPU.GPU3D.Write8(addr, val);
++        if ((addr & ~3u) == 0x04000600)
++            CoarseIPCSync();
+         return;
+     }
+ 
+@@ -3316,6 +4104,7 @@
+         return;
+ 
+     case 0x04000180:
++        CoarseIPCSync();
+         IPCSync7 &= 0xFFF0;
+         IPCSync7 |= ((val & 0x0F00) >> 8);
+         IPCSync9 &= 0xB0FF;
+@@ -3327,6 +4116,7 @@
+         return;
+ 
+     case 0x04000184:
++        CoarseIPCSync();
+         if (val & 0x0008)
+             IPCFIFO9.Clear();
+         if ((val & 0x0004) && (!(IPCFIFOCnt9 & 0x0004)) && IPCFIFO9.IsEmpty())
+@@ -3339,6 +4129,7 @@
+         return;
+ 
+     case 0x04000188:
++        CoarseIPCSync();
+         NDS::ARM9IOWrite32(addr, val | (val << 16));
+         return;
+ 
+@@ -3440,6 +4231,8 @@
+     if (addr >= 0x04000320 && addr < 0x040006A4)
+     {
+         GPU.GPU3D.Write16(addr, val);
++        if ((addr & ~3u) == 0x04000600)
++            CoarseIPCSync();
+         return;
+     }
+ 
+@@ -3448,6 +4241,24 @@
+ 
+ void NDS::ARM9IOWrite32(u32 addr, u32 val)
+ {
++    // the GX FIFO and command ports first, the most frequent IO stores: what GPU3D::Write32
++    // does for them, without its own range test
++    if (addr - 0x04000400 < 0x1CC)
++    {
++        GPU.GPU3D.WriteGXPort(addr, val);
++        return;
++    }
++
++    // the rest of the geometry engine's registers: no case of the switch below is in their
++    // range
++    if (addr - 0x04000320 < (0x040006A4 - 0x04000320))
++    {
++        GPU.GPU3D.Write32(addr, val);
++        if (addr == 0x04000600)
++            CoarseIPCSync();
++        return;
++    }
++
+     switch (addr)
+     {
+     case 0x04000004:
+@@ -3502,9 +4313,11 @@
+ 
+     case 0x04000180:
+     case 0x04000184:
++        CoarseIPCSync();
+         NDS::ARM9IOWrite16(addr, val);
+         return;
+     case 0x04000188:
++        CoarseIPCSync();
+         if (IPCFIFOCnt9 & 0x8000)
+         {
+             if (IPCFIFO9.IsFull())
+@@ -4070,6 +4883,7 @@
+         {
+             u16 change = PowerControl7 ^ val;
+             PowerControl7 = val & 0x0003;
++            SPU.CatchUp(); // the samples before the write
+             SPU.SetPowerCnt(val & 0x0001);
+             Wifi.SetPowerCnt(val & 0x0002);
+             if (change & 0x0002) UpdateWifiTimings();
+@@ -4194,6 +5008,7 @@
+         {
+             u16 change = PowerControl7 ^ val;
+             PowerControl7 = val & 0x0003;
++            SPU.CatchUp(); // the samples before the write
+             SPU.SetPowerCnt(val & 0x0001);
+             Wifi.SetPowerCnt(val & 0x0002);
+             if (change & 0x0002) UpdateWifiTimings();
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -19,6 +19,7 @@
+ #ifndef NDS_H
+ #define NDS_H
+ 
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <optional>
+@@ -263,6 +264,7 @@
+     int CurCPU;
+ 
+     SchedEvent SchedList[Event_MAX] {};
++    bool IsEventScheduled(u32 id) const noexcept { return SchedListMask & (1u << id); }
+     u8 ARM9MemTimings[0x40000][8];
+     u32 ARM9Regions[0x40000];
+     u8 ARM7MemTimings[0x20000][4];
+@@ -285,6 +287,10 @@
+     Timer Timers[8];
+ 
+     u32 CPUStop;
++    // the ARM9 DMA channels in GX FIFO mode (DMA::IsInMode(0x07)), kept by DMA
++    u32 GXFIFODMAMask = 0;
++    // the ARM9 channels in DS card mode (0x05), kept by DMA::UpdateModeMasks
++    u32 CardDMAMask9 = 0;
+ 
+     u16 PowerControl9;
+ 
+@@ -412,6 +418,14 @@
+ 
+     std::unique_ptr<GBACart::CartCommon> EjectGBACart() { return GBACartSlot.EjectCart(); }
+ 
++    // The Fast accuracy setting, the inexact long-slice mode (NDS.cpp): whether it is on and
++    // which of its pieces are. Each console has its own (two consoles in one process, see
++    // LinkTime below, may run in different modes)
++    bool CoarseMode() const noexcept { return CoarseParts != 0; }
++    u32 CoarseMode(u32 part) const noexcept { return CoarseParts & part; }
++    // Fast (true) or Accurate, from the next slice on; called between frames. The environment
++    // can force one for tests (MELONDS_COARSE): returns the mode that is in force.
++    bool SetFastMode(bool fast) noexcept;
+     u32 RunFrame();
+ 
+     bool IsRunning() const noexcept { return Running; }
+@@ -441,6 +455,10 @@
+     void SetIRQ2(u32 irq);
+     void ClearIRQ2(u32 irq);
+     bool HaltInterrupted(u32 cpu) const;
++#ifdef JIT_ENABLED
++    // the fields the slice end of ARM_Ret looks at, for the ARM9 (ARM::JitQuickSched...)
++    void JitQuickSliceSetup(ARM* cpu);
++#endif
+     void StopCPU(u32 cpu, u32 mask);
+     void ResumeCPU(u32 cpu, u32 mask);
+     void GXFIFOStall();
+@@ -451,13 +469,71 @@
+     void NocashPrint(u32 cpu, u32 addr, bool appendNewline = true);
+ 
+     void MonitorARM9Jump(u32 addr);
++    // where the JIT's code reads whether MonitorARM9Jump still watches
++    const bool* RunningGameFlag() const { return &RunningGame; }
+ 
+     virtual bool DMAsInMode(u32 cpu, u32 mode) const;
+     virtual bool DMAsRunning(u32 cpu) const;
+     virtual void CheckDMAs(u32 cpu, u32 mode);
++    // CheckDMAs(0, 0x07) for the GX FIFO, without the call on the DS
++    void CheckGXFIFODMAs()
++    {
++        if (ConsoleType != 0)
++            return CheckDMAs(0, 0x07);
++        // the channels in GX FIFO mode, in channel order; Start() returns at once for a
++        // running DMA, which the GX FIFO's usually is while the FIFO drains
++        u32 mask = GXFIFODMAMask;
++        while (mask)
++        {
++            const u32 i = __builtin_ctz(mask);
++            mask &= mask - 1;
++            if (!DMAs[i].IsRunning())
++                DMAs[i].Start();
++        }
++    }
++    // true when CheckGXFIFODMAs would start nothing on the DS (every channel in GX FIFO
++    // mode is running)
++    bool GXFIFODMAsAllRunning() const
++    {
++        u32 mask = GXFIFODMAMask;
++        while (mask)
++        {
++            const u32 i = __builtin_ctz(mask);
++            mask &= mask - 1;
++            if (!DMAs[i].IsRunning())
++                return false;
++        }
++        return true;
++    }
+     virtual void StopDMAs(u32 cpu, u32 mode);
++    // An ARM9 DMA channel at its slice's target: true when the slice ends here as the
++    // slice loop would end it and the next slice is this channel's to go on with
++    // (the ARM9Target is then the next slice's), false when the slice loop is to take it.
++    bool DMASliceBoundary(u32 num);
++    // the geometry engine's part of a slice end
++    [[gnu::always_inline]] void SliceEndGX()
++    {
++        if (GPU.GPU3D.IsIdle())
++            GPU.GPU3D.Timestamp = ARM9Timestamp >> ARM9ClockShift;
++        else
++            GPU.GPU3D.Run();
++    }
+ 
+-    void RunTimers(u32 cpu);
++    // The timers that count bus cycles (the ones in TimerCheckMask) keep
++    // their counters at TimerCounterTime[cpu] and are only brought forward
++    // when one of them can have overflowed (TimerOverflowAt[cpu], the first
++    // time any of them reaches 1<<26) or when something looks at them.
++    // TimerTimestamp[cpu] is still moved to every call's time, so an
++    // overflow is handled, and its IRQ raised, at the same call as before.
++    void RunTimers(u32 cpu)
++    {
++        u64 now = cpu ? ARM7Timestamp : (ARM9Timestamp >> ARM9ClockShift);
++        TimerTimestamp[cpu] = now;
++        if (now >= TimerOverflowAt[cpu]) [[unlikely]]
++            SyncTimers(cpu);
++    }
++    // brings the counters of one CPU's timers to TimerTimestamp[cpu]
++    void SyncTimers(u32 cpu);
+ 
+     virtual u8 ARM9Read8(u32 addr);
+     virtual u16 ARM9Read16(u32 addr);
+@@ -477,6 +553,15 @@
+ 
+     virtual bool ARM7GetMemRegion(u32 addr, bool write, MemRegion* region);
+ 
++    // The ARM9 registers of a DS whose ARM9IORead16/ARM9IORead32 only
++    // returns a field, zero-extended: the field (its low bytes for a 16 bit
++    // read of a 32 bit one), which compiled code loads itself. nullptr for
++    // any other register, size or console.
++    const void* ARM9IOPlainField(u32 addr, u32 size) const;
++    // The words of a run of ARM9 32 bit reads of a DS that lies all in the divider and square
++    // root registers from DIV_NUMER on (fields ARM9IORead32 only returns), into data; false
++    // (nothing read) for any other run or console.
++    bool ARM9IOReadMathWords(u32 addr, u64* data, u32 num) const;
+     virtual u8 ARM9IORead8(u32 addr);
+     virtual u16 ARM9IORead16(u32 addr);
+     virtual u32 ARM9IORead32(u32 addr);
+@@ -508,6 +593,14 @@
+ protected:
+     void InitTimings();
+     u32 SchedListMask;
++    // earliest timestamp among the scheduled events, only meaningful
++    // while SchedMinValid is set (UINT64_MAX when nothing is scheduled)
++    u64 SchedMinTimestamp = UINT64_MAX;
++    bool SchedMinValid = false;
++    // next to the scheduler's fields, which the end of every slice looks at too
++    bool Running;
++    bool RunningGame;
++    u64 SchedMinUpdate();
+     u64 SysTimestamp;
+     u8 WRAMCnt;
+     u8 PostFlag9;
+@@ -516,6 +609,9 @@
+     u16 WifiWaitCnt;
+     u8 TimerCheckMask[2];
+     u64 TimerTimestamp[2];
++    u64 TimerCounterTime[2] {};
++    u64 TimerOverflowAt[2] = {UINT64_MAX, UINT64_MAX};
++    void UpdateTimerOverflow(u32 cpu);
+     DMA DMAs[8];
+     u32 DMA9Fill[4];
+     u16 IPCSync9, IPCSync7;
+@@ -531,14 +627,34 @@
+     alignas(u64) u32 SqrtVal[2];
+     u32 SqrtRes;
+     u16 KeyCnt[2];
+-    bool Running;
+-    bool RunningGame;
+     u64 LastSysClockCycles;
+     u64 FrameStartTimestamp;
++    // DMA slice boundaries (DMASliceBoundary): MELONDS_DMA_SPAN=0 turns them off
++    // (DMASpanEnabled), DMASpanOn for the frame being run (not with the GDB stub)
++    bool DMASpanEnabled = false;
++    bool DMASpanOn = false;
+     u64 NextTarget();
++    void SkipHaltedSlices();
++    template <CPUExecuteMode cpuMode> void SliceStart();
++    template <CPUExecuteMode cpuMode> bool SliceARM9();
++    template <CPUExecuteMode cpuMode> void SliceEnd();
+     u64 NextTargetSleep();
+     void CheckKeyIRQ(u32 cpu, u32 oldkey, u32 newkey);
+     void Reschedule(u64 target);
++    // the Fast accuracy setting's long slices (NDS.cpp)
++    u64 CoarseTarget(u64 minEvent) noexcept;
++    void CoarseSync() noexcept;
++    inline void CoarseIPCSync() noexcept;
++    u64 CoarseGrid(u64 t) const noexcept;
++    void CoarseTimerMoved(u32 cpu) noexcept;
++    // the start of the slice CoarseTarget made and whether it is a long one
++    u64 CoarseSliceStart = 0;
++    bool CoarseLong = false;
++    bool CoarseSlices() const noexcept { return (CoarseParts & 1) != 0; }
++    bool CoarseIPC() const noexcept { return (CoarseParts & 2) != 0; }
++    bool CoarseMath() const noexcept { return (CoarseParts & 4) != 0; }
++    bool CoarseDMAGoOn() const noexcept { return (CoarseParts & 32) != 0; }
++
+     void RunSystemSleep(u64 timestamp);
+     void RunSystem(u64 timestamp);
+     void HandleTimerOverflow(u32 tid);
+@@ -567,7 +683,31 @@
+     NDS& operator=(NDS&&) = delete;
+ 
+     static thread_local NDS* Current;
++#ifdef JIT_ENABLED
++    // from ARM_Ret at the end of an ARM9 slice, see NDS.cpp
++    bool JitSliceEnd();
++#endif
++
++    // melonds-nano: two consoles linked in one process (the frontend's dual DS netplay). The
++    // emulated time this console has got to, in system cycles from its start, is stored to
++    // LinkClock at every slice end that may run an event and at the end of each frame (always: a
++    // plain store, cheaper than looking whether anyone reads it): no wireless frame this
++    // console sends later is stamped earlier (Wifi sends only from its timer event). Another
++    // thread reads it. FrameHook is called before (after = false) and after each frame with
++    // FrameHookCtx (nullptr unless the frontend links the console).
++    alignas(64) std::atomic<u64> LinkClock {0};
++    void (*FrameHook)(NDS& nds, bool after, void* ctx) = nullptr;
++    void* FrameHookCtx = nullptr;
++    u64 GetSysTimestamp() const noexcept { return SysTimestamp; }
++    // the Fast mode's pieces in force (0: Accurate), to set another console the same way
++    u32 FastParts() const noexcept { return CoarseParts; }
+ protected:
++    // the Fast mode's pieces in force (0: Accurate) and the long slice's length, see NDS.cpp;
++    // changed only between frames (SetFastMode). (Here at the end, with the members above, so
++    // that the fields before keep their places)
++    u32 CoarseParts = 0;
++    u64 CoarseSliceLen = 2130;
++
+     explicit NDS(NDSArgs&& args, int type, void* userdata) noexcept;
+     virtual u32 GetSavestateConfig();
+     virtual void DoSavestateExtra(Savestate* file) {}

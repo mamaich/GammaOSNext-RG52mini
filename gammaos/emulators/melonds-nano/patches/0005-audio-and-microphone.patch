@@ -1,0 +1,1085 @@
+--- a/src/Mic.cpp
++++ b/src/Mic.cpp
+@@ -215,6 +215,17 @@
+     }
+ }
+ 
++s16 Mic::ReadSampleAt(u32 cyclesPast)
++{
++    if (!OpenMask) return 0;
++    u32 ahead = (CycleCount + cyclesPast) / 704;
++    if (ahead == 0 || InputBufferLevel == 0)
++        return CurSample;
++    if (ahead > InputBufferLevel)
++        ahead = InputBufferLevel;
++    return InputBuffer[(InputBufferReadPos + ahead - 1) % InputBufferSize];
++}
++
+ s16 Mic::ReadSample()
+ {
+     if (!OpenMask) return 0;
+--- a/src/Mic.h
++++ b/src/Mic.h
+@@ -47,6 +47,15 @@
+ 
+     void Advance(u32 cycles);
+     s16 ReadSample();
++    // the sample of a moment the given cycles past the last Advance() (under one
++    // sound sample interval): read between two sound samples, the microphone stands
++    // where it would be by then (the samples it would have taken are looked at, not
++    // taken; Advance() takes the same ones at the same times)
++    s16 ReadSampleAt(u32 cyclesPast);
++
++    // samples taken from the platform and not read yet (melonds-nano tops the
++    // buffer up to one frame before each frame, see its MicIn.h)
++    u32 BufferedSamples() const { return InputBufferLevel; }
+ 
+ private:
+     melonDS::NDS& NDS;
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -19,12 +19,16 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <cmath>
++#include <cstdlib>
+ #include "Platform.h"
+ #include "NDS.h"
+ #include "Mic.h"
+ #include "DSi.h"
+ #include "DSi_I2S.h"
+ #include "SPU.h"
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ #include "blip-buf/blip_buf.h"
+ 
+@@ -210,7 +214,26 @@
+     OutputSampleRate(outputSampleRate),
+     OutputBuffer(nullptr)
+ {
+-    NDS.RegisterEventFuncs(Event_SPU, this, {MakeEventThunk(SPU, Mix)});
++    NDS.RegisterEventFuncs(Event_SPU, this, {MakeEventThunk(SPU, Mix), MakeEventThunk(SPU, MixBatch)});
++
++    // MELONDS_SPU_BATCH=n: n samples per sound event (0 or 1: one each).
++    // Every sample is still made with the register values of its own time:
++    // a sound register access from the ARM7 first makes the samples due by
++    // then. Only when the samples are made moves (by under n samples).
++    if (nds.ConsoleType == 0)
++    {
++        u32 n = 16;
++        if (const char* env = getenv("MELONDS_SPU_BATCH"))
++            n = (u32)strtoul(env, nullptr, 0);
++        BatchSamples = std::clamp<u32>(n, 1, 64);
++    }
++    if (const char* env = getenv("MELONDS_SPU_CHANMAJOR"))
++        ChannelMajor = env[0] != '0';
++    if (const char* env = getenv("MELONDS_SPU_CAPTURE_WORDS"))
++    {
++        for (SPUCaptureUnit& cap : Capture)
++            cap.WordWrites = env[0] != '0';
++    }
+ 
+     ApplyBias = true;
+     Degrade10Bit = false;
+@@ -236,12 +259,19 @@
+     AudioLock = nullptr;
+     blip_delete(BlipLeft);
+     blip_delete(BlipRight);
++    delete[] DeferredQueue;
+ 
+     NDS.UnregisterEventFuncs(Event_SPU);
+ }
+ 
+ void SPU::Reset()
+ {
++    std::unique_lock<std::mutex> lk(OutputWork, std::defer_lock);
++    if (Deferred)
++    {
++        lk.lock();
++        FlushDeferredHere();
++    }
+     InitOutput();
+ 
+     Cnt = 0;
+@@ -251,15 +281,25 @@
+ 
+     for (int i = 0; i < 16; i++)
+         Channels[i].Reset();
++    ActiveMask = 0;
+ 
+     Capture[0].Reset();
+     Capture[1].Reset();
+ 
+-    NDS.ScheduleEvent(Event_SPU, false, 1024, 0, 0);
++    if (BatchSamples > 1)
++        NDS.ScheduleEvent(Event_SPU, false, 1024 * BatchSamples, 1, 0);
++    else
++        NDS.ScheduleEvent(Event_SPU, false, 1024, 0, 0);
+ }
+ 
+ void SPU::Stop()
+ {
++    std::unique_lock<std::mutex> lk(OutputWork, std::defer_lock);
++    if (Deferred)
++    {
++        lk.lock();
++        FlushDeferredHere();
++    }
+     Platform::Mutex_Lock(AudioLock);
+     memset(OutputBuffer, 0, 2*OutputBufferSize*2);
+ 
+@@ -288,6 +328,8 @@
+ 
+     for (SPUChannel& channel : Channels)
+         channel.DoSavestate(file);
++    if (!file->Saving)
++        UpdateActiveMask();
+ 
+     for (SPUCaptureUnit& capture : Capture)
+         capture.DoSavestate(file);
+@@ -410,6 +452,27 @@
+     file->VarArray(FIFO, sizeof(FIFO));
+ }
+ 
++// Sound FIFO refill straight out of the main RAM buffer. On a DS the whole 0x02xxxxxx
++// region mirrors main RAM, so a burst whose bytes land in one unbroken stretch of the
++// buffer is plain memory: take it with memcpy, splitting at the end of the 8-word ring.
++// Returns false (nothing done) when the burst needs the regular bus read instead.
++static bool FillFromMainRAM(NDS& nds, u32* ring, u32& ringPos, u32 addr, u32 bytes)
++{
++    if (nds.ConsoleType != 0 || (addr & 0xFF000000) != 0x02000000 || (bytes & 3)) return false;
++    const u32 ramSize = nds.MainRAMMask + 1;
++    const u32 start = addr & nds.MainRAMMask;
++    if (bytes > 32 || bytes > ramSize - start) return false;
++
++    nds.GPU.CaptureHoldTouch(start, bytes, GPU::CapSettle_Sound);
++    const u8* from = nds.MainRAM + start;
++    const u32 count = bytes / 4;
++    const u32 firstPart = std::min<u32>(count, 8 - ringPos);
++    memcpy(ring + ringPos, from, firstPart * 4);
++    memcpy(ring, from + firstPart * 4, (count - firstPart) * 4);
++    ringPos = (ringPos + count) % 8;
++    return true;
++}
++
+ void SPUChannel::FIFO_BufferData()
+ {
+     u32 totallen = LoopPos + Length;
+@@ -425,6 +488,13 @@
+     if ((FIFOReadOffset + 16) > totallen)
+         burstlen = totallen - FIFOReadOffset;
+ 
++    if (FillFromMainRAM(NDS, FIFO, FIFOWritePos, SrcAddr + FIFOReadOffset, burstlen))
++    {
++        FIFOReadOffset += burstlen;
++        FIFOLevel += burstlen;
++        return;
++    }
++
+     // sound DMA can't read from the ARM7 BIOS
+     if ((SrcAddr + FIFOReadOffset) >= 0x00004000)
+     {
+@@ -726,6 +796,217 @@
+     return val;
+ }
+ 
++template<u32 type>
++void SPUChannel::RunBatch(u32 cycles, u32 count, s32* out)
++{
++    // Run<type> count times; without interpolation with the values that
++    // stay the same over the batch kept out of the loop
++    if (InterpType != AudioInterpolation::None)
++    {
++        for (u32 k = 0; k < count; k++)
++            out[k] = Run<type>(cycles);
++        return;
++    }
++    if (type == 2)
++    {
++        RunBatchADPCM(cycles, count, out);
++        return;
++    }
++
++    u32 k = 0;
++    if ((Cnt & (1u<<31)) && !((type < 3) && ((Length+LoopPos) < 16)))
++    {
++        if (KeyOn)
++        {
++            Start();
++            KeyOn = false;
++        }
++
++        const u32 reload = TimerReload;
++        const u32 shift = VolumeShift;
++        const s32 volume = Volume;
++        u32 timer = Timer;
++        while (k < count)
++        {
++            timer += cycles;
++            bool stopped = false;
++            while (timer >> 16)
++            {
++                timer = reload + (timer - 0x10000);
++
++                switch (type)
++                {
++                case 0: NextSample_PCM8(); break;
++                case 1: NextSample_PCM16(); break;
++                case 2: NextSample_ADPCM(); break;
++                case 3: NextSample_PSG(); break;
++                case 4: NextSample_Noise(); break;
++                }
++
++                if (!(Cnt & (1u<<31)))
++                {
++                    stopped = true;
++                    break;
++                }
++            }
++            out[k++] = ((s32)CurSample << shift) * volume;
++            // a stopped channel's later samples are 0, its timer stays
++            if (stopped)
++                break;
++        }
++        Timer = timer;
++    }
++    for (; k < count; k++)
++        out[k] = 0;
++}
++
++// Run<2> count times without interpolation: NextSample_ADPCM's steps with
++// the position and the decoder state in locals, stored back at the end (the
++// FIFO reads only use the FIFO's own fields and the source registers)
++void SPUChannel::RunBatchADPCM(u32 cycles, u32 count, s32* out)
++{
++    u32 k = 0;
++    if ((Cnt & (1u<<31)) && (Length+LoopPos) >= 16)
++    {
++        if (KeyOn)
++        {
++            Start();
++            KeyOn = false;
++        }
++
++        const u32 reload = TimerReload;
++        const u32 shift = VolumeShift;
++        const s32 volume = Volume;
++        const u32 end = LoopPos + Length;
++        const u32 loopStart = LoopPos << 1;
++        u32 timer = Timer;
++        s32 pos = Pos;
++        s32 val = ADPCMVal;
++        s32 index = ADPCMIndex;
++        u8 curByte = ADPCMCurByte;
++        s16 cur = CurSample;
++        bool stopped = false;
++
++        while (k < count)
++        {
++            timer += cycles;
++            while (timer >> 16)
++            {
++                timer = reload + (timer - 0x10000);
++
++                pos++;
++                if (pos < 8)
++                {
++                    if (pos == 0)
++                    {
++                        // setup ADPCM
++                        u32 header = FIFO_ReadData<u32>();
++                        val = (s32)(s16)(header & 0xFFFF);
++                        index = (header >> 16) & 0x7F;
++                        if (index > 88) index = 88;
++
++                        ADPCMValLoop = val;
++                        ADPCMIndexLoop = index;
++                    }
++                    continue;
++                }
++
++                if ((pos>>1) >= end)
++                {
++                    u32 repeat = (Cnt >> 27) & 0x3;
++                    if (repeat & 1)
++                    {
++                        pos = LoopPos<<1;
++                        val = ADPCMValLoop;
++                        index = ADPCMIndexLoop;
++                        curByte = FIFO_ReadData<u8>();
++                    }
++                    else if (repeat & 2)
++                    {
++                        cur = 0;
++                        Cnt &= ~(1<<31);
++                        stopped = true;
++                        break;
++                    }
++                }
++                else
++                {
++                    if (!(pos & 0x1))
++                        curByte = FIFO_ReadData<u8>();
++                    else
++                        curByte >>= 4;
++
++                    u16 tval = ADPCMTable[index];
++                    u16 diff = tval >> 3;
++                    if (curByte & 0x1) diff += (tval >> 2);
++                    if (curByte & 0x2) diff += (tval >> 1);
++                    if (curByte & 0x4) diff += tval;
++
++                    if (curByte & 0x8)
++                    {
++                        val -= diff;
++                        if (val < -0x7FFF) val = -0x7FFF;
++                    }
++                    else
++                    {
++                        val += diff;
++                        if (val > 0x7FFF) val = 0x7FFF;
++                    }
++
++                    index += ADPCMIndexTable[curByte & 0x7];
++                    if      (index < 0)  index = 0;
++                    else if (index > 88) index = 88;
++
++                    if (pos == loopStart)
++                    {
++                        ADPCMValLoop = val;
++                        ADPCMIndexLoop = index;
++                    }
++                }
++
++                cur = val;
++            }
++            out[k++] = ((s32)cur << shift) * volume;
++            // a stopped channel's later samples are 0, its timer stays
++            if (stopped)
++                break;
++        }
++
++        Timer = timer;
++        Pos = pos;
++        ADPCMVal = val;
++        ADPCMIndex = index;
++        ADPCMCurByte = curByte;
++        CurSample = cur;
++    }
++    for (; k < count; k++)
++        out[k] = 0;
++}
++
++void SPUChannel::DoRunBatch(u32 cycles, u32 count, s32* out)
++{
++    switch ((Cnt >> 29) & 0x3)
++    {
++    case 0: RunBatch<0>(cycles, count, out); return;
++    case 1: RunBatch<1>(cycles, count, out); return;
++    case 2: RunBatch<2>(cycles, count, out); return;
++    case 3:
++        if (Num >= 14)
++        {
++            RunBatch<4>(cycles, count, out);
++            return;
++        }
++        else if (Num >= 8)
++        {
++            RunBatch<3>(cycles, count, out);
++            return;
++        }
++        break;
++    }
++    for (u32 k = 0; k < count; k++)
++        out[k] = 0;
++}
++
+ void SPUChannel::PanOutput(s32 in, s32& left, s32& right)
+ {
+     left += ((s64)in * (128-Pan)) >> 10;
+@@ -770,9 +1051,11 @@
+     file->VarArray(FIFO, 4*4);
+ }
+ 
++// The whole words in the FIFO, oldest first; at the end of the buffer it
++// stops, and what is left goes to the buffer's start with the next flush
+ void SPUCaptureUnit::FIFO_FlushData()
+ {
+-    for (u32 i = 0; i < 4; i++)
++    while (FIFOLevel >= 4)
+     {
+         NDS.ARM7Write32(DstAddr + FIFOWriteOffset, FIFO[FIFOReadPos]);
+         // Calls the NDS or DSi version, depending on the class
+@@ -799,7 +1082,7 @@
+     FIFOWritePos &= 0xF;
+     FIFOLevel += sizeof(T);
+ 
+-    if (FIFOLevel >= 16)
++    if (FIFOLevel >= (WordWrites ? 4u : 16u))
+         FIFO_FlushData();
+ }
+ 
+@@ -858,30 +1141,264 @@
+ 
+ void SPU::Mix(u32 spucycles)
+ {
++    MixSample(spucycles);
++    // after a savestate made with one event per sample, batches start here
++    if (BatchSamples > 1)
++        NDS.ScheduleEvent(Event_SPU, true, MixInterval * BatchSamples, 1, 0);
++    else
++        NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
++}
++
++// The batch event sits at the time of its last sample, sample k of the
++// batch (from 0) at that time less (BatchSamples-1-k) intervals; its param
++// counts the samples CatchUpTo already made. Param and time are in the
++// scheduler's savestate, so a state saved mid batch goes on from there.
++void SPU::MixBatch(u32 done)
++{
++    if (done < BatchSamples)
++        MixSamples(MixInterval >> 1, BatchSamples - done);
++
++    if (BatchSamples > 1)
++        NDS.ScheduleEvent(Event_SPU, true, MixInterval * BatchSamples, 1, 0);
++    else
++        NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
++}
++
++void SPU::CatchUpNow()
++{
++    CatchUpTo(NDS.ARM7Timestamp);
++}
++
++u32 SPU::SinceLastSample(u64 now) const
++{
++    if (!NDS.IsEventScheduled(Event_SPU))
++        return 0;
++    const SchedEvent& evt = NDS.SchedList[Event_SPU];
++    // the next sample still to be made: the event's own (one per event), or the
++    // first of the batch not made yet (the batch event sits at its last sample)
++    u64 next = evt.Timestamp;
++    if (evt.FuncID == 1 && BatchSamples > 1)
++    {
++        if (evt.Param >= BatchSamples)
++            next = evt.Timestamp + MixInterval;
++        else
++            next = evt.Timestamp - (u64)(BatchSamples - 1 - evt.Param) * MixInterval;
++    }
++    const u64 last = next - MixInterval;
++    if (now <= last)
++        return 0;
++    return (u32)std::min<u64>(now - last, MixInterval - 1);
++}
++
++void SPU::CatchUpTo(u64 now)
++{
++    if (BatchSamples <= 1)
++        return;
++    if (!NDS.IsEventScheduled(Event_SPU))
++        return;
++    SchedEvent& evt = NDS.SchedList[Event_SPU];
++    if (evt.FuncID != 1)
++        return;
++
++    u32 k = evt.Param;
++    // the ARM7 runs ahead of the sample at the batch's end only
++    u32 due = k;
++    while (due < BatchSamples &&
++           evt.Timestamp - (u64)(BatchSamples - 1 - due) * MixInterval <= now)
++        due++;
++    if (due > k)
++        MixSamples(MixInterval >> 1, due - k);
++    evt.Param = due;
++}
++
++void SPU::MixSample(u32 spucycles)
++{
+     s32 left = 0, right = 0;
+-    s32 leftoutput = 0, rightoutput = 0;
++    s32 ch1 = 0, ch3 = 0;
+ 
+     if (Cnt & (1<<15))
+     {
+-        s32 ch0 = Channels[0].DoRun(spucycles);
+-        s32 ch1 = Channels[1].DoRun(spucycles);
+-        s32 ch2 = Channels[2].DoRun(spucycles);
+-        s32 ch3 = Channels[3].DoRun(spucycles);
++        // only the started channels run, in channel order as before; a
++        // stopped one outputs 0 and adds nothing to either side. Each term is
++        // panned as PanOutput() does and summed in 64 bits, which wraps to
++        // the same s32 sums
++        s32 chout[4] = {0, 0, 0, 0};
++        s64 suml = 0, sumr = 0;
++        const u32 muted = ((Cnt & (1<<12)) ? (1u<<1) : 0) | ((Cnt & (1<<13)) ? (1u<<3) : 0);
++
++        u32 mask = ActiveMask;
++        while (mask)
++        {
++            u32 i = __builtin_ctz(mask);
++            mask &= mask - 1;
++
++            SPUChannel& chan = Channels[i];
++            s32 val = chan.DoRun(spucycles);
++            if (!(chan.Cnt & (1u<<31)))
++                ActiveMask &= ~(1u << i);
++
++            if (i < 4)
++                chout[i] = val;
++            if (muted & (1u << i))
++                continue;
++
++            s32 pan = chan.Pan;
++            suml += ((s64)val * (128 - pan)) >> 10;
++            sumr += ((s64)val * pan) >> 10;
++        }
++        left = (s32)suml;
++        right = (s32)sumr;
++        ch1 = chout[1];
++        ch3 = chout[3];
++    }
++
++    MixSampleOut(spucycles, Cnt & (1<<15), left, right, ch1, ch3);
++}
++
++// Channel after channel where that gives the same samples. A channel's
++// samples only depend on its own state and on what its FIFO reads; within a
++// batch only the capture units write (main RAM), so a channel whose source
++// can't overlap an enabled capture buffer gets all its samples first. The
++// others (games play their capture buffers back) still run sample by
++// sample, before that sample's capture as always. The sums are the same 64
++// bit sums, so the order of their terms doesn't matter.
++u32 SPU::ChannelMajorMask() const
++{
++    // main RAM offsets [start, end) of what a range covers, false when the
++    // range is anywhere else or wraps around the end of main RAM
++    const u32 ramMask = NDS.MainRAMMask;
++    auto ramRange = [ramMask](u32 addr, u32 len, u32& start, u32& end)
++    {
++        if ((addr & 0xFF000000) != 0x02000000 || len > ramMask)
++            return false;
++        start = addr & ramMask;
++        end = start + len;
++        return end <= ramMask + 1;
++    };
++
++    u32 capStart[2] = {0, 0}, capEnd[2] = {0, 0};
++    bool anyCapture = false;
++    for (u32 c = 0; c < 2; c++)
++    {
++        const SPUCaptureUnit& cap = Capture[c];
++        if (!(cap.Cnt & 0x80))
++            continue;
++        anyCapture = true;
++        if (!ramRange(cap.DstAddr, cap.Length, capStart[c], capEnd[c]))
++            return 0; // a capture outside main RAM: keep the sample order
++    }
++    if (!anyCapture)
++        return ActiveMask;
++
++    u32 early = 0;
++    u32 mask = ActiveMask;
++    while (mask)
++    {
++        const u32 i = __builtin_ctz(mask);
++        mask &= mask - 1;
++        const SPUChannel& chan = Channels[i];
++        const u32 src = chan.SrcAddr;
++        bool safe;
++        if (((chan.Cnt >> 29) & 0x3) == 3)
++            safe = true;  // PSG and noise read nothing
++        else if ((src & 0xFF000000) != 0x02000000)
++            safe = (src & 0xFF000000) == 0x03000000; // WRAM: no capture writes it, reads change nothing
++        else
++        {
++            u32 start, end;
++            safe = ramRange(src, chan.LoopPos + chan.Length, start, end);
++            for (u32 c = 0; c < 2 && safe; c++)
++                if (capEnd[c] > capStart[c] && start < capEnd[c] && capStart[c] < end)
++                    safe = false;
++        }
++        if (safe)
++            early |= 1u << i;
++    }
++    return early;
++}
+ 
+-        // TODO: addition from capture registers
+-        Channels[0].PanOutput(ch0, left, right);
+-        Channels[2].PanOutput(ch2, left, right);
++void SPU::MixSamples(u32 spucycles, u32 count)
++{
++    const u32 early = (ChannelMajor && count >= 2 && (Cnt & (1<<15))) ? ChannelMajorMask() : 0;
++    if (!early)
++    {
++        for (u32 k = 0; k < count; k++)
++            MixSample(spucycles);
++        return;
++    }
++
++    s64 suml[64], sumr[64];
++    s32 out1[64], out3[64], vals[64];
++    for (u32 k = 0; k < count; k++)
++    {
++        suml[k] = sumr[k] = 0;
++        out1[k] = out3[k] = 0;
++    }
++    const u32 muted = ((Cnt & (1<<12)) ? (1u<<1) : 0) | ((Cnt & (1<<13)) ? (1u<<3) : 0);
+ 
+-        if (!(Cnt & (1<<12))) Channels[1].PanOutput(ch1, left, right);
+-        if (!(Cnt & (1<<13))) Channels[3].PanOutput(ch3, left, right);
++    u32 mask = early;
++    while (mask)
++    {
++        u32 i = __builtin_ctz(mask);
++        mask &= mask - 1;
++
++        SPUChannel& chan = Channels[i];
++        chan.DoRunBatch(spucycles, count, vals);
++        if (!(chan.Cnt & (1u<<31)))
++            ActiveMask &= ~(1u << i);
++
++        if (i == 1)
++            memcpy(out1, vals, count * sizeof(s32));
++        else if (i == 3)
++            memcpy(out3, vals, count * sizeof(s32));
++        if (muted & (1u << i))
++            continue;
++
++        const s32 pan = chan.Pan;
++        for (u32 k = 0; k < count; k++)
++        {
++            suml[k] += ((s64)vals[k] * (128 - pan)) >> 10;
++            sumr[k] += ((s64)vals[k] * pan) >> 10;
++        }
++    }
+ 
+-        for (int i = 4; i < 16; i++)
++    // the late channels: those of the active ones left
++    const u32 late = ActiveMask & ~early;
++    for (u32 k = 0; k < count; k++)
++    {
++        s64 l = suml[k], r = sumr[k];
++        mask = late & ActiveMask;
++        while (mask)
+         {
+-            SPUChannel* chan = &Channels[i];
++            u32 i = __builtin_ctz(mask);
++            mask &= mask - 1;
+ 
+-            s32 channel = chan->DoRun(spucycles);
+-            chan->PanOutput(channel, left, right);
++            SPUChannel& chan = Channels[i];
++            s32 val = chan.DoRun(spucycles);
++            if (!(chan.Cnt & (1u<<31)))
++                ActiveMask &= ~(1u << i);
++
++            if (i == 1)
++                out1[k] = val;
++            else if (i == 3)
++                out3[k] = val;
++            if (muted & (1u << i))
++                continue;
++
++            s32 pan = chan.Pan;
++            l += ((s64)val * (128 - pan)) >> 10;
++            r += ((s64)val * pan) >> 10;
+         }
++        MixSampleOut(spucycles, true, (s32)l, (s32)r, out1[k], out3[k]);
++    }
++}
++
++void SPU::MixSampleOut(u32 spucycles, bool on, s32 left, s32 right, s32 ch1, s32 ch3)
++{
++    s32 leftoutput = 0, rightoutput = 0;
++
++    if (on)
++    {
+ 
+         // sound capture
+         // TODO: other sound capture sources, along with their bugs
+@@ -1008,6 +1525,22 @@
+ 
+     BlipTimer += spucycles;
+ 
++    if (Deferred)
++    {
++        const s32 dl = (s32)output[0] - OutputLastSamples[0];
++        const s32 dr = (s32)output[1] - OutputLastSamples[1];
++        OutputLastSamples[0] = output[0];
++        OutputLastSamples[1] = output[1];
++        if (dl | dr)
++            PushDeferred((u32)BlipTimer, dl, dr);
++        if (BlipTimer >= 512 * 128)
++        {
++            PushDeferred((u32)BlipTimer | DeferredFlush, 0, 0);
++            BlipTimer = 0;
++        }
++        return;
++    }
++
+     if (output[0] != OutputLastSamples[0])
+         blip_add_delta(BlipLeft, BlipTimer, (int) output[0] - OutputLastSamples[0]);
+     if (output[1] != OutputLastSamples[1])
+@@ -1018,16 +1551,110 @@
+ 
+     if (BlipTimer >= 512 * 128)
+         BufferAudio();
++}
++
++void SPU::PushDeferred(u32 time, s32 left, s32 right)
++{
++    const u32 w = DeferredWrite.load(std::memory_order_relaxed);
++    if (w - DeferredReadSeen >= DeferredSize)
++    {
++        // Full: about 30 frames of changed samples not applied yet. While the
++        // output thread still has frames handed to it, it makes the room: wait
++        // for it rather than drop or reorder steps. Once it has applied all of
++        // them, the steps left are this frame's own, which it only gets at the
++        // frame's end: a frame that runs longer than the queue holds would wait
++        // for itself (a console whose clock stood still froze for good here).
++        // Those steps are applied here, in their order, as the output thread
++        // would apply them; its next frame end goes on from there.
++        for (;;)
++        {
++            DeferredReadSeen = DeferredRead.load(std::memory_order_acquire);
++            if (w - DeferredReadSeen < DeferredSize)
++                break;
++            if ((s32)(DeferredReadSeen - DeferredHanded) >= 0)
++            {
++                std::lock_guard<std::mutex> lk(OutputWork);
++                FlushDeferredHere();
++                DeferredReadSeen = w;
++                break;
++            }
++            Platform::Sleep(100);
++        }
++    }
++    DeferredStep& st = DeferredQueue[w & (DeferredSize - 1)];
++    st.Time = time;
++    st.Left = left;
++    st.Right = right;
++    DeferredWrite.store(w + 1, std::memory_order_release);
++}
++
++void SPU::ProcessDeferredOutput(u32 mark)
++{
++    u32 r = DeferredRead.load(std::memory_order_relaxed);
++    // a mark taken before the emulation thread applied the queue itself
++    if ((s32)(mark - r) <= 0)
++        return;
++    for (; r != mark; r++)
++    {
++        const DeferredStep& st = DeferredQueue[r & (DeferredSize - 1)];
++        if (st.Time & DeferredFlush)
++        {
++            const u32 t = st.Time & ~DeferredFlush;
++            blip_end_frame(BlipLeft, t);
++            blip_end_frame(BlipRight, t);
++            OutputBlock();
++            continue;
++        }
++        if (st.Left)
++            blip_add_delta(BlipLeft, st.Time, st.Left);
++        if (st.Right)
++            blip_add_delta(BlipRight, st.Time, st.Right);
++    }
++    DeferredRead.store(r, std::memory_order_release);
++}
+ 
+-    NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
++void SPU::FlushDeferredHere()
++{
++    ProcessDeferredOutput(DeferredWrite.load(std::memory_order_relaxed));
++}
++
++void SPU::SetDeferredOutput(bool on)
++{
++    std::lock_guard<std::mutex> lk(OutputWork);
++    if (on == Deferred)
++        return;
++    if (on)
++    {
++        if (!DeferredQueue)
++            DeferredQueue = new DeferredStep[DeferredSize];
++        DeferredWrite.store(0, std::memory_order_relaxed);
++        DeferredRead.store(0, std::memory_order_relaxed);
++        DeferredReadSeen = 0;
++        DeferredHanded = 0;
++    }
++    else
++        FlushDeferredHere();
++    Deferred = on;
+ }
+ 
+ void SPU::BufferAudio()
+ {
++    if (Deferred)
++    {
++        PushDeferred((u32)BlipTimer | DeferredFlush, 0, 0);
++        BlipTimer = 0;
++        return;
++    }
++
+     blip_end_frame(BlipLeft, BlipTimer);
+     blip_end_frame(BlipRight, BlipTimer);
+     BlipTimer = 0;
++    OutputBlock();
++}
+ 
++// what blip has ready after a flush, into the output buffer
++void SPU::OutputBlock()
++{
+     int avail = blip_samples_avail(BlipLeft);
+     s16 temp[avail * 2];
+     blip_read_samples(BlipLeft, temp, avail, true);
+@@ -1186,6 +1813,7 @@
+ 
+ u8 SPU::Read8(u32 addr)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+         SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
+@@ -1216,6 +1844,7 @@
+ 
+ u16 SPU::Read16(u32 addr)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+         SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
+@@ -1243,6 +1872,7 @@
+ 
+ u32 SPU::Read32(u32 addr)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+         SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
+@@ -1272,16 +1902,18 @@
+ 
+ void SPU::Write8(u32 addr, u8 val)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+-        SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
++        u32 num = (addr >> 4) & 0xF;
++        SPUChannel* chan = &Channels[num];
+ 
+         switch (addr & 0xF)
+         {
+-        case 0x0: chan->SetCnt((chan->Cnt & 0xFFFFFF00) | val); return;
+-        case 0x1: chan->SetCnt((chan->Cnt & 0xFFFF00FF) | (val << 8)); return;
+-        case 0x2: chan->SetCnt((chan->Cnt & 0xFF00FFFF) | (val << 16)); return;
+-        case 0x3: chan->SetCnt((chan->Cnt & 0x00FFFFFF) | (val << 24)); return;
++        case 0x0: SetChannelCnt(num, (chan->Cnt & 0xFFFFFF00) | val); return;
++        case 0x1: SetChannelCnt(num, (chan->Cnt & 0xFFFF00FF) | (val << 8)); return;
++        case 0x2: SetChannelCnt(num, (chan->Cnt & 0xFF00FFFF) | (val << 16)); return;
++        case 0x3: SetChannelCnt(num, (chan->Cnt & 0x00FFFFFF) | (val << 24)); return;
+         }
+     }
+     else
+@@ -1313,14 +1945,16 @@
+ 
+ void SPU::Write16(u32 addr, u16 val)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+-        SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
++        u32 num = (addr >> 4) & 0xF;
++        SPUChannel* chan = &Channels[num];
+ 
+         switch (addr & 0xF)
+         {
+-        case 0x0: chan->SetCnt((chan->Cnt & 0xFFFF0000) | val); return;
+-        case 0x2: chan->SetCnt((chan->Cnt & 0x0000FFFF) | (val << 16)); return;
++        case 0x0: SetChannelCnt(num, (chan->Cnt & 0xFFFF0000) | val); return;
++        case 0x2: SetChannelCnt(num, (chan->Cnt & 0x0000FFFF) | (val << 16)); return;
+         case 0x8:
+             chan->SetTimerReload(val);
+             if      ((addr & 0xF0) == 0x10) Capture[0].SetTimerReload(val);
+@@ -1362,13 +1996,15 @@
+ 
+ void SPU::Write32(u32 addr, u32 val)
+ {
++    CatchUp();
+     if (addr < 0x04000500)
+     {
+-        SPUChannel* chan = &Channels[(addr >> 4) & 0xF];
++        u32 num = (addr >> 4) & 0xF;
++        SPUChannel* chan = &Channels[num];
+ 
+         switch (addr & 0xF)
+         {
+-        case 0x0: chan->SetCnt(val); return;
++        case 0x0: SetChannelCnt(num, val); return;
+         case 0x4: chan->SetSrcAddr(val); return;
+         case 0x8:
+             chan->SetLoopPos(val >> 16);
+--- a/src/SPU.h
++++ b/src/SPU.h
+@@ -22,6 +22,9 @@
+ #include "Savestate.h"
+ #include "Platform.h"
+ 
++#include <atomic>
++#include <mutex>
++
+ struct blip_t;
+ 
+ namespace melonDS
+@@ -135,6 +138,11 @@
+     void NextSample_Noise();
+ 
+     template<u32 type> s32 Run(u32 cycles);
++    // count samples of this channel in a row, as count calls of DoRun
++    template<u32 type> void RunBatch(u32 cycles, u32 count, s32* out);
++    // RunBatch<2> without interpolation, the decoder state in locals
++    void RunBatchADPCM(u32 cycles, u32 count, s32* out);
++    void DoRunBatch(u32 cycles, u32 count, s32* out);
+ 
+     s32 DoRun(u32 cycles)
+     {
+@@ -189,6 +197,16 @@
+     u32 FIFOWriteOffset = 0;
+     u32 FIFOLevel = 0;
+ 
++    // Each word the capture completes goes to memory at once (true, the
++    // default), not only once four have piled up in the FIFO. Games that
++    // treat the capture buffer in halves (Golden Sun: Dark Dawn's reverb
++    // filters each half in place a few samples after the capture has passed
++    // its end) need the half's last samples in memory by then; held back in
++    // the FIFO they land after the filter has run and play back unfiltered,
++    // a click on every lap. The playback channel still reads well ahead of
++    // the words written. MELONDS_SPU_CAPTURE_WORDS=0: four words at a time.
++    bool WordWrites = true;
++
+     void FIFO_FlushData();
+     template<typename T> void FIFO_WriteData(T val);
+ 
+@@ -245,6 +263,21 @@
+     void SetApplyBias(bool enable);
+ 
+     void Mix(u32 spucycles);
++    // the batched sample event (MELONDS_SPU_BATCH): one event at the time of
++    // the last of BatchSamples samples, the ones before it made on that event
++    // or earlier when the ARM7 touches a sound register (CatchUp)
++    void MixBatch(u32 done);
++    void CatchUp()
++    {
++        if (BatchSamples > 1) [[likely]]
++            CatchUpNow();
++    }
++    void CatchUpNow();
++    // ARM7 cycles from the time of the last sample made to now (under one interval):
++    // where the microphone stands between two samples (Mic::ReadSampleAt)
++    u32 SinceLastSample(u64 now) const;
++    // the samples due by the given time (frame end: what the frontend gets)
++    void CatchUpTo(u64 now);
+     void BufferAudio();
+ 
+     void TrimOutput();
+@@ -256,6 +289,27 @@
+     void SetOutputSampleRate(double rate);
+     void SetOutputSkew(double skew);
+ 
++    // Resampled output made on another thread (the frontend's audio feeder).
++    // The emulation thread keeps everything up to the final 16 bit sample
++    // pair and its blip time; the band-limited steps, the resampling and the
++    // output buffer are left to whoever calls ProcessDeferredOutput(), in the
++    // same order the emulation thread would have done them. Nothing the
++    // console can see depends on that part.
++    void SetDeferredOutput(bool on);
++    bool DeferredOutput() const { return Deferred; }
++    // the queue position the emulation thread has reached (a frame's end)
++    u32 DeferredMark() const { return DeferredWrite.load(std::memory_order_acquire); }
++    // the same, handed to the output thread (emulation thread, see PushDeferred)
++    u32 HandDeferredMark()
++    {
++        DeferredHanded = DeferredWrite.load(std::memory_order_relaxed);
++        return DeferredHanded;
++    }
++    // applies the queued steps up to mark; the caller holds OutputWork
++    void ProcessDeferredOutput(u32 mark);
++    // held around ProcessDeferredOutput() and the output reads that follow it
++    std::mutex OutputWork;
++
+     u8 Read8(u32 addr);
+     u16 Read16(u32 addr);
+     u32 Read32(u32 addr);
+@@ -278,7 +332,43 @@
+     u32 OutputBufferReadPos = 0;
+     s16 OutputLastSamples[2];
+ 
++    // the queue handed to the output thread: one entry per sample with a
++    // changed output (blip time + the left/right steps, 0 = none) or a
++    // buffer flush (time | DeferredFlush)
++    struct DeferredStep
++    {
++        u32 Time;
++        s32 Left;
++        s32 Right;
++    };
++    static constexpr u32 DeferredSize = 1u << 14;
++    static constexpr u32 DeferredFlush = 1u << 31;
++    bool Deferred = false;
++    DeferredStep* DeferredQueue = nullptr;
++    std::atomic<u32> DeferredWrite {0};
++    std::atomic<u32> DeferredRead {0};
++    u32 DeferredReadSeen = 0;    // the emulation thread's last look at DeferredRead
++    u32 DeferredHanded = 0;      // the last mark handed to the output thread
++    void PushDeferred(u32 time, s32 left, s32 right);
++    // applies everything queued, on the emulation thread (reset, stop)
++    void FlushDeferredHere();
++    void OutputBlock();
++
+     u32 MixInterval;
++    // samples per sound event, 1 for one event per sample
++    u32 BatchSamples = 1;
++    void MixSample(u32 spucycles);
++    // the capture units and the final output of one sample, from the mixer's
++    // sums and channels 1 and 3 (on: the master enable bit)
++    void MixSampleOut(u32 spucycles, bool on, s32 left, s32 right, s32 ch1, s32 ch3);
++    // count samples (at most 64), as count calls of MixSample: the channels
++    // nothing a capture unit writes can reach (ChannelMajorMask) channel after
++    // channel, the others sample after sample with the captures.
++    // MELONDS_SPU_CHANMAJOR=0 keeps the sample order for all
++    void MixSamples(u32 spucycles, u32 count);
++    u32 ChannelMajorMask() const;
++    bool ChannelMajor = true;
++    void ScheduleNextMix(bool periodic);
+ 
+     Platform::Mutex* AudioLock;
+ 
+@@ -291,6 +381,26 @@
+ 
+     std::array<SPUChannel, 16> Channels;
+     std::array<SPUCaptureUnit, 2> Capture;
++
++    // bit n set while channel n's Cnt has its start bit (bit 31) set, the
++    // only channels Mix() has to run: a stopped channel outputs 0
++    u32 ActiveMask = 0;
++    void SetChannelCnt(u32 num, u32 val)
++    {
++        SPUChannel& chan = Channels[num];
++        chan.SetCnt(val);
++        if (chan.Cnt & (1u<<31)) ActiveMask |= (1u << num);
++        else                     ActiveMask &= ~(1u << num);
++    }
++    void UpdateActiveMask()
++    {
++        ActiveMask = 0;
++        for (u32 i = 0; i < 16; i++)
++        {
++            if (Channels[i].Cnt & (1u<<31))
++                ActiveMask |= (1u << i);
++        }
++    }
+ };
+ 
+ }

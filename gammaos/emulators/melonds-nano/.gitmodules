@@ -1,0 +1,6 @@
+[submodule "upstream/melonDS"]
+	path = upstream/melonDS
+	url = https://github.com/melonDS-emu/melonDS.git
+[submodule "common"]
+	path = common
+	url = ../nano-common.git

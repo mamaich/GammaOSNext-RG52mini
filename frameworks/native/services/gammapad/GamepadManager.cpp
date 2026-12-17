@@ -376,7 +376,8 @@ void GamepadManager::run() {
                 // drm_active is not part of it: the RetroArch preview has it too, and the DRM home switches the mode
                 // off itself (NanoMenu.cpp mouseModeHomeGuard).
                 const bool nanoSession = GetIntProperty("sys.gammaos.drastic_nano.session", 0) == 1 ||
-                        GetIntProperty("sys.gammaos.azahar_nano.session", 0) == 1;
+                        GetIntProperty("sys.gammaos.azahar_nano.session", 0) == 1 ||
+                        GetIntProperty("sys.gammaos.melonds_nano.session", 0) == 1;
                 mMouseMode->setSessionBlock(nanoSession);
                 if (mMouseMode->checkExternalToggle()) {
                     drainMouseFlushEvents();

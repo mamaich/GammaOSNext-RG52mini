@@ -24,7 +24,8 @@
 
 TAG=rg52-daijisho
 # 2 - платформа Nintendo 3DS с azahar-nano (v1.14): SQL тот же, добавляется только её не было.
-REV=2
+# 3 - melonds-nano первым в списке эмуляторов NDS (эмулятор по умолчанию не меняется).
+REV=3
 PKG=com.magneticchen.daijishou
 DIR=${RG52_DJ_DIR:-/data/data/$PKG}
 DB=$DIR/databases/Daijishou.db

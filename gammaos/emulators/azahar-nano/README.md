@@ -1,141 +1,203 @@
-![Azahar Emulator](https://azahar-emu.org/resources/images/logo/azahar-name-and-logo.svg)
+# azahar-nano
 
-![Current Release](https://img.shields.io/github/v/release/azahar-emu/azahar?label=Current%20Release)
-![Current Prerelease](https://img.shields.io/github/v/release/azahar-emu/azahar?include_prereleases&label=Current%20Prerelease)
+Building it, from the source archive of a GammaOS release or from a git clone: [BUILDING.md](BUILDING.md).
 
-![GitHub Downloads](https://img.shields.io/github/downloads/azahar-emu/azahar/total?logo=github&label=GitHub%20Downloads)
-![Google Play Downloads](https://playbadges.pavi2410.com/badge/downloads?id=io.github.lime3ds.android&pretty&label=Play%20Store%20Downloads)
-![Flathub Downloads](https://img.shields.io/flathub/downloads/org.azahar_emu.Azahar?logo=flathub&label=Flathub%20Downloads)
-![CI Build Status](https://github.com/azahar-emu/azahar/actions/workflows/build.yml/badge.svg)
+The [Azahar](https://github.com/azahar-emu/azahar) Nintendo 3DS emulator for GammaOS Nano:
+a native frontend that puts both screens straight on the panels (DRM/KMS or SurfaceFlinger),
+and the Azahar core built as a library the frontend loads. Both build from this repository
+alone, with the Android NDK.
 
-<b>Azahar</b> is an open-source 3DS emulator project based on Citra.
+All of the emulation is Azahar's. This repository holds the upstream tree as a submodule, the
+GammaOS changes to it as patches, the files GammaOS adds, the frontend and the build script.
 
-It was created from the merging of PabloMK7's Citra fork and the Lime3DS project, both of which emerged shortly after Citra was taken down.
+In the GammaOS tree this repository is the git submodule `gammaos/emulators/azahar-nano`.
 
-The goal of this project is to be the de-facto platform for future development.
+## Where things are
 
-# Installation
+| Path | What it holds |
+| --- | --- |
+| `upstream/azahar/` | Azahar (2127.0-rc5) with its own submodules, as a git submodule, never modified in place |
+| `patches/` | the GammaOS changes to Azahar's own files, applied by the build to a copy |
+| `core/` | the files GammaOS adds to the core, at the paths they take in that copy |
+| `frontend/` | the azahar-nano program: panels, input, the in-game menu, settings, cheats |
+| `common/` | [nano-common](https://github.com/TheGammaSqueeze/nano-common) as a git submodule: the sources shared with the other nano programs, the platform headers and library stubs the frontend builds against, the build tools |
+| `build.sh` | builds everything: `build-core.sh` (the core library) and `build-frontend.sh` (the program) |
+| `Android.bp` | how the GammaOS image installs what `prebuilt/` holds |
+| `tools/source-tree.sh` | puts upstream, `patches/` and `core/` together for the build, and turns edits back into patches |
+| `pgo/` | the profile the core is optimised with |
+| `prebuilt/` | the program, the core's libraries and the GPU drivers, as the image ships them |
+| `tools/romscan/` | Python tools used to study a game's shaders |
 
-### Windows
+`upstream/.find-ignore` keeps the Android build from picking up the `Android.bp` and
+`Android.mk` files of Azahar's bundled libraries; the core is built only through CMake.
 
-Azahar is available as both an installer and a zip archive.
+## What the patches and core/ add
 
-Download the latest release in your preferred format from the [Releases](https://github.com/azahar-emu/azahar/releases) page.
+- `core/src/android/app/src/main/jni/nano/`: the C interface the frontend uses
+  (`frontend/AzaharNanoApi.h`), built as `libazahar-nano-core.so`.
+- Renderer and core changes for GammaOS Nano: DRM-direct presentation support, deadline
+  frame pacing, the GammaOS renderer tweaks (render pass and folded clears, hardware scissor,
+  vertex depth, right-eye skip), per-driver pipeline caches, a persistent audio sink, save
+  state fixes and the JIT warm-up cache.
+- `externals/dynarmic` (patch 0002): two additions to the A32 arm64 backend used by the JIT
+  warm-up (`GetCompiledBlockLocations`, `PrecompileBlocks`).
+- `core/src/android/app/src/main/jni/nano/azahar_nano_content.cpp`: installing, listing and
+  removing game updates and DLC (the `azn_content_*` entry points), and making a bundle ROM.
 
-If you are unsure of whether you want to use MSVC or MSYS2, use MSYS2.
+## What it runs
 
----
+Every format the Azahar loader starts: `.3ds` and `.cci` (cartridge images), `.cxi` and `.app`
+(a single executable), `.3dsx`, `.elf` and `.axf` (homebrew), their compressed forms `.zcci`,
+`.zcxi` and `.z3dsx`, and the bundle ROMs `.bcci` and `.bcxi`: one file that carries a game
+together with its update and DLC, which apply when the bundle is started, with no install.
+`.cia`, `.zcia` and `.bcia` files are not games to start: they are installed (see below).
 
-### MacOS
+A game is told apart by its title id, not by its file: save data, save states and cheats are
+named by the title id, so a game repacked as a bundle or compressed keeps them. A per-game
+settings override is found by the ROM's file name (`overrides/<name>.cfg`), and when no file of
+that name exists, by the title id the override file carries in its `# title` line.
 
-To download a build that will work on all Macs, you can download the `macos-universal` build on the [Releases](https://github.com/azahar-emu/azahar/releases) page.
+## Netplay (local wireless play)
 
-Alternatively, if you wish to download a build specifically for your Mac, you can choose either:
+A game's local wireless play (the 3DS's own, between consoles that each run the game) is carried
+to other consoles running azahar-nano:
 
-- `macos-arm64` for Apple Silicon Macs
-- `macos-x86_64` for Intel Macs
+- **From the game's own menus.** When a game starts hosting, its emulator opens a session by
+  itself; when a game looks for others, its emulator finds a console playing the same game on
+  the Wi-Fi network and joins it. Players only use the game's menus, at home and away from one.
+  On by default; the Netplay page's **From the Game's Menu** row turns it off
+  (`persist.gammaos.azahar_nano.net_auto`). Where the consoles are:
+  - **No router at all:** a console whose game hosts and has nobody for 3 s brings up a network
+    of its own (a Wi-Fi Direct group on channel 6, 2437 MHz, the same on every console; a hotspot
+    on a system without Wi-Fi Direct). A console whose game looks for others and hears nobody
+    looks for consoles' networks in a Wi-Fi scan and joins one (a door first, then the highest
+    console name). A console whose game hosts always keeps its session in a network of its own:
+    with two hosts in one group, the one that was a client there could hardly be reached by the
+    other clients (through the group's owner, 250 to 530 ms with up to two thirds lost). A console
+    that starts late joins; when the owner of the network leaves, the others find out within a
+    few seconds, their games say the link was lost, and they look again.
+  - **At home with a guest:** a console on its router whose game hosts also brings up a network
+    beside the router, on the router's channel (its Wi-Fi Direct group, or a hotspot when the
+    console keeps its router with it up), and tells it with its session. The consoles of the
+    house keep playing over the router; a guest with no network of its own finds that network in
+    its scan and joins it. A console on its router that hears no session of its game within 3 s
+    joins a console's network it hears (a guest who hosts, or a host its router does not reach).
+  - **A router that does not carry the game well:** each console that looks for a session, or is
+    in one, measures the round trip to the host four times a second. A home with two access
+    points (a mesh) or with consoles on the 2.4 and 5 GHz sides of one access point put 20 to 170
+    ms between consoles, and such ways dropped every packet for tens of seconds in our tries. A
+    console whose round trip to the host stays above 20 ms (or gets no answer) joins the host's
+    network beside the router before its game joins, for the session, and has its router back
+    after; meanwhile the host is kept out of its game's list. A host heard both over the router
+    and in its own group is joined the one hop way.
+  - A console that leaves a session (its game closed, its link lost) leaves the host game's
+    network too, as on a 3DS, so the others' games are not left waiting for it; a console whose
+    host is gone sees its connection lost.
+- **From the Netplay page**, by hand: **Host a Session** on one console, **Join a Session** on the
+  others, found by name on the Wi-Fi network they share. Nothing is typed.
+- **Host Without a Router**: the host makes a Wi-Fi Direct group of its own on the channel of the
+  router it is on (2.4 GHz with none) and the others join it as Wi-Fi Direct clients, so every
+  console stays on its router. The group is named "DIRECT-Gm-GammaOS-" and the last four
+  characters of the serial number and shows under Join a Session by the console's name. A console
+  whose system has no Wi-Fi Direct, or where a group cannot form, opens a Wi-Fi hotspot instead
+  (the joining console then leaves its router for the session). Everything goes back to how it
+  was when the session ends, also after the emulator was killed (`azahar-nano --net-restore`,
+  run by init).
+- Up to eight consoles a session, as many as 3DS games take; a game made for fewer turns the rest
+  away. No save state is loaded and fast forward stays off while a session is open; a console
+  joining, leaving or a lost link is said on the screen.
 
----
+What it does on the network: the host announces its session to the devices on the local
+network (the console's session name, the game's name and title id, while its game hosts the
+game's wireless beacon, and the name and frequency of the network it has up beside its router
+for the session when it has one), the consoles exchange the game's wireless frames, and each sees
+the others' session names and addresses. A console looking for a session or in one sends its
+host a small numbered datagram four times a second, which the host answers with the same number,
+the name and frequency of that network and how many consoles are in its session. A console's own
+network is named "DIRECT-Gm-GammaOS-" (or "GammaOS-") and the end of its serial number, as before.
+Nothing goes to the internet and no server is involved.
 
-### Android
+It builds on Azahar's own room code (`src/network`) and wireless service
+(`core/hle/service/nwm`); `core/.../nano/azahar_nano_net.cpp` runs a room inside the hosting
+emulator, the announcement by which it is found and the sessions opened from the game's own
+menus, and `frontend/OverlayNet.cpp` and `frontend/NetLink.cpp` are the page and the network
+without a router. Changes to the wireless service (patches): a console in a network keeps the
+network's application data as its host's beacons carry it, a console with no friend code seed
+of its own is known by its wireless address, the service tells the frontend when the game
+hosts, looks for others or stops, and a Download Play host announces its title from the
+running game.
 
-There are two variants of Azahar available on Android, those being the Vanilla and Google Play builds.
+Tried: Ridge Racer 3D's Versus races between two and three Retroid Pocket Duo consoles, from the
+games' own menus with no step in this menu, over a router and over one console's own network;
+Wi-Fi Direct groups between a Duo Lite and an RG DS (group up in about 2 s, joined in about
+1.5 s, both still on their router). Mario Kart 7 does not work yet: its local play runs on
+Download Play, and the copy tried has its Download Play part encrypted.
 
-The Vanilla build is technically superior, as it uses an alternative method of file management which is faster, but isn't permitted on the Google Play store.
+## Updates and DLC
 
-For most users, we currently recommended downloading Azahar on Android via the Google Play Store for ease of accessibility:
+The in-game menu's Updates and DLC page installs a game's update and DLC from decrypted `.cia`
+files (also `.zcia`, and several in one `.bcia`) into the emulated SD card, lists what the
+running game has, and removes it. The game is restarted to see a change. The core refuses a CIA
+with encrypted content whatever keys are present: decrypt it first.
 
-<a href='https://play.google.com/store/apps/details?id=io.github.lime3ds.android'><img width='180' alt='Get it on Google Play' src='https://raw.githubusercontent.com/pioug/google-play-badges/06ccd9252af1501613da2ca28eaffe31307a4e6d/svg/English.svg'/></a>
+Files are offered without browsing when they sit next to the game: in the game's own folder, or
+in a folder named `updates` or `dlc` inside it. Only files for the running game's title that are
+not installed yet are offered; the page's file picker reaches any other file.
 
-Alternatively, you can install the app using Obtainium, allowing you to use the Vanilla variant:
-1. Download and install Obtainium from [here](https://github.com/ImranR98/Obtainium/releases) (use the file named `app-release.apk`)
-2. Open Obtainium and click 'Add App'
-3. Type `https://github.com/azahar-emu/azahar` into the 'App Source URL' section
-4. Click 'Add'
-5. Click 'Install', and select the preferred variant
+An install is all or nothing: the file is read whole against its own checksums before anything
+is written, the title on the SD card is set aside while the new one is written, and a journal
+(`sysdata/content-install.journal` in the private root) lets the next start put the old title
+back when the process died on the way.
 
-If you wish, you can also simply install the latest APK from the [Releases](https://github.com/azahar-emu/azahar/releases) page.
-
-Keep in mind that you will not recieve automatic updates when installing via the APK.
-
----
-
-### Linux
-
-The recommended format for using Azahar on Linux is the Flatpak available on Flathub:
-
-<a href='https://flathub.org/apps/org.azahar_emu.Azahar'><img width='180' alt='Download on Flathub' src='https://dl.flathub.org/assets/badges/flathub-badge-en.png'/></a>
-
-Azahar is also available as an AppImage on the [Releases](https://github.com/azahar-emu/azahar/releases) page.
-
-There are two variants of the AppImage available, those being `azahar.AppImage` and `azahar-wayland.AppImage`.
-
-If you are unsure of which variant to use, we recommend using the default `azahar.AppImage`. This is because of upstream issues in the Wayland ecosystem which may cause problems when running the emulator (e.g. [#1162](https://github.com/azahar-emu/azahar/issues/1162)).
-
-Unless you explicitly require native Wayland support (e.g. you are running a system with no Xwayland), the non-Wayland variant is recommended.
-
-The Flatpak build of Azahar also has native Wayland support disabled by default. If you require native Wayland support, it can be enabled using [Flatseal](https://flathub.org/en/apps/com.github.tchx84.Flatseal).
-
-# Build instructions
-
-Please refer this repository's [wiki](https://github.com/azahar-emu/azahar/wiki/Building-From-Source) for build instructions
-
-# How can I contribute?
-
-### Pull requests
-
-If you want to implement a change and have the technical capability to do so, we would be happy to accept your contributions.
-
-If you are contributing a new feature, it is highly suggested that you first make a Feature Request issue to discuss the addition before writing any code. This is to ensure that your time isn't wasted working on a feature which isn't deemed appropriate for the project.
-
-After creating a pull request, please don't repeatedly merge `master` into your branch. A maintainer will update the branch for you if/ when it is appropriate to do so.
-
-### Language translations
-
-Additionally, we are accepting language translations on [Transifex](https://app.transifex.com/azahar/azahar). If you know a non-english language listed on our Transifex page, please feel free to contribute.
-
-> [!NOTE]
-> We are not currently accepting new languages for translation. Please do not request for new languages or language variants to be added.
-
-### Compatibility reports
-
-Even if you don't wish to contribute code or translations, you can help the project by reporting game compatibility data to our compatibility list.
-
-To do so, simply read https://github.com/azahar-emu/compatibility-list/blob/master/CONTRIBUTING.md and follow the instructions.
-
-Contributing compatibility data helps more accurately reflect the current capabilities of the emulator, so it would be highly appreciated if you could go through the reporting process after completing a game.
-
-# Minimum requirements
-
-Below are the minimum requirements to run Azahar:
-
-### Desktop
+## Building
 
 ```
-Operating System: Windows 10 (64-bit), MacOS 13.4 (Ventura), or modern 64-bit Linux
-CPU: x86-64/ARM64 CPU (Windows for ARM not supported).
-     Single core performance higher than 1,800 on Passmark.
-     SSE4.2 required on x86_64.
-GPU: OpenGL 4.3 or Vulkan 1.1 support
-Memory: 2GB of RAM. 4GB is recommended
-```
-### Android
-
-```
-Operating System: Android 10.0+ (64-bit)
-CPU: Snapdragon 835 SoC or better
-GPU: OpenGL ES 3.2 or Vulkan 1.1 support
-Memory: 2GB of RAM. 4GB is recommended
+git clone --recurse-submodules <this repository>
+./build.sh
 ```
 
-# What's next?
+Nothing else is needed: no GammaOS tree, no Android source. The scripts find or download the
+Android NDK r27c, CMake and Ninja (`common/tools/toolchain.sh`; set `ANDROID_NDK` to use an
+NDK r27c you already have) and work in `.build/` here. Inside a GammaOS tree they work in
+`out/azahar-nano` instead, and `gammaos/build-nano-cores.sh` runs them before the image build.
 
-We share public roadmaps for upcoming releases in the form of GitHub milestones.
+- `build-core.sh` checks out `upstream/azahar` when needed, assembles the source tree
+  (`src/` in the work folder), builds the core with CMake, and installs the stripped
+  libraries into `prebuilt/`.
+- `build-frontend.sh` builds `frontend/` with the same compiler against `common/platform`:
+  the platform headers and link stubs of the Android 14 libraries the frontend uses (libgui,
+  libbinder, the light HAL), which the NDK does not have.
+- `AZAHAR_NANO_SKIP_BUILD=1` skips both and keeps what is committed in `prebuilt/`.
+- Delete the work folder to reconfigure.
 
-You can find these at https://github.com/azahar-emu/azahar/milestones.
+Every push is built the same way by GitHub Actions (`.github/workflows/build.yml`); the
+libraries and the program are kept as an artifact of the run, and a `v*` tag publishes them
+as a release.
 
-# Join the conversation
+## Working on the core
 
-We have a community Discord server where you can chat about the project, keep up to date with the latest announcements, or coordinate emulator development.
+Azahar is kept exactly as upstream publishes it. The copy in the work folder's `src/`
+(`out/azahar-nano/src` in a GammaOS tree, `.build/src` in a lone clone) is the tree the
+compiler sees.
 
-Join at https://discord.gg/4ZjMpAp3M6
+- A file in `core/` or `frontend/` is edited where it is.
+- A file Azahar has (its submodules included) is edited in that copy. Build and
+  test as usual, then run `tools/source-tree.sh update`: it rewrites `patches/` (and `core/`)
+  from the copy. `patches/groups` says which patch each file's changes go to.
+- `tools/source-tree.sh status` lists what was edited in the copy and is not in a patch yet.
+  The build stops rather than overwrite such edits.
+
+To move to a newer Azahar, check out the new release in `upstream/azahar`, update its
+submodules, record the new pin (`git add upstream/azahar`: the tools check the pinned commit out
+again while the checkout differs from it), run `tools/source-tree.sh stage`, fix what no longer
+applies and run `update`. Save states made by a core built on another Azahar commit are refused
+when loaded (the commit is part of every state, `build-core.sh` passes it), because their layout
+differs.
+
+## Licences
+
+azahar-nano is under the GNU General Public License, version 3 or later (`LICENSE`, the same
+text as upstream's `LICENSE.txt`): Azahar itself, `patches/` and `core/`, which change it, and
+`frontend/`. Some of Azahar's bundled libraries carry licences of their own, noted in their
+folders. The menu fonts in
+`common/menu` are under the SIL Open Font License 1.1 (the `OFL` files there).

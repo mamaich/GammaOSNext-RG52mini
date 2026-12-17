@@ -1,0 +1,81 @@
+name: build
+
+# Builds drastic-nano from this repository alone, as anyone with a clone would, with the
+# Android NDK. Every push gets the program as an artifact; a v* tag also publishes it as a
+# release.
+
+on:
+  push:
+    branches: [develop]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_PACKAGE: 27.2.12479018
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # nano-common is private for now: fetched with a read-only deploy key
+      - name: nano-common
+        env:
+          NANO_COMMON_KEY: ${{ secrets.NANO_COMMON_KEY }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/nano-common-key"
+          printf '%s\n' "$NANO_COMMON_KEY" > "$RUNNER_TEMP/nano-common-key"
+          git config submodule.common.url git@github.com:TheGammaSqueeze/nano-common.git
+          GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/nano-common-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git submodule update --init common
+          rm -f "$RUNNER_TEMP/nano-common-key"
+
+      - name: Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_PACKAGE" > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_PACKAGE" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Check what was built
+        run: |
+          file prebuilt/drastic-nano
+          file prebuilt/drastic-nano | grep -q 'ARM aarch64'
+          sha256sum prebuilt/drastic-nano
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drastic-nano-${{ github.sha }}
+          path: prebuilt/drastic-nano
+          if-no-files-found: error
+
+      # The same build as a module package: what a console installs without a system update
+      # (common/tools/module-pack.py). Signed when the repository has the MODULE_SIGNING_KEY
+      # secret (the Ed25519 private key, PEM); consoles refuse an unsigned package.
+      - name: Module package
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MODULE_SIGNING_KEY_PEM: ${{ secrets.MODULE_SIGNING_KEY }}
+        run: |
+          test "v$(sed -n 's/^version=//p' module.prop)" = "$GITHUB_REF_NAME" || { echo "module.prop does not name version $GITHUB_REF_NAME"; exit 1; }
+          if [ -n "$MODULE_SIGNING_KEY_PEM" ]; then
+            install -m 600 /dev/null "$RUNNER_TEMP/module-key"
+            printf '%s\n' "$MODULE_SIGNING_KEY_PEM" > "$RUNNER_TEMP/module-key"
+            common/tools/module-pack.py pack --repo . --out . --key "$RUNNER_TEMP/module-key"
+            rm -f "$RUNNER_TEMP/module-key"
+          else
+            common/tools/module-pack.py pack --repo . --out .
+          fi
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" prebuilt/drastic-nano *.gmod --title "drastic-nano $GITHUB_REF_NAME" --generate-notes

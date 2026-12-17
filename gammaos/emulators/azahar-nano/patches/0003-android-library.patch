@@ -1,0 +1,458 @@
+--- a/src/android/app/src/main/jni/CMakeLists.txt
++++ b/src/android/app/src/main/jni/CMakeLists.txt
+@@ -55,3 +55,39 @@
+ endif()
+ 
+ set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} citra-android)
++
++# azahar-nano: the same native layer without the JVM, exposed through a C ABI
++# (nano/azahar_nano.h) for the GammaOS Nano frontend.
++add_library(azahar-nano-core SHARED
++    nano/azahar_nano.cpp
++    nano/azahar_nano.h
++    nano/azahar_nano_content.cpp
++    nano/azahar_nano_net.cpp
++    config.cpp
++    config.h
++    default_ini.h
++    emu_window/emu_window.cpp
++    emu_window/emu_window.h
++    input_manager.cpp
++    input_manager.h
++    ndk_motion.cpp
++    ndk_motion.h
++    performance_hint.cpp
++    performance_hint.h
++)
++target_include_directories(azahar-nano-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
++target_link_libraries(azahar-nano-core PRIVATE audio_core citra_common citra_core input_common network)
++target_link_libraries(azahar-nano-core PRIVATE android cryptopp inih log mediandk)
++# GammaOS: bind the library's own function calls locally instead of through PLT stubs (the core
++# is the only user of its symbols; the frontend calls the exported azn_ entry points).
++target_link_options(azahar-nano-core PRIVATE -Wl,-Bsymbolic-functions)
++if (ENABLE_OPENGL)
++    target_sources(azahar-nano-core PRIVATE emu_window/emu_window_gl.cpp emu_window/emu_window_gl.h)
++    target_link_libraries(azahar-nano-core PRIVATE EGL glad)
++endif()
++if (ENABLE_VULKAN)
++    target_sources(azahar-nano-core PRIVATE emu_window/emu_window_vk.cpp emu_window/emu_window_vk.h)
++    if ("arm64" IN_LIST ARCHITECTURE)
++        target_link_libraries(azahar-nano-core PRIVATE adrenotools)
++    endif()
++endif()
+--- a/src/android/app/src/main/jni/config.cpp
++++ b/src/android/app/src/main/jni/config.cpp
+@@ -2,12 +2,20 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdlib>
+ #include <iomanip>
++#include <limits>
++#include <mutex>
+ #include <memory>
+ #include <ranges>
+ #include <sstream>
+ #include <unordered_map>
++#include <utility>
+ #include <INIReader.h>
++#include <fmt/format.h>
+ #include "common/file_util.h"
+ #include "common/logging/backend.h"
+ #include "common/logging/log.h"
+@@ -24,13 +32,147 @@
+ #include "jni/default_ini.h"
+ #include "jni/input_manager.h"
+ 
++namespace {
++std::mutex g_override_mutex;
++std::map<std::string, std::string> g_overrides; // "Section/key" -> value
++// GammaOS: "Section/key" -> the default the last settings load passed for it, so the frontend
++// can show and snapshot what the core runs with for a key config.ini leaves empty. Entries are
++// replaced, never cleared: a query made while a load runs (the menu on its own thread) never
++// finds the map empty, and a key the last load skipped (frame_limit with use_frame_limit off)
++// keeps its earlier default, which is still the one the core would take.
++std::map<std::string, std::string> g_defaults;
++
++// GammaOS: a real default as the text a user would write for it, the shortest that reads back
++// as the same value. A float setting's default reaches GetReal promoted to double (0.85f is
++// 0.8500000238418579 there): printed as the float it came from it is "0.85", which the float
++// setting parses back to the same value.
++std::string DefaultRealText(double value) {
++    if (std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max() &&
++        static_cast<double>(static_cast<float>(value)) == value) {
++        return fmt::format("{}", static_cast<float>(value));
++    }
++    return fmt::format("{}", value);
++}
++} // namespace
++
++ConfigReader::ConfigReader(const char* buffer, std::size_t size)
++    : ini(std::make_unique<INIReader>(buffer, size)) {}
++
++ConfigReader::~ConfigReader() = default;
++
++void ConfigReader::SetOverrides(std::map<std::string, std::string> values) {
++    std::lock_guard lock{g_override_mutex};
++    g_overrides = std::move(values);
++}
++
++void ConfigReader::NoteDefault(const std::string& section, const std::string& name,
++                               double value) {
++    NoteDefault(section, name, DefaultRealText(value));
++}
++
++void ConfigReader::NoteDefault(const std::string& section, const std::string& name,
++                               std::string value) {
++    std::lock_guard lock{g_override_mutex};
++    g_defaults.insert_or_assign(section + "/" + name, std::move(value));
++}
++
++bool ConfigReader::DefaultFor(const std::string& section, const std::string& name,
++                              std::string* out) {
++    std::lock_guard lock{g_override_mutex};
++    const auto it = g_defaults.find(section + "/" + name);
++    if (it == g_defaults.end()) {
++        return false;
++    }
++    *out = it->second;
++    return true;
++}
++
++std::optional<std::string> ConfigReader::Override(const std::string& section,
++                                                  const std::string& name) const {
++    // GammaOS: a copy, not a pointer into the map: SetOverrides may replace the map on another
++    // thread (the frontend hands over a game's overrides) while the caller parses the value.
++    std::lock_guard lock{g_override_mutex};
++    const auto it = g_overrides.find(section + "/" + name);
++    if (it == g_overrides.end() || it->second.empty()) {
++        return std::nullopt;
++    }
++    return it->second;
++}
++
++int ConfigReader::ParseError() const {
++    return ini->ParseError();
++}
++
++bool ConfigReader::HasValue(const std::string& section, const std::string& name) const {
++    return HasOverride(section, name) || ini->HasValue(section, name);
++}
++
++bool ConfigReader::HasOverride(const std::string& section, const std::string& name) {
++    std::lock_guard lock{g_override_mutex};
++    const auto it = g_overrides.find(section + "/" + name);
++    return it != g_overrides.end() && !it->second.empty();
++}
++
++std::string ConfigReader::Get(const std::string& section, const std::string& name,
++                              const std::string& default_value) const {
++    if (auto v = Override(section, name)) {
++        return std::move(*v);
++    }
++    return ini->Get(section, name, default_value);
++}
++
++std::string ConfigReader::GetString(const std::string& section, const std::string& name,
++                                    const std::string& default_value) const {
++    if (auto v = Override(section, name)) {
++        return std::move(*v);
++    }
++    return ini->GetString(section, name, default_value);
++}
++
++long ConfigReader::GetInteger(const std::string& section, const std::string& name,
++                              long default_value) const {
++    if (const auto v = Override(section, name)) {
++        char* end = nullptr;
++        const long n = std::strtol(v->c_str(), &end, 0);
++        return end != v->c_str() ? n : default_value;
++    }
++    return ini->GetInteger(section, name, default_value);
++}
++
++double ConfigReader::GetReal(const std::string& section, const std::string& name,
++                             double default_value) const {
++    if (const auto v = Override(section, name)) {
++        char* end = nullptr;
++        const double n = std::strtod(v->c_str(), &end);
++        return end != v->c_str() ? n : default_value;
++    }
++    return ini->GetReal(section, name, default_value);
++}
++
++bool ConfigReader::GetBoolean(const std::string& section, const std::string& name,
++                              bool default_value) const {
++    if (auto v = Override(section, name)) {
++        std::string lower = std::move(*v);
++        std::transform(lower.begin(), lower.end(), lower.begin(),
++                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++        if (lower == "true" || lower == "yes" || lower == "on" || lower == "1") {
++            return true;
++        }
++        if (lower == "false" || lower == "no" || lower == "off" || lower == "0") {
++            return false;
++        }
++        return default_value;
++    }
++    return ini->GetBoolean(section, name, default_value);
++}
++
+ Config::Config(u64 title_id) {
+     // TODO: Don't hardcode the path; let the frontend decide where to put the config files.
+     android_config_loc = FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "config.ini";
+     std::string ini_buffer;
+     FileUtil::ReadFileToString(true, android_config_loc, ini_buffer);
+     if (!ini_buffer.empty()) {
+-        android_config = std::make_unique<INIReader>(ini_buffer.c_str(), ini_buffer.size());
++        android_config = std::make_unique<ConfigReader>(ini_buffer.c_str(), ini_buffer.size());
+     }
+     Reload();
+     LoadPerGameConfig(title_id);
+@@ -48,7 +190,7 @@
+             std::string ini_buffer;
+             FileUtil::ReadFileToString(true, location, ini_buffer);
+             android_config =
+-                std::make_unique<INIReader>(ini_buffer.c_str(), ini_buffer.size()); // Reopen file
++                std::make_unique<ConfigReader>(ini_buffer.c_str(), ini_buffer.size()); // Reopen file
+ 
+             return LoadINI(default_contents, false);
+         }
+@@ -113,13 +255,17 @@
+     const std::string default_str =
+         default_android_values.contains(key) ? default_android_values.at(key) : "";
+ 
+-    const bool has_per_game = per_game_config && per_game_config->HasValue(group, key);
++    // GammaOS: a per-game override handed over by the frontend (azn_set_config_overrides) is
++    // answered by android_config and wins over upstream's per-game file.
++    const bool has_per_game = per_game_config && per_game_config->HasValue(group, key) &&
++                              !ConfigReader::HasOverride(group, key);
+     const bool has_android = android_config && android_config->HasValue(group, key);
+ 
+     if constexpr (std::is_same_v<Type, bool>) {
+         bool value = (default_value && default_str == "")
+                          ? *default_value
+                          : (default_str == "1" || default_str == "true");
++        ConfigReader::NoteDefault(group, key, value ? "true" : "false");
+         if (has_per_game) {
+             value = per_game_config->GetBoolean(group, key, value);
+         } else if (has_android) {
+@@ -130,6 +276,7 @@
+         double value = (default_value && default_str == "")
+                            ? static_cast<double>(*default_value)
+                            : (default_str.empty() ? 0.0 : std::stod(default_str));
++        ConfigReader::NoteDefault(group, key, value);
+         if (has_per_game) {
+             value = per_game_config->GetReal(group, key, value);
+         } else if (has_android) {
+@@ -140,6 +287,7 @@
+         long value = (default_value && default_str == "")
+                          ? static_cast<long>(*default_value)
+                          : (default_str.empty() ? 0L : std::stol(default_str));
++        ConfigReader::NoteDefault(group, key, std::to_string(value));
+         if (has_per_game) {
+             value = per_game_config->GetInteger(group, key, value);
+         } else if (has_android) {
+@@ -148,6 +296,7 @@
+         return static_cast<Type>(value);
+     } else if constexpr (std::is_same_v<Type, std::string>) {
+         std::string value = (default_value && default_str == "") ? *default_value : default_str;
++        ConfigReader::NoteDefault(group, key, value);
+         if (has_per_game) {
+             // config.ini will return empty strings with get so need to make sure not to override
+             auto const configured = per_game_config->Get(group, key, value);
+@@ -194,10 +343,24 @@
+     ReadSetting("Core", Settings::values.use_cpu_jit);
+     ReadSetting("Core", Settings::values.use_fastinterp);
+     ReadSetting("Core", Settings::values.cpu_clock_percentage);
++    Settings::values.gammaos_adaptive_clock =
++        GetSettingFromKey<bool>("Core", "gammaos_adaptive_clock", true);
++    // GammaOS: 0 the top screen, 1 the bottom screen, 2 both (anything else: the default). A plain
++    // member read by its literal key, like gammaos_adaptive_clock, so it needs no generated setting
++    // key.
++    {
++        const long v = GetSettingFromKey<long>("Renderer", "gammaos_scaled_screens", 0L);
++        Settings::values.gammaos_scaled_screens.store(v >= 0 && v <= 2 ? static_cast<u8>(v) : 0,
++                                                      std::memory_order_relaxed);
++    }
+ 
+     // Renderer
+-    ReadSetting("Renderer", Settings::values.use_gles);
+-    ReadSetting("Renderer", Settings::values.shaders_accurate_mul);
++    // GammaOS: with no value in the file these two are what they were before Azahar read them
++    // with the desktop defaults: accurate multiplication came on for every game, against the
++    // menu's own row (off), and made every vertex shader larger and slower to build.
++    Settings::values.use_gles = android_config->GetBoolean("Renderer", "use_gles", true);
++    Settings::values.shaders_accurate_mul =
++        android_config->GetBoolean("Renderer", "shaders_accurate_mul", false);
+     ReadSetting("Renderer", Settings::values.graphics_api);
+     ReadSetting("Renderer", Settings::values.async_presentation);
+     ReadSetting("Renderer", Settings::values.async_shader_compilation);
+--- a/src/android/app/src/main/jni/config.h
++++ b/src/android/app/src/main/jni/config.h
+@@ -12,9 +12,57 @@
+ 
+ class INIReader;
+ 
++/**
++ * GammaOS: config.ini with the per-game overrides the frontend hands over
++ * (azn_set_config_overrides, "Section/key" -> value) laid on top: a key the overrides hold is
++ * answered from them, every other key from config.ini. config.ini itself is never changed by
++ * an override, so a crash can never leave the global file holding one game's values.
++ */
++class ConfigReader {
++public:
++    ConfigReader(const char* buffer, std::size_t size);
++    ~ConfigReader();
++
++    int ParseError() const;
++    /// True when an override or config.ini holds the key (an empty config.ini line counts, as
++    /// it does for the ini reader: the getters then answer with the default).
++    bool HasValue(const std::string& section, const std::string& name) const;
++    /// True when the frontend handed over a non-empty override for the key.
++    static bool HasOverride(const std::string& section, const std::string& name);
++    std::string Get(const std::string& section, const std::string& name,
++                    const std::string& default_value) const;
++    std::string GetString(const std::string& section, const std::string& name,
++                          const std::string& default_value) const;
++    long GetInteger(const std::string& section, const std::string& name, long default_value) const;
++    double GetReal(const std::string& section, const std::string& name,
++                   double default_value) const;
++    bool GetBoolean(const std::string& section, const std::string& name,
++                    bool default_value) const;
++
++    /// Replaces the overrides; an empty value is the same as no override for that key.
++    static void SetOverrides(std::map<std::string, std::string> values);
++
++    /// GammaOS: the default the core falls back to for section/name when config.ini and the
++    /// overrides leave it empty, as text, as the last settings load asked for it
++    /// (azn_config_default). False when no load has read that key. Any thread.
++    static bool DefaultFor(const std::string& section, const std::string& name, std::string* out);
++
++    /// GammaOS: records the default the settings load falls back to for a key (DefaultFor),
++    /// whether or not config.ini or an override answers it. A real default is kept as the
++    /// shortest text that reads back as the same value.
++    static void NoteDefault(const std::string& section, const std::string& name, std::string value);
++    static void NoteDefault(const std::string& section, const std::string& name, double value);
++
++private:
++    /// The override for section/name, copied under the overrides lock; nullopt when there is
++    /// none or it is empty.
++    std::optional<std::string> Override(const std::string& section, const std::string& name) const;
++    std::unique_ptr<INIReader> ini;
++};
++
+ class Config {
+ private:
+-    std::unique_ptr<INIReader> android_config;
++    std::unique_ptr<ConfigReader> android_config;
+     std::string android_config_loc;
+     std::unique_ptr<INIReader> per_game_config;
+     std::string per_game_config_loc;
+--- a/src/android/app/src/main/jni/default_ini.h
++++ b/src/android/app/src/main/jni/default_ini.h
+@@ -184,8 +184,8 @@
+ )") DECLARE_KEY(use_disk_shader_cache) BOOST_HANA_STRING(R"(
+ 
+ # Resolution scale factor
+-# 0: Auto (scales resolution to window size), 1: Native 3DS screen resolution, Otherwise a scale
+-# factor for the 3DS resolution
++# 0: Auto (scales resolution to window size), 1: Native 3DS screen resolution. Otherwise a scale
++# factor in quarter steps from 0.25 to 18, for example 0.5, 1.5 or 2.5
+ )") DECLARE_KEY(resolution_factor) BOOST_HANA_STRING(R"(
+ 
+ # Antialiasing mode
+--- a/src/android/app/src/main/jni/emu_window/emu_window.cpp
++++ b/src/android/app/src/main/jni/emu_window/emu_window.cpp
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <android/native_window_jni.h>
+ #include "common/android_utils.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "core/core.h"
+@@ -52,6 +53,14 @@
+     if (is_secondary) {
+         return;
+     }
++    // GammaOS: the work reports ask the platform to raise the CPU frequency for this thread.
++    // Off unless persist.gammaos.azahar_nano.perf_hint=1: GammaOS leaves the frequency to the
++    // governor, and no session is created at all while it is off.
++    static const bool perf_hint =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.perf_hint", false);
++    if (!perf_hint) {
++        return;
++    }
+     auto& system = Core::System::GetInstance();
+     if (!system.perf_stats) {
+         return;
+--- a/src/android/app/src/main/jni/ndk_motion.cpp
++++ b/src/android/app/src/main/jni/ndk_motion.cpp
+@@ -2,13 +2,17 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <algorithm>
+ #include <chrono>
++#include <future>
+ #include <thread>
+ 
+ #include <android/sensor.h>
+ 
+ #include "common/assert.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
++#include "common/thread.h"
+ #include "common/vector_math.h"
+ #include "jni/ndk_motion.h"
+ 
+@@ -123,8 +127,14 @@
+               bool asynchronous = false)
+         : update_period(update_period_), owner_factory(owner_factory_) {
+         if (asynchronous) {
+-            poll_thread = std::thread([this] {
++            // The sensor queue is created on the polling thread (its looper); wait for it so
++            // the factory's EnableSensors/DisableSensors never see a queue still being built.
++            std::promise<void> constructed;
++            std::future<void> ready = constructed.get_future();
++            poll_thread = std::thread([this, &constructed] {
++                Common::SetCurrentThreadName("MotionPoll");
+                 Construct();
++                constructed.set_value();
+                 auto start = std::chrono::high_resolution_clock::now();
+                 while (!stop_polling) {
+                     Update();
+@@ -132,6 +142,7 @@
+                 }
+                 Destruct();
+             });
++            ready.wait();
+         } else {
+             Construct();
+         }
+@@ -202,7 +213,20 @@
+ 
+ std::unique_ptr<Input::MotionDevice> NDKMotionFactory::Create(const Common::ParamPackage& params) {
+     std::chrono::milliseconds update_period{params.Get("update_period", 4)};
+-    std::unique_ptr<NDKMotion> ndk_motion = std::make_unique<NDKMotion>(update_period, this);
++    // GammaOS: poll the sensors on their own thread every update period instead of on the
++    // emulation thread at every HID read (an epoll and a socket read each time, about 1 percent
++    // of the emulation thread in 3D Land), and at the HID's own rate (below). persist.gammaos.azahar_nano.motion_thread = 1 / 0
++    // forces it on / off; default Mali only.
++    static const bool poll_thread =
++        Common::GammaOS::TweakEnabled("persist.gammaos.azahar_nano.motion_thread");
++    // The 3DS HID samples the accelerometer at 104 Hz and the gyroscope at 101 Hz: with the
++    // polling thread the sensors are asked for 100 Hz (10 ms) instead of their fastest rate, so
++    // the sensor service (a real-time thread) wakes half as often.
++    if (poll_thread) {
++        update_period = std::max(update_period, std::chrono::milliseconds{10});
++    }
++    std::unique_ptr<NDKMotion> ndk_motion =
++        std::make_unique<NDKMotion>(update_period, this, poll_thread);
+     {
+         std::lock_guard lock{device_mutex};
+         ndk_motion_device = ndk_motion.get();

@@ -1,0 +1,2992 @@
+--- a/src/video_core/rasterizer_cache/framebuffer_base.h
++++ b/src/video_core/rasterizer_cache/framebuffer_base.h
+@@ -4,8 +4,11 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <cmath>
+ #include "common/hash.h"
+ #include "common/math_util.h"
++#include "video_core/gammaos_scale_props.h"
+ #include "video_core/pica/regs_rasterizer.h"
+ #include "video_core/rasterizer_cache/slot_id.h"
+ #include "video_core/rasterizer_cache/surface_params.h"
+@@ -14,11 +17,13 @@
+ 
+ class SurfaceBase;
+ 
++/// GammaOS: in framebuffer pixels. A float, so the viewport of a quarter step scale keeps its
++/// quarter pixels (they are exact in a float).
+ struct ViewportInfo {
+-    s32 x;
+-    s32 y;
+-    s32 width;
+-    s32 height;
++    f32 x;
++    f32 y;
++    f32 width;
++    f32 height;
+ };
+ 
+ struct FramebufferParams {
+@@ -64,71 +69,218 @@
+ template <class T>
+ class FramebufferHelper {
+ public:
++    /// fb_rect: where the framebuffer lies in its surfaces, in 3DS pixels. GammaOS: every
++    /// rectangle is worked out in 3DS pixels and then mapped onto the surfaces' pixel grid edge by
++    /// edge (ResScale::Edge), so nothing is divided back and any quarter step scale works.
+     explicit FramebufferHelper(RasterizerCache<T>* res_cache_, typename T::Framebuffer* fb_,
+                                bool flip_rect, const Pica::RasterizerRegs& regs,
+-                               Common::Rectangle<u32> surfaces_rect)
++                               Common::Rectangle<u32> fb_rect)
+         : res_cache{res_cache_}, fb{fb_} {
+-        const u32 res_scale = fb->Scale();
+-        const u32 height = surfaces_rect.GetHeight() / res_scale;
++        const ResScale scale = fb->Scale();
++        const s32 ox = static_cast<s32>(fb_rect.left);
++        const s32 oy = static_cast<s32>(fb_rect.bottom);
++        const s32 width = static_cast<s32>(fb_rect.GetWidth());
++        const s32 height = static_cast<s32>(fb_rect.GetHeight());
+ 
+         // Determine the draw rectangle (render area + scissor)
+         Common::Rectangle viewport_rect = regs.GetViewportRect();
++        // (kept for CutToVertexBox, which places vertices the way the viewport does)
++        place = {viewport_rect, flip_rect, ox, oy, height};
+         if (flip_rect) {
+             viewport_rect = viewport_rect.VerticalMirror(height);
+         }
+ 
+-        draw_rect.left =
+-            std::clamp<s32>(static_cast<s32>(surfaces_rect.left) + viewport_rect.left * res_scale,
+-                            surfaces_rect.left, surfaces_rect.right);
+-        draw_rect.top =
+-            std::clamp<s32>(static_cast<s32>(surfaces_rect.bottom) + viewport_rect.top * res_scale,
+-                            surfaces_rect.bottom, surfaces_rect.top);
+-        draw_rect.right =
+-            std::clamp<s32>(static_cast<s32>(surfaces_rect.left) + viewport_rect.right * res_scale,
+-                            surfaces_rect.left, surfaces_rect.right);
+-        draw_rect.bottom = std::clamp<s32>(static_cast<s32>(surfaces_rect.bottom) +
+-                                               viewport_rect.bottom * res_scale,
+-                                           surfaces_rect.bottom, surfaces_rect.top);
++        // GammaOS: the render area is the viewport clamped to the framebuffer. In 3DS pixels it
++        // is what the draw writes (the destructor invalidates it). In surface pixels near edges
++        // round down and far edges up, so a draw smaller than one scaled pixel still gets one.
++        // An empty area stays empty, so the zero-area skip in the rasterizer (vk_rasterizer.cpp,
++        // GetArea() == 0) still drops a degenerate viewport. A far edge below its near edge (a
++        // negative viewport size) maps like the near edges, as before the quarter step scale
++        // type, so such a draw is neither dropped nor moved at whole scales.
++        draw_unscaled = {
++            static_cast<u32>(std::clamp(ox + viewport_rect.left, ox, ox + width)),
++            static_cast<u32>(std::clamp(oy + viewport_rect.top, oy, oy + height)),
++            static_cast<u32>(std::clamp(ox + viewport_rect.right, ox, ox + width)),
++            static_cast<u32>(std::clamp(oy + viewport_rect.bottom, oy, oy + height)),
++        };
++        const auto far_edge = [&](u32 near3, u32 far3) {
++            return far3 > near3 ? scale.EdgeCeil(far3) : scale.Edge(far3);
++        };
++        draw_rect = {scale.Edge(draw_unscaled.left),
++                     far_edge(draw_unscaled.bottom, draw_unscaled.top),
++                     far_edge(draw_unscaled.left, draw_unscaled.right),
++                     scale.Edge(draw_unscaled.bottom)};
+ 
+         // Update viewport
+-        viewport.x = static_cast<s32>(surfaces_rect.left) + viewport_rect.left * res_scale;
+-        viewport.y = static_cast<s32>(surfaces_rect.bottom) + viewport_rect.bottom * res_scale;
+-        viewport.width = static_cast<s32>(viewport_rect.GetWidth() * res_scale);
+-        viewport.height = static_cast<s32>(viewport_rect.GetHeight() * res_scale);
++        const f32 s = scale.ToFloat();
++        viewport.x = static_cast<f32>(ox + viewport_rect.left) * s;
++        viewport.y = static_cast<f32>(oy + viewport_rect.bottom) * s;
++        viewport.width = static_cast<f32>(viewport_rect.GetWidth()) * s;
++        viewport.height = static_cast<f32>(viewport_rect.GetHeight()) * s;
+ 
+         // Scissor checks are window-, not viewport-relative, which means that if the cached texture
+-        // sub-rect changes, the scissor bounds also need to be updated.
+-        scissor_rect.left = static_cast<s32>(surfaces_rect.left + regs.scissor_test.x1 * res_scale);
+-        scissor_rect.bottom =
+-            static_cast<s32>(surfaces_rect.bottom + regs.scissor_test.y1 * res_scale);
+-
+-        // x2, y2 have +1 added to cover the entire pixel area, otherwise you might get cracks when
+-        // scaling or doing multisampling.
+-        scissor_rect.right =
+-            static_cast<s32>(surfaces_rect.left + (regs.scissor_test.x2 + 1) * res_scale);
+-        scissor_rect.top =
+-            static_cast<s32>(surfaces_rect.bottom + (regs.scissor_test.y2 + 1) * res_scale);
++        // sub-rect changes, the scissor bounds also need to be updated. x2, y2 have +1 added to
++        // cover the entire pixel area, otherwise you might get cracks when scaling or doing
++        // multisampling.
++        // GammaOS: each edge maps to the first surface pixel whose centre lies at or past it
++        // (ResScale::EdgeCentre). The fragment shader keeps a pixel when its centre lies inside
++        // the rectangle, and the hardware scissor (gammaos_hw_scissor) takes the same rectangle,
++        // so a scaled pixel is kept exactly when the 3DS pixel under its centre is. That differs
++        // from rounding down only at odd quarter steps (0.25x, 0.75x, 1.25x...): at 0.75x a
++        // scissor starting at 3DS x 1 would keep surface pixel 0, whose centre lies at 3DS x 0.67.
++        // Whole and half steps give the same edges as before.
++        const s32 x1 = static_cast<s32>(regs.scissor_test.x1.Value());
++        const s32 y1 = static_cast<s32>(regs.scissor_test.y1.Value());
++        const s32 x2 = static_cast<s32>(regs.scissor_test.x2.Value()) + 1;
++        const s32 y2 = static_cast<s32>(regs.scissor_test.y2.Value()) + 1;
++        if (GammaScaleProps::Fixes()) {
++            // GammaOS: a flipped framebuffer mirrors the scissor in framebuffer-local 3DS pixels,
++            // as it does the viewport. The old arithmetic (below) mirrors the scaled scissor,
++            // which already holds the framebuffer's offset in its surface, around the unscaled
++            // height: above 1x or at an offset a flipped framebuffer keeps the wrong rows. Equal
++            // to it for a framebuffer that is not flipped.
++            Common::Rectangle<s32> scissor{x1, y2, x2, y1};
++            if (flip_rect) {
++                scissor = scissor.VerticalMirror(height);
++            }
++            scissor_rect = {scale.EdgeCentre(ox + scissor.left), scale.EdgeCentre(oy + scissor.top),
++                            scale.EdgeCentre(ox + scissor.right),
++                            scale.EdgeCentre(oy + scissor.bottom)};
++        } else {
++            // scale_fixes=0: the old arithmetic, for an A/B test.
++            scissor_rect = {scale.EdgeCentre(ox + x1), scale.EdgeCentre(oy + y2),
++                            scale.EdgeCentre(ox + x2), scale.EdgeCentre(oy + y1)};
++            if (flip_rect) {
++                scissor_rect = scissor_rect.VerticalMirror(height);
++            }
++        }
+ 
+-        if (flip_rect) {
+-            scissor_rect = scissor_rect.VerticalMirror(height);
++        // GammaOS: with the scissor in include mode nothing outside it is written, so the
++        // render area is the viewport cut to the scissor, in 3DS pixels (what the draw marks
++        // as written) and in surface pixels (the area its render pass has to cover). A scaled
++        // pixel outside scissor_rect is one the scissor test drops (both use pixel centres),
++        // so the picture is the same. Xenoblade Chronicles 3D draws a quad over both halves of
++        // its scene buffer with the scissor on one of them: taken by its viewport it made the
++        // scene's render pass twice as tall, twice the tiles loaded and stored at every frame.
++        // A cut that would leave nothing keeps the viewport (the draw goes on as before).
++        if (GammaScaleProps::Fixes() && GammaScaleProps::ScissorArea() &&
++            regs.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include) {
++            Common::Rectangle<s32> cut{x1, y2, x2, y1};
++            if (flip_rect) {
++                cut = cut.VerticalMirror(height);
++            }
++            const s32 c_left = ox + cut.left, c_right = ox + cut.right;
++            const s32 c_bottom = oy + cut.bottom, c_top = oy + cut.top;
++            const s32 u_left = static_cast<s32>(draw_unscaled.left);
++            const s32 u_right = static_cast<s32>(draw_unscaled.right);
++            const s32 u_bottom = static_cast<s32>(draw_unscaled.bottom);
++            const s32 u_top = static_cast<s32>(draw_unscaled.top);
++            const s32 n_left = std::max(u_left, c_left), n_right = std::min(u_right, c_right);
++            const s32 n_bottom = std::max(u_bottom, c_bottom), n_top = std::min(u_top, c_top);
++            const s32 d_left = static_cast<s32>(draw_rect.left);
++            const s32 d_right = static_cast<s32>(draw_rect.right);
++            const s32 d_bottom = static_cast<s32>(draw_rect.bottom);
++            const s32 d_top = static_cast<s32>(draw_rect.top);
++            const s32 m_left = std::max(d_left, scissor_rect.left);
++            const s32 m_right = std::min(d_right, scissor_rect.right);
++            const s32 m_bottom = std::max(d_bottom, scissor_rect.bottom);
++            const s32 m_top = std::min(d_top, scissor_rect.top);
++            // (only a viewport and a scissor both the right way up; a narrower result only)
++            if (u_right > u_left && u_top > u_bottom && n_right > n_left && n_top > n_bottom &&
++                m_right > m_left && m_top > m_bottom && m_left >= 0 && m_bottom >= 0 &&
++                (n_right - n_left < u_right - u_left || n_top - n_bottom < u_top - u_bottom ||
++                 m_right - m_left < d_right - d_left || m_top - m_bottom < d_top - d_bottom)) {
++                draw_unscaled = {static_cast<u32>(n_left), static_cast<u32>(n_top),
++                                 static_cast<u32>(n_right), static_cast<u32>(n_bottom)};
++                draw_rect = {static_cast<u32>(m_left), static_cast<u32>(m_top),
++                             static_cast<u32>(m_right), static_cast<u32>(m_bottom)};
++            }
+         }
+     }
+ 
+     ~FramebufferHelper() {
+-        const Common::Rectangle draw_rect_unscaled{draw_rect / fb->Scale()};
+         const auto invalidate = [&](SurfaceId surface_id, u32 level) {
+             const auto& surface = res_cache->GetSurface(surface_id);
+-            const SurfaceInterval interval = surface.GetSubRectInterval(draw_rect_unscaled, level);
++            const SurfaceInterval interval = surface.GetSubRectInterval(draw_unscaled, level);
+             const PAddr addr = boost::icl::first(interval);
+             const u32 size = boost::icl::length(interval);
+             res_cache->InvalidateRegion(addr, size, surface_id);
+         };
+-        if (fb->color_id) {
++        // GammaOS: only what the draw could write is marked changed (NoteWrites). A draw that
++        // tests depth without writing it left the depth buffer as it was; marking it changed
++        // made a game that samples its depth buffer as a texture in two draws in a row
++        // (an outline effect: Pokemon Omega Ruby) convert the buffer again for the second
++        // draw and end the render pass in between.
++        if (fb->color_id && writes_color) {
+             invalidate(fb->color_id, fb->color_level);
+         }
+-        if (fb->depth_id) {
++        if (fb->depth_id && writes_depth) {
+             invalidate(fb->depth_id, fb->depth_level);
+         }
++        // GammaOS per-screen resolution: the draw is over, so a texture lookup from here on
++        // records no texture edge into this target.
++        res_cache->ClearCurrentTarget();
++    }
++
++    /// GammaOS: cuts the render area to the box around the draw's vertices, given in the
++    /// viewport's own coordinates (-1 to 1 both ways, y up). Nothing is drawn outside the
++    /// triangles and every triangle lies inside the box of its corners; a 3DS pixel more on
++    /// every side covers where the host's own shading of the vertices may differ by a fraction
++    /// of a pixel. The area only ever shrinks, and a box that leaves nothing changes nothing.
++    void CutToVertexBox(float left, float right, float bottom, float top) {
++        const auto& vp = place.viewport;
++        const s32 vw = vp.right - vp.left;
++        const s32 vh = vp.top - vp.bottom;
++        if (vw <= 0 || vh <= 0 || !(right >= left) || !(top >= bottom)) {
++            return;
++        }
++        const auto along = [](float at, s32 start, s32 length) {
++            return static_cast<float>(start) + (at + 1.0f) * 0.5f * static_cast<float>(length);
++        };
++        s32 x0 = static_cast<s32>(std::floor(along(left, vp.left, vw))) - 1;
++        s32 x1 = static_cast<s32>(std::ceil(along(right, vp.left, vw))) + 1;
++        s32 y0 = static_cast<s32>(std::floor(along(bottom, vp.bottom, vh))) - 1;
++        s32 y1 = static_cast<s32>(std::ceil(along(top, vp.bottom, vh))) + 1;
++        if (place.flip) {
++            const s32 low = place.height - y1;
++            y1 = place.height - y0;
++            y0 = low;
++        }
++        x0 += place.ox;
++        x1 += place.ox;
++        y0 += place.oy;
++        y1 += place.oy;
++        const s32 u_left = static_cast<s32>(draw_unscaled.left);
++        const s32 u_right = static_cast<s32>(draw_unscaled.right);
++        const s32 u_bottom = static_cast<s32>(draw_unscaled.bottom);
++        const s32 u_top = static_cast<s32>(draw_unscaled.top);
++        if (!(u_right > u_left && u_top > u_bottom)) {
++            return;
++        }
++        const s32 n_left = std::max(u_left, x0), n_right = std::min(u_right, x1);
++        const s32 n_bottom = std::max(u_bottom, y0), n_top = std::min(u_top, y1);
++        if (!(n_right > n_left && n_top > n_bottom) ||
++            (n_right - n_left == u_right - u_left && n_top - n_bottom == u_top - u_bottom)) {
++            return;
++        }
++        const ResScale scale = fb->Scale();
++        const u32 s_left = std::max(draw_rect.left, scale.Edge(static_cast<u32>(n_left)));
++        const u32 s_right = std::min(draw_rect.right, scale.EdgeCeil(static_cast<u32>(n_right)));
++        const u32 s_bottom = std::max(draw_rect.bottom, scale.Edge(static_cast<u32>(n_bottom)));
++        const u32 s_top = std::min(draw_rect.top, scale.EdgeCeil(static_cast<u32>(n_top)));
++        if (!(s_right > s_left && s_top > s_bottom)) {
++            return;
++        }
++        draw_unscaled = {static_cast<u32>(n_left), static_cast<u32>(n_top),
++                         static_cast<u32>(n_right), static_cast<u32>(n_bottom)};
++        draw_rect = {s_left, s_top, s_right, s_bottom};
++    }
++
++    /// GammaOS: which attachments the draw can write (its colour mask, its depth and stencil
++    /// writes). Both until told otherwise.
++    void NoteWrites(bool color, bool depth) noexcept {
++        writes_color = color;
++        writes_depth = depth;
+     }
+ 
+     typename T::Framebuffer* Framebuffer() const noexcept {
+@@ -139,6 +291,11 @@
+         return draw_rect;
+     }
+ 
++    /// GammaOS: the render area in 3DS pixels (DrawRect before the scale).
++    Common::Rectangle<u32> DrawRectUnscaled() const noexcept {
++        return draw_unscaled;
++    }
++
+     Common::Rectangle<s32> Scissor() const noexcept {
+         return scissor_rect;
+     }
+@@ -149,10 +306,18 @@
+ 
+ private:
+     RasterizerCache<T>* res_cache;
++    bool writes_color{true};
++    bool writes_depth{true};
+     typename T::Framebuffer* fb;
+     Common::Rectangle<s32> scissor_rect;
+     Common::Rectangle<u32> draw_rect;
++    Common::Rectangle<u32> draw_unscaled;
+     ViewportInfo viewport;
++    struct Placement {
++        Common::Rectangle<s32> viewport; // in the framebuffer, before a flip
++        bool flip;
++        s32 ox, oy, height;
++    } place{};
+ };
+ 
+ } // namespace VideoCore
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -5,14 +5,20 @@
+ #pragma once
+ 
+ #include <type_traits>
++#include <set>
++#include <sys/system_properties.h>
++#include <fmt/ranges.h>
+ #include <boost/container/small_vector.hpp>
+ #include <boost/range/iterator_range.hpp>
+ #include "common/alignment.h"
++#include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "common/microprofile.h"
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+ #include "core/memory.h"
++#include "video_core/gammaos_scale_props.h"
++#include "video_core/renderer_vulkan/vk_gammaos_stats.h"
+ #include "video_core/custom_textures/custom_tex_manager.h"
+ #include "video_core/pica/regs_external.h"
+ #include "video_core/pica/regs_internal.h"
+@@ -37,12 +43,41 @@
+                                     CustomTexManager& custom_tex_manager_, Runtime& runtime_,
+                                     Pica::RegsInternal& regs_, RendererBase& renderer_)
+     : memory{memory_}, custom_tex_manager{custom_tex_manager_}, runtime{runtime_}, regs{regs_},
+-      renderer{renderer_}, resolution_scale_factor{renderer.GetResolutionScaleFactor()},
+-      sample_count{renderer.GetSampleCount()}, filter{Settings::values.texture_filter.GetValue()},
++      renderer{renderer_}, sample_count{renderer.GetSampleCount()},
++      filter{Settings::values.texture_filter.GetValue()},
+       dump_textures{Settings::values.dump_textures.GetValue()},
+       use_custom_textures{Settings::values.custom_textures.GetValue()} {
+     using TextureConfig = Pica::TexturingRegs::TextureConfig;
+ 
++    // GammaOS: the scales this cache starts at; the first tick changes nothing unless the
++    // setting moved in between.
++    const FramePolicy initial = SampleFramePolicy();
++    resolution_scale = initial.n;
++    frame_scales = initial.scales;
++
++    // GammaOS per-screen resolution: the attribution's switches and what the GPU can resample.
++    // With per_screen_scale=0 the screens always share one scale, so it never becomes active and
++    // none of its properties are read.
++    if (GammaScaleProps::PerScreen()) {
++        attr.SetOptions(ScreenAttribution::Options{
++            .prior = GammaScaleProps::AttrPrior(),
++            .tex_edges = GammaScaleProps::AttrTex(),
++            .log = GammaScaleProps::AttrLog(),
++            .can_scale_depth = runtime.CanScaleDepthStencil(),
++            .depth_path = runtime.DepthScalePath(),
++        });
++        attr.SetSurfaceProbe([this](AttrIv span, ResScale scale) {
++            bool found = false;
++            ForEachSurfaceInRegion(span.lo, span.hi - span.lo, [&](SurfaceId, Surface& surface) {
++                found = True(surface.flags & SurfaceFlagBits::RenderTarget) &&
++                        surface.type != SurfaceType::Fill && surface.res_scale != scale;
++                return found;
++            });
++            return found;
++        });
++    }
++    attr.Configure(frame_scales);
++
+     // Create null handles for all cached resources
+     void(slot_surfaces.insert(runtime, SurfaceParams{
+                                            .width = 1,
+@@ -97,57 +132,240 @@
+ 
+ template <class T>
+ RasterizerCache<T>::~RasterizerCache() {
+-    ClearAll(false);
++    DropPageState();
+ }
+ 
+ template <class T>
+-void RasterizerCache<T>::TickFrame() {
++FramePolicy RasterizerCache<T>::SampleFramePolicy() {
++    const ResScale n = renderer.GetResolutionScale();
++    return FramePolicy{
++        .n = n,
++        // GammaOS: from the same n (RendererBase::GetScreenScales would read the live value a
++        // second time, which the frontend may change in between).
++        .scales = ScreenScalesFor(n),
++        .filter = Settings::values.texture_filter.GetValue(),
++        .custom = Settings::values.custom_textures.GetValue(),
++    };
++}
++
++template <class T>
++void RasterizerCache<T>::TickFrame(const FramePolicy& policy) {
+     custom_tex_manager.TickFrame();
+     RunGarbageCollector();
++    EnforceTextureBudget();
++    // GammaOS: images and framebuffers that rescales and storage upgrades replaced are freed once
++    // the GPU is done with them. Retire itself only looks at the next retirement, which may never
++    // come: a step of Dynamic Resolution would keep a whole set of scaled images allocated.
++    runtime.CollectRetired();
++
++    // GammaOS: the stereo twins drew both eyes into the canonical buffers. A full flush writes
++    // only those, so the other eye's memory would keep a stale image: copy it over first, while
++    // the canonical surfaces still exist. Mirroring starts again at the next pair of fresh fills.
++    // scale_fixes=0 flushes without the copy, as before.
++    const auto materialize_before_flush = [this] {
++        if (mirror.active && GammaScaleProps::Fixes()) {
++            MaterializeMirror();
++        }
++    };
+ 
+-    const auto new_filter = Settings::values.texture_filter.GetValue();
+-    if (filter != new_filter) [[unlikely]] {
+-        filter = new_filter;
++    // GammaOS per-screen resolution: every full unregister below hands the attribution the
++    // scales anew (its records stay; no surface is left to wait for).
++    bool unregistered = false;
++    if (filter != policy.filter) [[unlikely]] {
++        materialize_before_flush();
++        filter = policy.filter;
+         UnregisterAll();
++        unregistered = true;
+     }
+ 
+-    const u32 scale_factor = renderer.GetResolutionScaleFactor();
+-    const u32 samples = renderer.GetSampleCount();
+-    const bool resolution_scale_changed = resolution_scale_factor != scale_factor;
++    const u8 samples = renderer.GetSampleCount();
++    const bool resolution_scale_changed =
++        resolution_scale != policy.n || frame_scales != policy.scales;
+     const bool sample_count_changed = sample_count != samples;
+-    const bool use_custom_texture_changed =
+-        Settings::values.custom_textures.GetValue() != use_custom_textures;
++    const bool use_custom_texture_changed = policy.custom != use_custom_textures;
+ 
+     if (resolution_scale_changed || use_custom_texture_changed || sample_count_changed) {
+-        resolution_scale_factor = scale_factor;
+-        sample_count = renderer.GetSampleCount();
+-        use_custom_textures = Settings::values.custom_textures.GetValue();
++        materialize_before_flush();
++        if (resolution_scale != policy.n) {
++            // GammaOS: live is the frontend's live value (Dynamic Resolution), 0 when the
++            // setting applies.
++            LOG_INFO(Render,
++                     "internal resolution {}x to {}x (setting {}, live {}, fast forward {})",
++                     resolution_scale.ToFloat(), policy.n.ToFloat(),
++                     Settings::values.resolution_factor.GetValue(),
++                     LiveResolutionQuarters() / 4.0f,
++                     Settings::values.gammaos_fast_forward ? 1 : 0);
++        }
++        // GammaOS: the pair the two screens render at. With per_screen_scale=0 it is always
++        // {n, n}, which the line above already says.
++        if (frame_scales != policy.scales && GammaScaleProps::PerScreen()) {
++            LOG_INFO(Render, "screens: top {}x bottom {}x", policy.scales.top.ToFloat(),
++                     policy.scales.bottom.ToFloat());
++        }
++        if (resolution_scale_changed) {
++            scale_log_lines.fill(0);
++        }
++        resolution_scale = policy.n;
++        frame_scales = policy.scales;
++        sample_count = samples;
++        use_custom_textures = policy.custom;
+         if (use_custom_textures) {
+             custom_tex_manager.FindCustomTextures();
+         }
+         UnregisterAll();
++        unregistered = true;
++    }
++    if (unregistered) {
++        attr.Configure(frame_scales);
++    } else if (attr.Active()) {
++        // GammaOS: OpenGL ES learns whether it can resample depth at its first scaled depth blit.
++        attr.SetCanScaleDepth(runtime.CanScaleDepthStencil());
++        ApplyScaleChanges(attr.EndFrame());
++    }
++    // GammaOS: what azn_get_resolution_scale reports (the frontend reads it from its own thread).
++    PublishResolutionScale(resolution_scale);
++}
++
++template <class T>
++bool RasterizerCache<T>::TickFrameNeedsIdleWorker(const FramePolicy& policy) const {
++    return filter != policy.filter || resolution_scale != policy.n ||
++           sample_count != renderer.GetSampleCount() || frame_scales != policy.scales || use_custom_textures != policy.custom ||
++           use_custom_textures;
++}
++
++template <class T>
++ResScale RasterizerCache<T>::TargetScale() const noexcept {
++    return frame_scales.Max();
++}
++
++template <class T>
++ResScale RasterizerCache<T>::TextureScale() const noexcept {
++    return filter != Settings::TextureFilter::NoFilter ? std::max(frame_scales.Max(), ResScale{})
++                                                       : ResScale{};
++}
++
++template <class T>
++bool RasterizerCache<T>::ScaleLogLine(ScaleLogKind kind) {
++    if (!GammaScaleProps::ScaleLog()) {
++        return false;
+     }
++    u32& lines = scale_log_lines[static_cast<std::size_t>(kind)];
++    if (lines >= 300) {
++        return false;
++    }
++    ++lines;
++    return true;
+ }
+ 
+ template <class T>
+ void RasterizerCache<T>::RunGarbageCollector() {
++    // GammaOS: games re-create their render targets every frame (a memory fill
++    // invalidates the color and depth buffers, the next draw makes them again).
++    // CreateSurface recycles a sentenced surface only once the GPU is done with it,
++    // and upstream deleted such surfaces at the first collection after that. Whether
++    // a recycle could ever hit then depended on the phase between the emulated frame
++    // and GPU completion: after some scene changes every recycle missed and each frame
++    // allocated fresh device memory for the top screen buffers (~20 ms of CPU per
++    // frame in kernel page clearing), until a save state cleared the cache. Idle
++    // surfaces now stay recyclable for a few collector frames before deletion.
++    constexpr u64 RecycleWindowFrames = 8;
+     const u64 resource_free_tick = runtime.GetResourceFreeTick();
++    ++gc_frame;
+     for (auto it = sentenced.begin(); it != sentenced.end();) {
+-        const auto [surface_id, resource_last_used_tick] = *it;
+         // Tick-values less than or equal to the current resource-tick are possibly still in-use.
+-        // Tick-values larger than the current resource-tick are not being utilized anymore and can
+-        // be safely deleted.
+-        if (resource_free_tick <= resource_last_used_tick) {
+-            // Resource is still in-use, skip deletion
++        if (resource_free_tick <= it->second) {
++            it++;
++            continue;
++        }
++        if (it->idle_since == 0) {
++            it->idle_since = gc_frame;
++        }
++        if (gc_frame - it->idle_since < RecycleWindowFrames) {
+             it++;
+             continue;
+         }
++        const SurfaceId surface_id = it->first;
+         RemoveFramebuffers(surface_id);
+         slot_surfaces.erase(surface_id);
+         it = sentenced.erase(it);
+     }
+ }
+ 
++// GammaOS: the cache keeps every texture a game ever sampled until the game overwrites its
++// memory, each at the scaled resolution, in memory the Mali driver pins (it can be neither
++// swapped nor reclaimed). On a 1 GiB device that grew through play until the kernel locked up
++// (Super Mario 3D Land on the RG DS Plus, about a minute in). Over the budget the least recently
++// sampled textures are retired: a texture surface holds nothing that is not also in emulated
++// memory or in a render target the cache keeps, so a later lookup builds it again. Only textures
++// idle for a second or more are taken, so a scene's working set does not thrash.
++// persist.gammaos.azahar_nano.tex_budget_mb: 0 off, N MiB; unset: 96 under 1.5 GiB of RAM,
++// 256 under 2.5 GiB, off above.
++template <class T>
++void RasterizerCache<T>::EnforceTextureBudget() {
++    static const u64 budget = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.tex_budget_mb", v);
++        if (v[0] != 0) {
++            return static_cast<u64>(std::strtoull(v, nullptr, 10)) << 20;
++        }
++        const u64 ram = Common::GammaOS::PhysicalRamMiB();
++        if (ram == 0 || ram >= 2560) {
++            return u64{0};
++        }
++        return (ram < 1536 ? u64{96} : u64{256}) << 20;
++    }();
++    constexpr u64 CheckEveryFrames = 30;
++    constexpr u64 MinIdleFrames = 60;
++    if (budget == 0 || gc_frame % CheckEveryFrames != 0) {
++        return;
++    }
++    struct Candidate {
++        SurfaceId id;
++        u64 last_use;
++        u64 bytes;
++    };
++    std::vector<Candidate> textures;
++    std::set<SurfaceId> seen;
++    u64 total = 0;
++    for (const auto& [page, surfaces] : page_table) {
++        for (const SurfaceId id : surfaces) {
++            if (!seen.insert(id).second) {
++                continue;
++            }
++            const Surface& surface = slot_surfaces[id];
++            if (surface.type != SurfaceType::Texture) {
++                continue;
++            }
++            u64 bytes = static_cast<u64>(surface.GetScaledWidth()) * surface.GetScaledHeight() *
++                        surface.GetFormatBpp() / 8;
++            if (surface.levels > 1) {
++                bytes = bytes * 4 / 3;
++            }
++            total += bytes;
++            textures.push_back({id, surface.last_use_frame, bytes});
++        }
++    }
++    if (total <= budget) {
++        return;
++    }
++    std::sort(textures.begin(), textures.end(),
++              [](const Candidate& a, const Candidate& b) { return a.last_use < b.last_use; });
++    u64 freed = 0;
++    u32 count = 0;
++    for (const Candidate& c : textures) {
++        if (total - freed <= budget || gc_frame - c.last_use < MinIdleFrames) {
++            break;
++        }
++        UnregisterSurface(c.id);
++        freed += c.bytes;
++        ++count;
++    }
++    if (count != 0) {
++        LOG_INFO(Render, "texture budget: retired {} textures ({} KiB), {} KiB of {} KiB left",
++                 count, freed >> 10, (total - freed) >> 10, budget >> 10);
++    }
++}
++
+ template <class T>
+ void RasterizerCache<T>::RemoveFramebuffers(SurfaceId surface_id) {
+     for (auto it = framebuffers.begin(); it != framebuffers.end();) {
+@@ -184,41 +402,64 @@
+     }
+ }
+ 
++// GammaOS debug: counts texture copies the GPU path rejects, by reason, and logs them every
++// 256 rejections with the last config (svc_stats=1 only reads the counters; always cheap).
++inline bool GammaTexCopyFail(int reason, const Pica::DisplayTransferConfig& config) {
++    static std::array<u32, 16> counts{};
++    static u32 total = 0;
++    counts[reason & 15]++;
++    if ((++total & 255) == 0) {
++        LOG_INFO(HW_GPU,
++                 "texcopy fallback: total {} by reason {} | last reason {} in {:08X} out {:08X} size {} "
++                 "in w {} gap {} out w {} gap {}",
++                 total, fmt::join(counts, ","), reason, config.GetPhysicalInputAddress(),
++                 config.GetPhysicalOutputAddress(), u32{config.texture_copy.size},
++                 config.texture_copy.input_width.Value(), config.texture_copy.input_gap.Value(),
++                 config.texture_copy.output_width.Value(), config.texture_copy.output_gap.Value());
++    }
++    return false;
++}
++
+ template <class T>
+ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
+     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
+                            "RasterizerCache::AccelerateTextureCopy ({})", config.DebugName()};
++    MirrorAccess(config.GetPhysicalInputAddress(),
++                 config.input_width.Value() * std::max(config.input_height.Value(), 1u) * 4, false);
++    MirrorAccess(config.GetPhysicalOutputAddress(),
++                 config.output_width.Value() * std::max(config.output_height.Value(), 1u) * 4,
++                 true);
+ 
+     // Texture copy size is aligned to 16 byte units
+     const u32 copy_size = Common::AlignDown(config.texture_copy.size, 16);
+     if (copy_size == 0) {
+-        return false;
++        return GammaTexCopyFail(1, config);
+     }
+ 
+     u32 input_gap = config.texture_copy.input_gap * 16;
+     u32 input_width = config.texture_copy.input_width * 16;
+     if (input_width == 0 && input_gap != 0) {
+-        return false;
++        return GammaTexCopyFail(2, config);
+     }
+     if (input_gap == 0 || input_width >= copy_size) {
+         input_width = copy_size;
+         input_gap = 0;
+     }
+     if (copy_size % input_width != 0) {
+-        return false;
++        return GammaTexCopyFail(3, config);
+     }
+ 
+     u32 output_gap = config.texture_copy.output_gap * 16;
+     u32 output_width = config.texture_copy.output_width * 16;
+     if (output_width == 0 && output_gap != 0) {
+-        return false;
++        return GammaTexCopyFail(4, config);
+     }
+     if (output_gap == 0 || output_width >= copy_size) {
+         output_width = copy_size;
+         output_gap = 0;
+     }
+     if (copy_size % output_width != 0) {
+-        return false;
++        return GammaTexCopyFail(5, config);
+     }
+ 
+     SurfaceParams src_params;
+@@ -229,62 +470,201 @@
+     src_params.size = ((src_params.height - 1) * src_params.stride) + src_params.width;
+     src_params.end = src_params.addr + src_params.size;
+ 
+-    const auto [src_surface_id, src_rect] = GetTexCopySurface(src_params);
++    const auto [src_surface_id, src_rect, src_unscaled] = GetTexCopySurface(src_params);
++    if (!src_surface_id && input_gap == 0 && output_gap == 0 &&
++        AccelerateTiledByteCopy(src_params.addr, config.GetPhysicalOutputAddress(), copy_size)) {
++        return true;
++    }
+     if (!src_surface_id) {
+-        return false;
++        return GammaTexCopyFail(6, config);
+     }
+ 
+     const SurfaceParams src_info = slot_surfaces[src_surface_id];
+     if (output_gap != 0 &&
+-        (output_width != src_info.BytesInPixels(src_rect.GetWidth() / src_info.res_scale) *
++        (output_width != src_info.BytesInPixels(src_unscaled.GetWidth()) *
+                              (src_info.is_tiled ? 8 : 1) ||
+          output_gap % src_info.BytesInPixels(src_info.is_tiled ? 64 : 1) != 0)) {
+-        return false;
++        return GammaTexCopyFail(7, config);
+     }
+ 
+     SurfaceParams dst_params = src_info;
+     dst_params.addr = config.GetPhysicalOutputAddress();
+-    dst_params.width = src_rect.GetWidth() / src_info.res_scale;
++    dst_params.width = src_unscaled.GetWidth();
+     dst_params.stride =
+         dst_params.width + src_info.PixelsInBytes(src_info.is_tiled ? output_gap / 8 : output_gap);
+-    dst_params.height = src_rect.GetHeight() / src_info.res_scale;
+-    dst_params.res_scale = src_info.res_scale;
++    dst_params.height = src_unscaled.GetHeight();
+     dst_params.UpdateParams();
+ 
+     // Since we are going to invalidate the gap if there is one, we will have to load it first
+     const bool load_gap = output_gap != 0;
+-    const auto [dst_surface_id, dst_rect] =
+-        GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, load_gap);
++    const SurfaceId dst_surface_id = CopyDestination(dst_params, src_info.res_scale, load_gap);
+     if (!dst_surface_id) {
+-        return false;
++        return GammaTexCopyFail(8, config);
+     }
+ 
+     Surface& src_surface = slot_surfaces[src_surface_id];
+     Surface& dst_surface = slot_surfaces[dst_surface_id];
++    const auto dst_rect = dst_surface.GetScaledSubRect(dst_params);
+ 
+     if (dst_surface.type == SurfaceType::Texture ||
+         !CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format)) {
++        return GammaTexCopyFail(9, config);
++    }
++
++    const bool same_size = src_surface.res_scale == dst_surface.res_scale &&
++                           src_rect.GetWidth() == dst_rect.GetWidth() &&
++                           src_rect.GetHeight() == dst_rect.GetHeight();
++    if (!same_size) {
++        if (!ResampleCopy(src_surface, dst_surface)) {
++            LOG_ERROR(HW_GPU,
++                      "Surface source and destination width mismatch, skipping... src_width={}, "
++                      "dst_width={}",
++                      src_rect.GetWidth(), dst_rect.GetHeight());
++            return GammaTexCopyFail(10, config);
++        }
++        // GammaOS: a render target at another scale, or a fractional or sub-native scale on
++        // either side (ResampleCopy). The regions are the same 3DS pixels, so resample them
++        // instead of falling back to the CPU, which waits for the GPU.
++        NoteLockedBlit(src_surface, dst_surface);
++        runtime.BlitTextures(src_surface, dst_surface,
++                             TextureBlit{
++                                 .src_level = src_surface.LevelOf(src_params.addr),
++                                 .dst_level = dst_surface.LevelOf(dst_params.addr),
++                                 .src_rect = src_rect,
++                                 .dst_rect = dst_rect,
++                             });
++    } else {
++        const TextureCopy texture_copy = {
++            .src_level = src_surface.LevelOf(src_params.addr),
++            .dst_level = dst_surface.LevelOf(dst_params.addr),
++            .src_offset = {src_rect.left, src_rect.bottom},
++            .dst_offset = {dst_rect.left, dst_rect.bottom},
++            .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
++        };
++        runtime.CopyTextures(src_surface, dst_surface, texture_copy);
++    }
++
++    // GammaOS per-screen resolution: hook 5, the destination was written from the source.
++    if (attr.Active()) {
++        attr.Copy({dst_params.addr, dst_params.end}, {src_params.addr, src_params.end});
++    }
++    InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
++    return true;
++}
++
++// A gapless texture copy is a plain byte copy. When its source is the memory of a tiled surface
++// that the GPU has modified, the copy normally falls back to the CPU, which downloads the
++// surface and waits for the GPU (Mario Kart 7 does this every frame). If the copy starts on a
++// tile boundary and covers whole tile rows, the bytes it moves are whole 8x8 tiles in order, so
++// the destination is the same tiled image shifted by a whole number of tiles: at most two
++// rectangle copies on the GPU produce exactly the bytes the CPU copy would.
++template <class T>
++bool RasterizerCache<T>::AccelerateTiledByteCopy(PAddr src_addr, PAddr dst_addr, u32 size) {
++    const SurfaceInterval src_interval(src_addr, src_addr + size);
++    const auto dirty = dirty_regions.find(src_interval);
++    if (dirty == dirty_regions.end() || !dirty->second) {
++        return false; // nothing GPU-modified: the CPU copy needs no download
++    }
++    const SurfaceId src_id = dirty->second;
++    Surface& src = slot_surfaces[src_id];
++    if (!src.is_tiled || src.levels != 1 || src.stride != src.width ||
++        src.type == SurfaceType::Fill || src.type == SurfaceType::Invalid ||
++        src.addr > src_addr || src.end < src_addr + size) {
++        return false;
++    }
++    const u32 tile_bytes = src.BytesInPixels(64);
++    const u32 tiles_per_row = src.width / 8;
++    const u32 row_bytes = tile_bytes * tiles_per_row;
++    const u32 offset = src_addr - src.addr;
++    if (tile_bytes == 0 || offset % tile_bytes != 0 || size % row_bytes != 0) {
++        return false;
++    }
++    const u32 rows = size / row_bytes;
++    const u32 r0 = offset / row_bytes;
++    const u32 c0 = (offset % row_bytes) / tile_bytes;
++    const u32 src_tile_rows = src.height / 8;
++    if (rows == 0 || r0 + rows + (c0 != 0 ? 1 : 0) > src_tile_rows) {
+         return false;
+     }
+ 
+-    if (src_rect.GetWidth() != dst_rect.GetWidth()) {
+-        LOG_ERROR(
+-            HW_GPU,
+-            "Surface source and destination width mismatch, skipping... src_width={}, dst_width={}",
+-            src_rect.GetWidth(), dst_rect.GetHeight());
++    // Make the source rows involved current on the GPU.
++    const PAddr valid_begin = src.addr + r0 * row_bytes;
++    const u32 valid_size = (rows + (c0 != 0 ? 1 : 0)) * row_bytes;
++    ValidateSurface(src_id, valid_begin, valid_size);
++
++    SurfaceParams dst_params = src;
++    dst_params.addr = dst_addr;
++    dst_params.width = src.width;
++    dst_params.stride = src.width;
++    dst_params.height = rows * 8;
++    dst_params.levels = 1;
++    dst_params.UpdateParams();
++    // GammaOS: tiled, so every quarter step is exact (CopyDestination sets the scale).
++    const SurfaceId dst_id = CopyDestination(dst_params, src.res_scale, false);
++    if (!dst_id || dst_id == src_id) {
++        return false;
++    }
++    Surface& src_surface = slot_surfaces[src_id];
++    Surface& dst_surface = slot_surfaces[dst_id];
++    const auto dst_rect = dst_surface.GetScaledSubRect(dst_params);
++    const bool same_scale = dst_surface.res_scale == src_surface.res_scale;
++    // GammaOS: the width test is in 3DS pixels, so it holds at two scales too (at one scale it is
++    // the old test of the scaled widths: Edge is exact and strictly rising on multiples of 8).
++    if (dst_surface.type == SurfaceType::Texture ||
++        !CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format) ||
++        dst_surface.GetSubRect(dst_params).GetWidth() != src_surface.width ||
++        (!same_scale && !ResampleCopy(src_surface, dst_surface))) {
+         return false;
+     }
+ 
+-    const TextureCopy texture_copy = {
+-        .src_level = src_surface.LevelOf(src_params.addr),
+-        .dst_level = dst_surface.LevelOf(dst_params.addr),
+-        .src_offset = {src_rect.left, src_rect.bottom},
+-        .dst_offset = {dst_rect.left, dst_rect.bottom},
+-        .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
++    // GammaOS: every offset is a multiple of 8 3DS pixels, so Edge is exact and additive at every
++    // scale. A destination at another scale (a render target keeps its own, see CopyDestination)
++    // takes each piece by a resampling blit of the same 3DS tiles: a plain copy needs one extent.
++    const ResScale scale = src_surface.res_scale;
++    const ResScale dst_scale = dst_surface.res_scale;
++    const u32 src_h = src_surface.height; // unscaled
++    const u32 piece_h = scale.Edge(rows * 8);
++    const u32 dst_level = dst_surface.LevelOf(dst_params.addr);
++    if (!same_scale) {
++        NoteLockedBlit(src_surface, dst_surface);
++    }
++    // Piece 1: source tile columns c0.. of tile rows r0..r0+rows, to destination columns 0..
++    // Piece 2: source columns 0..c0 of the next tile rows, to the destination's last columns.
++    const auto copy_piece = [&](u32 src_row, u32 src_col, u32 dst_col, u32 cols) {
++        if (!same_scale) {
++            const u32 src_bottom = src_h - (src_row + rows) * 8;
++            const TextureBlit blit = {
++                .src_level = 0,
++                .dst_level = dst_level,
++                .src_rect = {scale.Edge(src_col * 8), scale.Edge(src_bottom + rows * 8),
++                             scale.Edge((src_col + cols) * 8), scale.Edge(src_bottom)},
++                .dst_rect = {dst_rect.left + dst_scale.Edge(dst_col * 8),
++                             dst_rect.bottom + dst_scale.Edge(rows * 8),
++                             dst_rect.left + dst_scale.Edge((dst_col + cols) * 8),
++                             dst_rect.bottom},
++            };
++            runtime.BlitTextures(src_surface, dst_surface, blit);
++            return;
++        }
++        const TextureCopy copy = {
++            .src_level = 0,
++            .dst_level = dst_level,
++            .src_offset = {scale.Edge(src_col * 8), scale.Edge(src_h - (src_row + rows) * 8)},
++            .dst_offset = {dst_rect.left + scale.Edge(dst_col * 8), dst_rect.bottom},
++            .extent = {scale.Edge(cols * 8), piece_h},
++        };
++        runtime.CopyTextures(src_surface, dst_surface, copy);
+     };
+-    runtime.CopyTextures(src_surface, dst_surface, texture_copy);
++    copy_piece(r0, c0, 0, tiles_per_row - c0);
++    if (c0 != 0) {
++        copy_piece(r0 + 1, 0, tiles_per_row - c0, c0);
++    }
+ 
+-    InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
++    // GammaOS per-screen resolution: hook 5, the bytes copied.
++    if (attr.Active()) {
++        attr.Copy({dst_addr, dst_addr + size}, {src_addr, src_addr + size});
++    }
++    InvalidateRegion(dst_params.addr, dst_params.size, dst_id);
+     return true;
+ }
+ 
+@@ -292,6 +672,10 @@
+ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
+                            "RasterizerCache::AccelerateDisplayTransfer ({})", config.DebugName()};
++    MirrorAccess(config.GetPhysicalInputAddress(),
++                 config.input_width.Value() * config.input_height.Value() * 4, false);
++    MirrorAccess(config.GetPhysicalOutputAddress(),
++                 config.output_width.Value() * config.output_height.Value() * 4, true);
+ 
+     SurfaceParams src_params;
+     src_params.addr = config.GetPhysicalInputAddress();
+@@ -325,17 +709,17 @@
+         return false;
+     }
+ 
+-    dst_params.res_scale = slot_surfaces[src_surface_id].res_scale;
+     dst_params.sample_count = slot_surfaces[src_surface_id].sample_count;
+ 
+-    const auto [dst_surface_id, dst_rect] =
+-        GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
++    const SurfaceId dst_surface_id =
++        CopyDestination(dst_params, slot_surfaces[src_surface_id].res_scale, false);
+     if (!dst_surface_id) {
+         return false;
+     }
+ 
+     Surface& src_surface = slot_surfaces[src_surface_id];
+     Surface& dst_surface = slot_surfaces[dst_surface_id];
++    const auto dst_rect = dst_surface.GetScaledSubRect(dst_params);
+ 
+     if (src_surface.is_tiled != dst_surface.is_tiled) {
+         std::swap(src_rect.top, src_rect.bottom);
+@@ -354,7 +738,34 @@
+         .src_rect = src_rect,
+         .dst_rect = dst_rect,
+     };
++    NoteLockedBlit(src_surface, dst_surface);
+     runtime.BlitTextures(src_surface, dst_surface, texture_blit);
++    // GammaOS per-screen resolution: hook 5, the destination (an LCD buffer, mostly) was written
++    // from the source.
++    if (attr.Active()) {
++        attr.Copy({dst_params.addr, dst_params.end}, {src_params.addr, src_params.end});
++    }
++
++    // Debug: persist.gammaos.azahar_nano.transfer_log=1 shows which surface a transfer read.
++    static const bool tlog = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("persist.gammaos.azahar_nano.transfer_log", v);
++        return v[0] == '1';
++    }();
++    static u32 tlogged = 0;
++    if (tlog && tlogged < 400) {
++        ++tlogged;
++        LOG_INFO(Render_Vulkan,
++                 "xfer {:08X} in {}x{} out {}x{} flags {:X} src surf {:08X}-{:08X} {}x{} "
++                 "stride {} tiled {} scale {:.2f} rect l{} t{} r{} b{} -> dst {:08X} rect l{} t{} "
++                 "r{} b{}",
++                 src_params.addr, config.input_width.Value(), config.input_height.Value(),
++                 config.output_width.Value(), config.output_height.Value(), config.flags,
++                 src_surface.addr, src_surface.end, src_surface.width, src_surface.height,
++                 src_surface.stride, src_surface.is_tiled, src_surface.res_scale.ToFloat(),
++                 src_rect.left, src_rect.top, src_rect.right, src_rect.bottom, dst_surface.addr,
++                 dst_rect.left, dst_rect.top, dst_rect.right, dst_rect.bottom);
++    }
+ 
+     InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
+     return true;
+@@ -370,7 +781,7 @@
+     params.end = config.GetEndAddress();
+     params.size = params.end - params.addr;
+     params.type = SurfaceType::Fill;
+-    params.res_scale = std::numeric_limits<u16>::max();
++    params.res_scale = ResScale::Fill();
+ 
+     SurfaceId fill_surface_id = slot_surfaces.insert(runtime, params);
+     Surface& fill_surface = slot_surfaces[fill_surface_id];
+@@ -384,12 +795,188 @@
+         fill_surface.fill_size = 2;
+     }
+ 
++    MirrorAccess(fill_surface.addr, fill_surface.size, true);
+     RegisterSurface(fill_surface_id);
+     InvalidateRegion(fill_surface.addr, fill_surface.size, fill_surface_id);
++    // GammaOS per-screen resolution: a demotion waiting for this memory is committed now: the
++    // fill just dropped the surfaces it covered, the next draw makes them at the lower scale.
++    if (attr.Active()) {
++        attr.NoteFill({params.addr, params.end});
++    }
++    // GammaOS stereo twins: remember fills until something else writes the region.
++    fresh_fills.push_back({fill_surface.addr, fill_surface.end, config.value_32bit,
++                           config.fill_32bit ? 32u : (config.fill_24bit ? 24u : 16u)});
++    if (fresh_fills.size() > 32) {
++        fresh_fills.erase(fresh_fills.begin());
++    }
++    return true;
++}
++
++template <class T>
++const typename RasterizerCache<T>::FreshFill* RasterizerCache<T>::FindFreshFill(PAddr start,
++                                                                                u32 size) const {
++    for (const auto& f : fresh_fills) {
++        if (f.start == start && f.end - f.start == size) {
++            return &f;
++        }
++    }
++    return nullptr;
++}
++
++template <class T>
++bool RasterizerCache<T>::TwinTargets(PAddr cur_color, PAddr cur_depth, PAddr next_color,
++                                     PAddr next_depth, u32 color_size, u32 depth_size,
++                                     std::span<const PAddr> textures, PAddr& canon_color,
++                                     PAddr& canon_depth) {
++    if (cur_color == next_color || !cur_color || !next_color ||
++        (cur_depth != 0) != (next_depth != 0) || (cur_depth && cur_depth == next_depth)) {
++        return false;
++    }
++    // The draws must not sample either eye's buffers (they are drawn without mirror checks).
++    for (const PAddr tex : textures) {
++        for (const auto [start, len] : {std::pair{cur_color, color_size}, std::pair{next_color, color_size},
++                                        std::pair{cur_depth, depth_size}, std::pair{next_depth, depth_size}}) {
++            if (start && tex >= start && tex < start + len) {
++                return false;
++            }
++        }
++    }
++    if (mirror.active) {
++        const bool cur_is_canon =
++            cur_color == mirror.canon_color && next_color == mirror.mirror_color &&
++            cur_depth == mirror.canon_depth && next_depth == mirror.mirror_depth;
++        const bool cur_is_mirror =
++            cur_color == mirror.mirror_color && next_color == mirror.canon_color &&
++            cur_depth == mirror.mirror_depth && next_depth == mirror.canon_depth;
++        if (!cur_is_canon && !cur_is_mirror) {
++            return false;
++        }
++        canon_color = mirror.canon_color;
++        canon_depth = mirror.canon_depth;
++        twin_pairs++;
++        mirror_dirty = true;
++        return true;
++    }
++    // Start mirroring: all four buffers freshly filled, colour fills equal, depth fills equal.
++    const FreshFill* cc = FindFreshFill(cur_color, color_size);
++    const FreshFill* nc = FindFreshFill(next_color, color_size);
++    if (!cc || !nc || cc->value != nc->value || cc->mode != nc->mode) {
++        return false;
++    }
++    if (cur_depth) {
++        const FreshFill* cd = FindFreshFill(cur_depth, depth_size);
++        const FreshFill* nd = FindFreshFill(next_depth, depth_size);
++        if (!cd || !nd || cd->value != nd->value || cd->mode != nd->mode) {
++            return false;
++        }
++    }
++    const auto& fb = regs.framebuffer.framebuffer;
++    mirror.color_params = SurfaceParams{};
++    mirror.color_params.addr = cur_color;
++    mirror.color_params.width = fb.GetWidth();
++    mirror.color_params.height = fb.GetHeight();
++    mirror.color_params.is_tiled = true;
++    mirror.color_params.res_scale = TargetScale();
++    mirror.color_params.pixel_format = PixelFormatFromColorFormat(fb.color_format);
++    mirror.color_params.UpdateParams();
++    mirror.depth_params = mirror.color_params;
++    mirror.depth_params.addr = cur_depth;
++    mirror.depth_params.pixel_format = PixelFormatFromDepthFormat(fb.depth_format);
++    mirror.depth_params.UpdateParams();
++    if (mirror.color_params.size != color_size || (cur_depth && mirror.depth_params.size != depth_size)) {
++        return false;
++    }
++    if (attr.Active()) {
++        // GammaOS per-screen resolution: the mirror is made at the scale the draws into the
++        // canonical pair ask for (the same lookup, frozen for the frame).
++        const ResScale scale = attr.ScaleForTarget(
++            {mirror.color_params.addr, mirror.color_params.end},
++            cur_depth ? AttrIv{mirror.depth_params.addr, mirror.depth_params.end} : AttrIv{},
++            fb.GetWidth(), fb.GetHeight(), regs.framebuffer.IsShadowRendering());
++        mirror.color_params.res_scale = scale;
++        mirror.depth_params.res_scale = scale;
++    }
++    std::erase_if(fresh_fills, [&](const FreshFill& f) {
++        return f.start == cur_color || f.start == next_color || f.start == cur_depth ||
++               f.start == next_depth;
++    });
++    mirror.active = true;
++    mirror.canon_color = cur_color;
++    mirror.canon_depth = cur_depth;
++    mirror.mirror_color = next_color;
++    mirror.mirror_depth = next_depth;
++    mirror.color_size = color_size;
++    mirror.depth_size = cur_depth ? depth_size : 0;
++    canon_color = cur_color;
++    canon_depth = cur_depth;
++    twin_pairs++;
++    mirror_dirty = true;
+     return true;
+ }
+ 
+ template <class T>
++void RasterizerCache<T>::MirrorAccessSlow(PAddr addr, u32 size, bool write) {
++    ++cache_epoch;
++    if (!mirror.active || in_materialize || twin_draw) {
++        return;
++    }
++    const auto overlaps = [&](PAddr start, u32 len) {
++        return len != 0 && addr < start + len && start < addr + size;
++    };
++    const bool touches_mirror = overlaps(mirror.mirror_color, mirror.color_size) ||
++                                overlaps(mirror.mirror_depth, mirror.depth_size);
++    const bool writes_canon = write && (overlaps(mirror.canon_color, mirror.color_size) ||
++                                        overlaps(mirror.canon_depth, mirror.depth_size));
++    if (touches_mirror || writes_canon) {
++        MaterializeMirror();
++        // After a read the two eyes hold the same content again: keep mirroring (later twin
++        // draws still go to the canonical buffers only, the next read copies again).
++        mirror.active = !write;
++    }
++}
++
++template <class T>
++void RasterizerCache<T>::MaterializeMirror() {
++    ++cache_epoch;
++    in_materialize = true;
++    mirror.active = false;
++    if (!mirror_dirty) {
++        // Nothing was drawn once into the canonical buffers since the last copy.
++        in_materialize = false;
++        return;
++    }
++    mirror_dirty = false;
++    const auto copy_one = [&](SurfaceParams params, PAddr dst_addr) {
++        // Source: the canonical surface, validated (it may still be a fill).
++        const SurfaceId src_id = GetSurface(params, ScaleMatch::Exact, true);
++        params.addr = dst_addr;
++        params.UpdateParams();
++        const SurfaceId dst_id = GetSurface(params, ScaleMatch::Exact, false);
++        if (!src_id || !dst_id) {
++            LOG_ERROR(Render, "stereo twin: mirror copy to {:08X} failed", dst_addr);
++            return;
++        }
++        // GammaOS: both lookups are Exact at the mirror's scale, so the two scales are equal.
++        Surface& src = slot_surfaces[src_id];
++        Surface& dst = slot_surfaces[dst_id];
++        CopyRegion(src, dst, 0, 0, src.GetScaledRect(), dst.GetScaledRect());
++        InvalidateRegion(dst.addr, dst.size, dst_id);
++        mirror_copies++;
++    };
++    copy_one(mirror.color_params, mirror.mirror_color);
++    if (mirror.mirror_depth) {
++        copy_one(mirror.depth_params, mirror.mirror_depth);
++    }
++    in_materialize = false;
++}
++
++template <class T>
++u32 RasterizerCache<T>::TakeTwinStats(u32& copies) {
++    copies = std::exchange(mirror_copies, 0);
++    return std::exchange(twin_pairs, 0);
++}
++
++template <class T>
+ typename T::Surface& RasterizerCache<T>::GetSurface(SurfaceId surface_id) {
+     return slot_surfaces[surface_id];
+ }
+@@ -407,10 +994,15 @@
+     const auto get_filter = [](TextureFilter filter) {
+         switch (Settings::values.texture_sampling.GetValue()) {
+         case Settings::TextureSampling::GameControlled:
++        case Settings::TextureSampling::SharpBilinear2DGameControlled3D:
+             return filter;
+         case Settings::TextureSampling::NearestNeighbor:
+             return TextureFilter::Nearest;
+         case Settings::TextureSampling::Linear:
++        case Settings::TextureSampling::Nearest2DLinear3D:
++        case Settings::TextureSampling::SharpBilinear2DLinear3D:
++        case Settings::TextureSampling::SharpBilinearAll:
++        case Settings::TextureSampling::SharpBilinear2DNearest3D:
+             return TextureFilter::Linear;
+         default:
+             return filter;
+@@ -438,9 +1030,10 @@
+ }
+ 
+ template <class T>
+-void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
++void RasterizerCache<T>::CopySurface(Surface& src_surface, SurfaceId dst_id,
+                                      SurfaceInterval copy_interval) {
+     MICROPROFILE_SCOPE(RasterizerCache_CopySurface);
++    Surface& dst_surface = slot_surfaces[dst_id];
+     const PAddr copy_addr = copy_interval.lower();
+     const SurfaceParams subrect_params = dst_surface.FromInterval(copy_interval);
+     ASSERT(subrect_params.GetInterval() == copy_interval);
+@@ -455,33 +1048,249 @@
+         return;
+     }
+ 
+-    const u32 src_scale = src_surface.res_scale;
+-    const u32 dst_scale = dst_surface.res_scale;
+-    const u32 src_sample_count = src_surface.sample_count;
+-    const u32 dst_sample_count = dst_surface.sample_count;
+-    if ((src_scale > dst_scale) || (src_sample_count > dst_sample_count)) {
+-        dst_surface.ScaleUp(src_scale, src_sample_count);
++    // A source at a higher scale lifts the destination to it so no detail is lost, unless the
++    // destination's scale was chosen for it (GammaOS: a render target, ScaleLocked): that one
++    // takes a resampling blit. A source with more samples lifts the destination's sample count
++    // the same way.
++    const bool lifted = (src_surface.res_scale > dst_surface.res_scale ||
++                         src_surface.sample_count > dst_surface.sample_count) &&
++                        False(dst_surface.flags & SurfaceFlagBits::ScaleLocked);
++    if (lifted) {
++        RescaleSurface(dst_id,
++                       dst_surface.FitScale(std::max(src_surface.res_scale, dst_surface.res_scale)),
++                       true, "copy", std::max(src_surface.sample_count, dst_surface.sample_count));
+     }
+ 
++    const u32 src_level = src_surface.LevelOf(copy_addr);
++    const u32 dst_level = dst_surface.LevelOf(copy_addr);
+     const auto src_rect = src_surface.GetScaledSubRect(subrect_params);
+     const auto dst_rect = dst_surface.GetScaledSubRect(subrect_params);
+-    if (src_scale == dst_scale) {
+-        const TextureCopy copy = {
+-            .src_level = src_surface.LevelOf(copy_addr),
+-            .dst_level = dst_surface.LevelOf(copy_addr),
+-            .src_offset = {src_rect.left, src_rect.bottom},
+-            .dst_offset = {dst_rect.left, dst_rect.bottom},
+-            .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
+-        };
+-        runtime.CopyTextures(src_surface, dst_surface, copy);
+-    } else {
++    if (lifted) {
++        // GammaOS: a destination lifted just now is filled by a blit, as before the quarter step
++        // scale type (the rectangles are the same size, so a copy would do; the blit keeps the
++        // GPU work at whole scales exactly what it was: render-to-texture games lift a 1x
++        // texture this way every frame).
+         const TextureBlit blit = {
+-            .src_level = src_surface.LevelOf(copy_addr),
+-            .dst_level = dst_surface.LevelOf(copy_addr),
++            .src_level = src_level,
++            .dst_level = dst_level,
+             .src_rect = src_rect,
+             .dst_rect = dst_rect,
+         };
+         runtime.BlitTextures(src_surface, dst_surface, blit);
++        return;
++    }
++    // GammaOS: a render target keeps its scale, so a source at another scale is resampled into it.
++    NoteLockedBlit(src_surface, dst_surface);
++    if (src_surface.res_scale > dst_surface.res_scale) {
++        NoteRefillFromAbove(dst_surface, copy_interval);
++    }
++    CopyRegion(src_surface, dst_surface, src_level, dst_level, src_rect, dst_rect);
++}
++
++/// GammaOS per-screen resolution: a render target filled from a higher scale, by a blit down
++/// (CopySurface) or through guest memory (a reinterpretation, which works pixel for pixel).
++/// ApplyScaleChanges does this on purpose and is not counted. Frame after frame it means the
++/// memory is produced at two scales: the attribution pins the record at the higher one.
++template <class T>
++void RasterizerCache<T>::NoteRefillFromAbove(const Surface& surface,
++                                             const SurfaceInterval& interval) {
++    if (attr.Active() && !applying_scale_changes &&
++        True(surface.flags & SurfaceFlagBits::ScaleLocked)) {
++        attr.NoteDownscale({interval.lower(), interval.upper()});
++    }
++}
++
++template <class T>
++void RasterizerCache<T>::NoteLockedBlit(const Surface& src, const Surface& dst) {
++    if (False(dst.flags & SurfaceFlagBits::ScaleLocked) || src.res_scale == dst.res_scale) {
++        return;
++    }
++    if ((++locked_blits & 255) == 1 && ScaleLogLine(ScaleLogKind::LockedBlit)) {
++        LOG_INFO(Render,
++                 "scale: locked target filled by a blit ({}), last {:08X} at {}x from {:08X} "
++                 "at {}x",
++                 locked_blits, dst.addr, dst.res_scale.ToFloat(), src.addr,
++                 src.res_scale.ToFloat());
++    }
++}
++
++/// GammaOS: the surface a display transfer, texture copy or tiled byte copy writes, with
++/// dst_params.res_scale set to its scale. A render target that already holds the destination is
++/// written at its own scale, by a resampling blit when the source's scale differs: looked up at
++/// the source's scale it would be passed over (a 0.5x target under a 1x source) and a sibling at
++/// the source's scale made instead, which the next draw drops again, every frame (two surfaces
++/// recycled, the framebuffer and the memos rebuilt, two extra blits that break the render pass).
++/// Anything else takes the source's scale (linear surfaces at 1x or more, FitScale); below the
++/// higher of two screen scales the match is exact, so a destination left at the higher scale by
++/// an earlier frame is not reused.
++///
++/// While both screens render at one scale of 1x or more, every render target is at that scale
++/// and every source at or below it, so the source-scale lookup already takes a render target
++/// (ranked with the other candidates as before): the search for one is skipped, and the lookup
++/// and its result are exactly the ones before this rule.
++template <class T>
++SurfaceId RasterizerCache<T>::CopyDestination(SurfaceParams& dst_params, ResScale src_scale,
++                                              bool load_if_create) {
++    const ResScale want = dst_params.FitScale(src_scale);
++    const ScaleMatch match = frame_scales.Split() && src_scale < frame_scales.Max()
++                                 ? ScaleMatch::Exact
++                                 : ScaleMatch::Upscale;
++    if (!OneScale() && dst_params.addr != 0 && dst_params.width * dst_params.height != 0) {
++        SurfaceId locked{};
++        ForEachSurfaceInRegion(dst_params.addr, dst_params.size, [&](SurfaceId id, Surface& s) {
++            if (True(s.flags & SurfaceFlagBits::ScaleLocked) && s.type != SurfaceType::Fill &&
++                s.CanSubRect(dst_params) &&
++                (!locked || s.res_scale > slot_surfaces[locked].res_scale)) {
++                locked = id;
++            }
++        });
++        if (locked) {
++            dst_params.res_scale = slot_surfaces[locked].res_scale;
++            if (load_if_create) {
++                // GammaOS: loaded as GetSurfaceSubRect loads a surface it found, in whole tiles.
++                SurfaceParams aligned = dst_params;
++                aligned.height = Common::AlignUp(dst_params.height, 8);
++                aligned.width = Common::AlignUp(dst_params.width, 8);
++                aligned.stride = Common::AlignUp(dst_params.stride, 8);
++                aligned.UpdateParams();
++                ValidateSurface(locked, aligned.addr, aligned.size);
++            }
++            return locked;
++        }
++    }
++    dst_params.res_scale = want;
++    return GetSurfaceSubRect(dst_params, match, load_if_create).first;
++}
++
++/// GammaOS: a texture copy or tiled byte copy whose two rectangles differ in size (the scales
++/// differ, or a scale that is not whole rounds two equal 3DS regions differently) either
++/// resamples by a blit or falls back to the CPU, which downloads the source and waits for the GPU.
++/// It blits when either scale is not whole (no copy fits there), and into a render target at
++/// another scale (it keeps its scale, see CopyDestination). The CPU fallback stays for an ordinary
++/// destination at another whole scale, as before. scale_fixes=0 also keeps it for a render target
++/// while both screens render at one scale (OneScale), for an A/B test against the code before.
++template <class T>
++bool RasterizerCache<T>::ResampleCopy(const Surface& src, const Surface& dst) const {
++    if (!src.res_scale.IsWhole() || !dst.res_scale.IsWhole()) {
++        return true;
++    }
++    return src.res_scale != dst.res_scale && True(dst.flags & SurfaceFlagBits::ScaleLocked) &&
++           (GammaScaleProps::Fixes() || !OneScale());
++}
++
++template <class T>
++bool RasterizerCache<T>::OneScale() const noexcept {
++    return !frame_scales.Split() && !frame_scales.Max().IsBelowNative();
++}
++
++template <class T>
++void RasterizerCache<T>::CopyRegion(Surface& src, Surface& dst, u32 src_level, u32 dst_level,
++                                    const Common::Rectangle<u32>& src_rect,
++                                    const Common::Rectangle<u32>& dst_rect) {
++    // GammaOS: a copy or blit with an empty extent is invalid usage in Vulkan (undefined on the
++    // drivers). At 1x and above every 3DS pixel owns at least one scaled pixel, and below 1x only
++    // a linear surface could own none (FitScale keeps those at 1x), so this never happens: it is
++    // skipped and counted if it does.
++    if (src_rect.GetWidth() == 0 || src_rect.GetHeight() == 0 || dst_rect.GetWidth() == 0 ||
++        dst_rect.GetHeight() == 0) [[unlikely]] {
++        Vulkan::GammaStats::Add(Vulkan::GammaStats::ZeroExtentSkips);
++        if (ScaleLogLine(ScaleLogKind::ZeroExtent)) {
++            LOG_WARNING(Render,
++                        "scale: zero extent skipped, {:08X} {}x{} to {:08X} {}x{} at {}x to {}x",
++                        src.addr, src_rect.GetWidth(), src_rect.GetHeight(), dst.addr,
++                        dst_rect.GetWidth(), dst_rect.GetHeight(), src.res_scale.ToFloat(),
++                        dst.res_scale.ToFloat());
++        }
++        return;
++    }
++    // A plain copy needs both rectangles the same size. At a scale that is not whole, two equal
++    // 3DS pixel regions can differ by one scaled pixel (their edges round down at different
++    // places): those take a blit. At whole scales equal scales always give equal sizes.
++    if (src_rect.GetWidth() == dst_rect.GetWidth() &&
++        src_rect.GetHeight() == dst_rect.GetHeight()) {
++        runtime.CopyTextures(src, dst,
++                             TextureCopy{
++                                 .src_level = src_level,
++                                 .dst_level = dst_level,
++                                 .src_offset = {src_rect.left, src_rect.bottom},
++                                 .dst_offset = {dst_rect.left, dst_rect.bottom},
++                                 .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
++                             });
++        return;
++    }
++    if (src.res_scale == dst.res_scale) {
++        Vulkan::GammaStats::Add(Vulkan::GammaStats::InexactCopies);
++        if ((++inexact_copies & 63) == 1 && ScaleLogLine(ScaleLogKind::InexactCopy)) {
++            LOG_INFO(Render,
++                     "scale: {} equal-scale copies needed a blit, last {:08X} {}x{} to {:08X} "
++                     "{}x{} at {}x",
++                     inexact_copies, src.addr, src_rect.GetWidth(), src_rect.GetHeight(),
++                     dst.addr, dst_rect.GetWidth(), dst_rect.GetHeight(),
++                     src.res_scale.ToFloat());
++        }
++    }
++    runtime.BlitTextures(src, dst,
++                         TextureBlit{
++                             .src_level = src_level,
++                             .dst_level = dst_level,
++                             .src_rect = src_rect,
++                             .dst_rect = dst_rect,
++                         });
++}
++
++/// GammaOS: the only way a surface changes scale in place: a copy or reinterpretation source at a
++/// higher scale lifts an ordinary surface (copy, reinterpret), and a recycled surface takes the
++/// scale it is recycled for (recycle, keep_content false: it is marked invalid at once).
++/// Surface::Rescale resamples from the image that holds the content now and retires the old images
++/// until the GPU is done with them.
++///
++/// Render targets (ScaleLocked) are refused: they keep the scale they were made at, and a source
++/// at another scale is resampled into them by the caller's copy. This also keeps the
++/// RemoveFramebuffers below safe: every surface that has a framebuffer was made a render target
++/// (and locked) by GetFramebufferSurfaces, and the lock comes off only when CreateSurface
++/// recycles the surface out of the sentenced list, where no FramebufferHelper uses it. So a
++/// surface this removes framebuffers of is never the one a draw in progress renders to.
++template <class T>
++void RasterizerCache<T>::RescaleSurface(SurfaceId surface_id, ResScale scale, bool keep_content,
++                                        const char* why, u8 samples) {
++    Surface& surface = slot_surfaces[surface_id];
++    // 0 keeps the sample count the surface has.
++    if (samples == 0) {
++        samples = surface.sample_count;
++    }
++    // Custom textures are material sized whatever the scale.
++    if ((surface.res_scale == scale && surface.sample_count == samples) || surface.IsCustom()) {
++        return;
++    }
++    if (True(surface.flags & SurfaceFlagBits::ScaleLocked)) {
++        if (ScaleLogLine(ScaleLogKind::RescaleRefused)) {
++            LOG_INFO(Render, "scale: refused to rescale locked surface {:08X} ({}x to {}x, {})",
++                     surface.addr, surface.res_scale.ToFloat(), scale.ToFloat(), why);
++        }
++        return;
++    }
++    if (keep_content && !surface.CanResample()) {
++        // No blit for this format (D24S8 on GPUs without depth blits). A flush and reload would
++        // not help: the upload's own blit into the scaled image is skipped for the same reason.
++        if (ScaleLogLine(ScaleLogKind::DepthDropped)) {
++            LOG_INFO(Render, "scale: depth content dropped on rescale (no depth blit), {:08X}",
++                     surface.addr);
++        }
++        keep_content = false;
++    }
++    const ResScale old_scale = surface.res_scale;
++    // Framebuffers hold the old image views and scale. Only a surface that was a render target
++    // has any (the flag is never cleared), so a texture lifted every frame skips the search.
++    if (True(surface.flags & SurfaceFlagBits::RenderTarget)) {
++        RemoveFramebuffers(surface_id);
++    }
++    surface.Rescale(scale, keep_content, samples);
++    fb_memo.epoch = ~0ull;
++    ++cache_epoch; // the rasterizer's binding memos hold the old image views
++    Vulkan::GammaStats::Add(Vulkan::GammaStats::Rescales);
++    if (ScaleLogLine(ScaleLogKind::Rescale)) {
++        LOG_INFO(Render, "scale: rescale {:08X}-{:08X} {}x to {}x keep {} ({})", surface.addr,
++                 surface.end, old_scale.ToFloat(), scale.ToFloat(), keep_content ? 1 : 0, why);
+     }
+ }
+ 
+@@ -565,12 +1374,34 @@
+     const auto info = Pica::Texture::TextureInfo::FromPicaRegister(config.config, config.format);
+     const u32 max_level = MipLevels(info.width, info.height, config.config.lod.max_level) - 1;
+     const SurfaceId surface_id = GetTextureSurface(info, max_level);
++    slot_surfaces[surface_id].last_use_frame = gc_frame;
++    return slot_surfaces[surface_id];
++}
++
++template <class T>
++typename T::Surface& RasterizerCache<T>::GetStorageTextureSurface(
++    const Pica::TexturingRegs::FullTextureConfig& config) {
++    const auto info = Pica::Texture::TextureInfo::FromPicaRegister(config.config, config.format);
++    const u32 max_level = MipLevels(info.width, info.height, config.config.lod.max_level) - 1;
++    const SurfaceId surface_id = GetTextureSurface(info, max_level);
++    EnsureStorage(surface_id);
++    slot_surfaces[surface_id].last_use_frame = gc_frame;
+     return slot_surfaces[surface_id];
+ }
+ 
+ template <class T>
++void RasterizerCache<T>::EnsureStorage(SurfaceId surface_id) {
++    if (slot_surfaces[surface_id].EnsureStorage()) {
++        RemoveFramebuffers(surface_id);
++        fb_memo.epoch = ~0ull;
++        ++cache_epoch; // the rasterizer's binding memos hold the old image views
++    }
++}
++
++template <class T>
+ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo& info,
+                                                 u32 max_level) {
++    MirrorAccess(info.physical_address, info.width * info.height * 4 * (max_level + 1), false);
+     if (info.physical_address == 0) [[unlikely]] {
+         // Can occur when texture addr is null or its memory is unmapped/invalid
+         // HACK: In this case, the correct behaviour for the PICA is to use the last
+@@ -589,13 +1420,37 @@
+     params.levels = max_level + 1;
+     params.is_tiled = true;
+     params.pixel_format = PixelFormatFromTextureFormat(info.format);
+-    params.res_scale = filter != Settings::TextureFilter::NoFilter ? resolution_scale_factor : 1;
++    params.res_scale = TextureScale();
+     SurfaceFlagBits initial_flags{};
+     if (info.is_shadow_source) {
+         initial_flags |= SurfaceFlagBits::ShadowSource;
+     }
+     params.UpdateParams();
+ 
++    // GammaOS: below native a texture over memory a render target drew takes that target's
++    // scale. At 1x it would be filled by an upscaling blit every frame, and a depth buffer read as
++    // colour would go through guest memory with a full GPU wait every frame (the reinterpretation
++    // works pixel for pixel, so it needs equal scales). The texture is tiled, so FitScale allows
++    // it, and textures loaded from memory still never go below native: this memory is GPU data.
++    // The highest scale wins when several targets drew it. Nothing changes at 1x and above.
++    if (frame_scales.top.IsBelowNative() || frame_scales.bottom.IsBelowNative()) {
++        std::optional<ResScale> writer;
++        for (const auto& dirty : RangeFromInterval(dirty_regions, params.GetInterval())) {
++            const SurfaceId owner_id = dirty.second;
++            if (!owner_id) {
++                continue;
++            }
++            const Surface& owner = slot_surfaces[owner_id];
++            if (True(owner.flags & SurfaceFlagBits::RenderTarget) &&
++                (!writer || owner.res_scale > *writer)) {
++                writer = owner.res_scale;
++            }
++        }
++        if (writer && *writer < params.res_scale) {
++            params.res_scale = params.FitScale(*writer);
++        }
++    }
++
+     const u32 min_width = info.width >> max_level;
+     const u32 min_height = info.height >> max_level;
+     if (min_width % 8 != 0 || min_height % 8 != 0) {
+@@ -621,6 +1476,9 @@
+             .dst_rect = tmp_surface.GetScaledRect(),
+         };
+         runtime.BlitTextures(src_surface, tmp_surface, blit);
++        if (attr.WantsTextureEdges()) [[unlikely]] {
++            NoteTextureEdge(params, src_surface_id);
++        }
+         return tmp_surface_id;
+     }
+     if (info.width != (min_width << max_level) || info.height != (min_height << max_level)) {
+@@ -630,9 +1488,23 @@
+     }
+ 
+     SurfaceId surface_id = GetSurface(params, ScaleMatch::Ignore, true, initial_flags);
++    if (surface_id && attr.WantsTextureEdges()) [[unlikely]] {
++        NoteTextureEdge(params, surface_id);
++    }
+     return surface_id ? surface_id : NULL_SURFACE_ID;
+ }
+ 
++/// GammaOS per-screen resolution: hook 4. A draw samples memory the GPU wrote (dirty), or a
++/// render target (a CPU read may have flushed its memory clean): the memory feeds whatever the
++/// draw's target feeds (R-pc F7). Plain uploaded textures record nothing.
++template <class T>
++void RasterizerCache<T>::NoteTextureEdge(const SurfaceParams& params, SurfaceId surface_id) {
++    if (True(slot_surfaces[surface_id].flags & SurfaceFlagBits::RenderTarget) ||
++        dirty_regions.find(params.GetInterval()) != dirty_regions.end()) {
++        attr.TextureEdge({params.addr, params.end});
++    }
++}
++
+ template <class T>
+ typename T::Surface& RasterizerCache<T>::GetTextureCube(const TextureCubeConfig& config) {
+     if (config.width == 0) [[unlikely]] {
+@@ -652,7 +1524,7 @@
+         };
+         info.SetDefaultStride();
+ 
+-        u32 res_scale = 1;
++        ResScale res_scale{};
+         for (u32 i = 0; i < addresses.size(); i++) {
+             if (!addresses[i]) {
+                 continue;
+@@ -685,6 +1557,22 @@
+         };
+         cube_params.UpdateParams();
+         cube.surface_id = CreateSurface(cube_params);
++
++        // GammaOS per-screen resolution: the faces share one scale (a shadow cube reads face 0's
++        // size for all six), so their records become one.
++        if (attr.Active()) {
++            std::array<AttrIv, 6> faces{};
++            for (u32 i = 0; i < addresses.size(); i++) {
++                if (addresses[i]) {
++                    SurfaceParams face = cube_params;
++                    face.addr = addresses[i];
++                    face.texture_type = TextureType::Texture2D;
++                    face.UpdateParams();
++                    faces[i] = {face.addr, face.end};
++                }
++            }
++            attr.Group(faces);
++        }
+     }
+ 
+     Surface& cube_surface = slot_surfaces[cube.surface_id];
+@@ -698,6 +1586,26 @@
+             continue;
+         }
+         cube.ticks[i] = surface.modification_tick;
++        if (surface.res_scale != cube_surface.res_scale &&
++            (GammaScaleProps::Fixes() || surface.res_scale.IsBelowNative())) {
++            // GammaOS: the cube took the highest face scale when it was made; a face at another
++            // scale (lifted since, or below it) is resampled into its layer. A copy with the
++            // face's own extent would fill part of the level or run past it. scale_fixes=0
++            // copies as before, except a face below native (a texture over memory a render
++            // target drew below 1x, see GetTextureSurface), which the old code never met.
++            for (u32 level = 0; level < config.levels; level++) {
++                runtime.BlitTextures(surface, cube_surface,
++                                     TextureBlit{
++                                         .src_level = level,
++                                         .dst_level = level,
++                                         .src_layer = 0,
++                                         .dst_layer = i,
++                                         .src_rect = surface.GetScaledRect(level),
++                                         .dst_rect = cube_surface.GetScaledRect(level),
++                                     });
++            }
++            continue;
++        }
+         boost::container::small_vector<TextureCopy, 8> upload_copies;
+         for (u32 level = 0; level < config.levels; level++) {
+             const u32 width_lod = surface.GetScaledWidth() >> level;
+@@ -721,6 +1629,15 @@
+ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color_fb,
+                                                                 bool using_depth_fb) {
+     const auto& config = regs.framebuffer.framebuffer;
++    if (mirror.active && !twin_draw) {
++        const u32 area = config.GetWidth() * config.GetHeight();
++        if (using_color_fb) {
++            MirrorAccess(config.GetColorBufferPhysicalAddress(), area * 4, true);
++        }
++        if (using_depth_fb) {
++            MirrorAccess(config.GetDepthBufferPhysicalAddress(), area * 4, true);
++        }
++    }
+ 
+     const s32 framebuffer_width = config.GetWidth();
+     const s32 framebuffer_height = config.GetHeight();
+@@ -732,9 +1649,27 @@
+         static_cast<u32>(std::clamp(viewport_rect.bottom, 0, framebuffer_height)),
+     };
+ 
++    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
++    const bool memo_allowed = !mirror.active && Vulkan::BindMemoEnabled();
++    ResScale target_scale = TargetScale();
++    // GammaOS per-screen resolution: the memo also keys on the attribution's epoch, which moves
++    // with every scale change of a record (constant while it is idle).
++    if (memo_allowed && fb_memo.epoch == cache_epoch && fb_memo.viewport == viewport_clamped &&
++        fb_memo.using_color == using_color_fb && fb_memo.using_depth == using_depth_fb &&
++        fb_memo.shadow == shadow_rendering && fb_memo.res_scale == target_scale &&
++        fb_memo.attr_epoch == attr.Epoch() &&
++        std::memcmp(&fb_memo.config, &config, sizeof(config)) == 0) {
++        if (attr.Active()) {
++            attr.Touch(fb_memo.attr_touched);
++            attr.SetCurrentTarget(fb_memo.color_iv, fb_memo.depth_iv);
++        }
++        return FramebufferHelper<T>{this, &slot_framebuffers[fb_memo.fb_id], config.IsFlipped(),
++                                    regs.rasterizer, fb_memo.fb_rect};
++    }
++
+     SurfaceParams color_params;
+     color_params.is_tiled = true;
+-    color_params.res_scale = resolution_scale_factor;
++    color_params.res_scale = target_scale;
+     color_params.sample_count = sample_count;
+     color_params.width = config.GetWidth();
+     color_params.height = config.GetHeight();
+@@ -748,60 +1683,90 @@
+     depth_params.pixel_format = PixelFormatFromDepthFormat(config.depth_format);
+     depth_params.UpdateParams();
+ 
++    // GammaOS per-screen resolution, hook 1: the scale of both attachments, chosen by what the
++    // memory feeds (one screen's memory at that screen's scale, anything else at the higher one)
++    // and frozen for the frame. Colour and depth share it, as one framebuffer must.
++    const AttrIv color_iv =
++        using_color_fb ? AttrIv{color_params.addr, color_params.end} : AttrIv{};
++    const AttrIv depth_iv =
++        using_depth_fb ? AttrIv{depth_params.addr, depth_params.end} : AttrIv{};
++    if (attr.Active()) {
++        target_scale = attr.ScaleForTarget(color_iv, depth_iv, config.GetWidth(),
++                                           config.GetHeight(), shadow_rendering);
++        color_params.res_scale = target_scale;
++        depth_params.res_scale = target_scale;
++    }
++
+     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
+     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
+ 
+-    Common::Rectangle<u32> color_rect{};
+     SurfaceId color_id{};
+     u32 color_level{};
+     if (using_color_fb)
+-        std::tie(color_id, color_rect) = GetSurfaceSubRect(color_params, ScaleMatch::Exact, false);
++        color_id = GetSurfaceSubRect(color_params, ScaleMatch::Exact, false).first;
+ 
+-    Common::Rectangle<u32> depth_rect{};
+     SurfaceId depth_id{};
+     u32 depth_level{};
+     if (using_depth_fb)
+-        std::tie(depth_id, depth_rect) = GetSurfaceSubRect(depth_params, ScaleMatch::Exact, false);
++        depth_id = GetSurfaceSubRect(depth_params, ScaleMatch::Exact, false).first;
+ 
++    // GammaOS: where the framebuffer lies inside its surfaces, in 3DS pixels. The helper maps it
++    // onto the surfaces' pixel grid with the framebuffer's own scale.
+     Common::Rectangle<u32> fb_rect{};
+     if (color_id && depth_id) {
+-        fb_rect = color_rect;
+-        // Color and Depth surfaces must have the same dimensions and offsets
+-        if (color_rect.bottom != depth_rect.bottom || color_rect.top != depth_rect.top ||
+-            color_rect.left != depth_rect.left || color_rect.right != depth_rect.right) {
++        fb_rect = slot_surfaces[color_id].GetSubRect(color_params);
++        // Color and Depth surfaces must have the same dimensions, offsets and scale
++        if (fb_rect != slot_surfaces[depth_id].GetSubRect(depth_params) ||
++            slot_surfaces[color_id].res_scale != slot_surfaces[depth_id].res_scale) {
+             color_id = GetSurface(color_params, ScaleMatch::Exact, false);
+             depth_id = GetSurface(depth_params, ScaleMatch::Exact, false);
+-            fb_rect = slot_surfaces[color_id].GetScaledRect();
++            fb_rect = slot_surfaces[color_id].GetRect();
+         }
+     } else if (color_id) {
+-        fb_rect = color_rect;
++        fb_rect = slot_surfaces[color_id].GetSubRect(color_params);
+     } else if (depth_id) {
+-        fb_rect = depth_rect;
++        fb_rect = slot_surfaces[depth_id].GetSubRect(depth_params);
++    }
++
++    Surface* color_surface = color_id ? &slot_surfaces[color_id] : nullptr;
++    Surface* depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
++
++    if (attr.Active()) {
++        // GammaOS: the memory of the surfaces actually returned (they may enclose the
++        // framebuffer) joins the request, then the texture lookups of this draw record edges.
++        attr.NoteTargetSurfaces(
++            color_surface ? AttrIv{color_surface->addr, color_surface->end} : AttrIv{},
++            depth_surface ? AttrIv{depth_surface->addr, depth_surface->end} : AttrIv{});
++        attr.SetCurrentTarget(color_iv, depth_iv);
+     }
+ 
++    // GammaOS: render targets keep the scale they were created at (ScaleLocked, set before the
++    // validation): a source at another scale is resampled into them, never the reverse.
+     if (color_id) {
+-        // Validation can grow slot_surfaces, reference lifetime should expire after validation
+-        Surface& color_surface = slot_surfaces[color_id];
+-        color_level = color_surface.LevelOf(color_params.addr);
+-        color_surface.flags |= SurfaceFlagBits::RenderTarget;
++        color_level = color_surface->LevelOf(color_params.addr);
++        color_surface->flags |= SurfaceFlagBits::RenderTarget | SurfaceFlagBits::ScaleLocked;
+         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
+                         boost::icl::length(color_vp_interval));
+     }
+     if (depth_id) {
+-        // Validation can grow slot_surfaces, reference lifetime should expire after validation
+-        Surface& depth_surface = slot_surfaces[depth_id];
+-        depth_level = depth_surface.LevelOf(depth_params.addr);
+-        depth_surface.flags |= SurfaceFlagBits::RenderTarget;
++        depth_level = depth_surface->LevelOf(depth_params.addr);
++        depth_surface->flags |= SurfaceFlagBits::RenderTarget | SurfaceFlagBits::ScaleLocked;
+         ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),
+                         boost::icl::length(depth_vp_interval));
+     }
+ 
++    if (shadow_rendering && color_id) {
++        // Shadow maps are written through the colour surface's storage view.
++        EnsureStorage(color_id);
++        color_surface = &slot_surfaces[color_id];
++    }
++
+     const FramebufferParams fb_params = {
+         .color_id = color_id,
+         .depth_id = depth_id,
+         .color_level = color_level,
+         .depth_level = depth_level,
+-        .shadow_rendering = regs.framebuffer.IsShadowRendering(),
++        .shadow_rendering = shadow_rendering,
+     };
+ 
+     auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);
+@@ -811,17 +1776,36 @@
+         Surface* depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
+         it->second = slot_framebuffers.insert(runtime, fb_params, color_surface, depth_surface);
+     }
++    if (memo_allowed) {
++        fb_memo = FramebufferMemo{
++            .config = config,
++            .viewport = viewport_clamped,
++            .epoch = cache_epoch,
++            .res_scale = TargetScale(),
++            .using_color = using_color_fb,
++            .using_depth = using_depth_fb,
++            .shadow = shadow_rendering,
++            .fb_id = it->second,
++            .fb_rect = fb_rect,
++            .attr_epoch = attr.Epoch(),
++            .color_iv = color_iv,
++            .depth_iv = depth_iv,
++            .attr_touched = attr.LastTouched(),
++        };
++    } else {
++        fb_memo.epoch = ~0ull;
++    }
+ 
+     return FramebufferHelper<T>{this, &slot_framebuffers[it->second],
+                                 regs.framebuffer.framebuffer.IsFlipped(), regs.rasterizer, fb_rect};
+ }
+ 
+ template <class T>
+-typename RasterizerCache<T>::SurfaceRect_Tuple RasterizerCache<T>::GetTexCopySurface(
++typename RasterizerCache<T>::TexCopyMatch RasterizerCache<T>::GetTexCopySurface(
+     const SurfaceParams& params) {
+-    Common::Rectangle<u32> rect{};
++    TexCopyMatch match{};
+ 
+-    SurfaceId match_id = FindMatch<MatchFlags::TexCopy>(params, ScaleMatch::Ignore);
++    const SurfaceId match_id = FindMatch<MatchFlags::TexCopy>(params, ScaleMatch::Ignore);
+ 
+     if (match_id) {
+         ValidateSurface(match_id, params.addr, params.size);
+@@ -839,10 +1823,12 @@
+             ASSERT(match_subrect.GetInterval() == params.GetInterval());
+         }
+ 
+-        rect = match_surface.GetScaledSubRect(match_subrect);
++        match.id = match_id;
++        match.unscaled = match_surface.GetSubRect(match_subrect);
++        match.rect = match_surface.res_scale.Rect(match.unscaled);
+     }
+ 
+-    return std::make_pair(match_id, rect);
++    return match;
+ }
+ 
+ template <class T>
+@@ -894,7 +1880,7 @@
+                                         std::optional<SurfaceInterval> validate_interval) {
+     SurfaceId match_id{};
+     bool match_valid = false;
+-    u32 match_scale = 0;
++    u16 match_q = 0; // quarters of the best match so far (the fill sentinel is the highest)
+     u8 match_sample_count = 0;
+     SurfaceInterval match_interval{};
+ 
+@@ -932,15 +1918,15 @@
+             auto UpdateMatch = [&] {
+                 match_id = surface_id;
+                 match_valid = is_valid;
+-                match_scale = surface.res_scale;
++                match_q = surface.res_scale.Quarters();
+                 match_sample_count = surface.sample_count;
+                 match_interval = surface_interval;
+             };
+ 
+-            if (surface.res_scale > match_scale) {
++            if (surface.res_scale.Quarters() > match_q) {
+                 UpdateMatch();
+                 return;
+-            } else if (surface.res_scale < match_scale) {
++            } else if (surface.res_scale.Quarters() < match_q) {
+                 return;
+             }
+ 
+@@ -1017,6 +2003,7 @@
+         level = surface.LevelOf(addr);
+         level_interval = surface.LevelInterval(level);
+     }
++    ++cache_epoch;
+ 
+     auto notify_validated = [&](SurfaceInterval interval) {
+         slot_surfaces[surface_id].MarkValid(interval);
+@@ -1047,14 +2034,14 @@
+         if (copy_surface_id && copy_surface_id != surface_id) {
+             Surface& copy_surface = slot_surfaces[copy_surface_id];
+             const SurfaceInterval copy_interval = copy_surface.GetCopyableInterval(params);
+-            CopySurface(copy_surface, surface, copy_interval);
++            CopySurface(copy_surface, surface_id, copy_interval);
+             notify_validated(copy_interval);
+             continue;
+         }
+ 
+         // Try to find surface in cache with different format
+         // that can can be reinterpreted to the requested format.
+-        if (ValidateByReinterpretation(surface, params, interval)) {
++        if (ValidateByReinterpretation(surface_id, surface, params, interval)) {
+             notify_validated(interval);
+             continue;
+         }
+@@ -1069,13 +2056,14 @@
+     // Filtered mipmaps often look really bad. We can achieve better quality by
+     // generating them from the base level.
+     Surface& surface = slot_surfaces[surface_id];
+-    if (surface.res_scale != 1 && level != 0) {
++    if (!surface.res_scale.IsNative() && level != 0) {
+         runtime.GenerateMipmaps(surface);
+     }
+ }
+ 
+ template <class T>
+ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
++    ++cache_epoch;
+     MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
+ 
+     const SurfaceParams load_info = surface.FromInterval(interval);
+@@ -1090,6 +2078,26 @@
+     }
+ 
+     const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
++    // Debug: sys.gammaos.azahar_nano.upload_dump=1 logs the next 300 uploads, then clears itself.
++    static u32 upload_dump_left = 0;
++    if (upload_dump_left == 0) {
++        char v[PROP_VALUE_MAX] = {};
++        if (__system_property_get("sys.gammaos.azahar_nano.upload_dump", v) > 0 && v[0] == '1') {
++            upload_dump_left = 300;
++            __system_property_set("sys.gammaos.azahar_nano.upload_dump", "");
++        }
++    }
++    if (upload_dump_left > 0) {
++        upload_dump_left--;
++        static u32 logged = 0;
++        if (++logged) {
++            LOG_INFO(HW_GPU, "upload {}: surface {:08X}-{:08X} {}x{} fmt {} type {} rt {} | load {:08X}-{:08X} {}x{}",
++                     logged, surface.addr, surface.end, surface.width, surface.height,
++                     static_cast<int>(surface.pixel_format), static_cast<int>(surface.type),
++                     True(surface.flags & SurfaceFlagBits::RenderTarget), load_info.addr,
++                     load_info.end, load_info.width, load_info.height);
++        }
++    }
+     DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
+                   runtime.NeedsConversion(surface));
+ 
+@@ -1241,6 +2249,8 @@
+ 
+ template <class T>
+ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
++    ++guest_writes;
++    ++cache_epoch;
+     MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
+ 
+     const SurfaceParams flush_info = surface.FromInterval(interval);
+@@ -1271,6 +2281,7 @@
+ 
+ template <class T>
+ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval interval) {
++    ++guest_writes;
+     const u32 flush_start = boost::icl::first(interval);
+     const u32 flush_end = boost::icl::last_next(interval);
+     ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
+@@ -1302,7 +2313,8 @@
+ }
+ 
+ template <class T>
+-bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfaceParams params,
++bool RasterizerCache<T>::ValidateByReinterpretation(SurfaceId surface_id, Surface& surface,
++                                                    SurfaceParams params,
+                                                     const SurfaceInterval& interval) {
+     SurfaceId reinterpret_id =
+         FindMatch<MatchFlags::Reinterpret>(params, ScaleMatch::Ignore, interval);
+@@ -1312,15 +2324,57 @@
+         if (boost::icl::is_empty(copy_interval & interval)) {
+             return false;
+         }
+-        const u32 res_scale = src_surface.res_scale;
+-        const u8 sample_count = src_surface.sample_count;
+-        if ((res_scale > surface.res_scale) || (sample_count > surface.sample_count)) {
+-            surface.ScaleUp(res_scale, sample_count);
++        const ResScale res_scale = src_surface.res_scale;
++        // A source with more samples lifts the destination's sample count; the scale rules
++        // below decide the scale.
++        if (src_surface.sample_count > surface.sample_count &&
++            False(surface.flags & SurfaceFlagBits::ScaleLocked)) {
++            RescaleSurface(surface_id, surface.res_scale, true, "reinterpret samples",
++                           src_surface.sample_count);
+         }
+         const PAddr addr = boost::icl::lower(interval);
+         const SurfaceParams copy_params = surface.FromInterval(copy_interval);
++        if (GammaScaleProps::Fixes()) {
++            // GammaOS: a higher source lifts the destination, unless the destination is a render
++            // target (ScaleLocked). The format converters work pixel for pixel, so a source at
++            // any other scale comes over through guest memory instead: ValidateSurface flushes
++            // and uploads. A lower source used to be copied with its own, smaller extent (part of
++            // the region), and a locked target would have been rescaled under its framebuffer.
++            if (res_scale > surface.res_scale &&
++                False(surface.flags & SurfaceFlagBits::ScaleLocked)) {
++                RescaleSurface(surface_id, surface.FitScale(res_scale), true, "reinterpret");
++            }
++            if (res_scale != surface.res_scale) {
++                if (res_scale > surface.res_scale) {
++                    NoteRefillFromAbove(surface, interval);
++                }
++                return false;
++            }
++        } else {
++            // scale_fixes=0: the old rule, a higher source lifts the destination whatever it is.
++            if (res_scale > surface.res_scale) {
++                RescaleSurface(surface_id, res_scale, true, "reinterpret");
++            }
++            // RescaleSurface refuses a render target (it would lose its framebuffer mid-draw):
++            // never copy a larger source extent past the destination's edge.
++            if (res_scale > surface.res_scale) {
++                NoteRefillFromAbove(surface, interval);
++                return false;
++            }
++        }
+         const auto src_rect = src_surface.GetScaledSubRect(copy_params);
+         const auto dst_rect = surface.GetScaledSubRect(copy_params);
++        // GammaOS: at a scale that is not whole, equal 3DS regions can differ by one scaled pixel
++        // (their edges round down at different places); the converters need equal sizes.
++        // scale_fixes=0 keeps the old copy only at whole scales, where it ran before: a source
++        // below native would fill part of the region, and a source one pixel wider than the
++        // destination rectangle can write past the destination image's edge.
++        const bool whole = res_scale.IsWhole() && surface.res_scale.IsWhole();
++        const bool same_size = src_rect.GetWidth() == dst_rect.GetWidth() &&
++                               src_rect.GetHeight() == dst_rect.GetHeight();
++        if ((GammaScaleProps::Fixes() || !whole) && !same_size) {
++            return false;
++        }
+         const TextureCopy reinterpret = {
+             .src_level = src_surface.LevelOf(addr),
+             .dst_level = surface.LevelOf(addr),
+@@ -1328,7 +2382,29 @@
+             .dst_offset = {dst_rect.left, dst_rect.bottom},
+             .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
+         };
+-        return runtime.Reinterpret(src_surface, surface, reinterpret);
++        if (src_surface.pixel_format == PixelFormat::D24S8) {
++            // The depth to colour conversion writes the colour surface as a storage image.
++            EnsureStorage(surface_id);
++        }
++        return runtime.Reinterpret(slot_surfaces[reinterpret_id], slot_surfaces[surface_id],
++                                   reinterpret);
++    }
++
++    // GammaOS: sys.gammaos.azahar_nano.alias_rule=0 is the rule as it was before Azahar
++    // 2127.0-rc5: a region last drawn to by a surface of another stride is the guest aliasing a
++    // texture, and is taken as valid without reading anything back. The two checks rc5 put in
++    // front of it send such a texture down the slow path instead (read the render target back
++    // from the GPU, upload it again): Luigi's Mansion: Dark Moon does that every frame, 1.6
++    // readbacks a frame and 8 to 11 fps where it ran at 21. Default 0; 1 = the rc5 checks.
++    static const int alias_rule = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.alias_rule", v);
++        return v[0] ? atoi(v) : 0;
++    }();
++    if (alias_rule == 0) {
++        const auto old_it = dirty_regions.find(interval);
++        return old_it != dirty_regions.end() && old_it->second &&
++               slot_surfaces[old_it->second].stride != surface.stride;
+     }
+ 
+     bool has_invalid = false;
+@@ -1359,13 +2435,29 @@
+     return slot_surfaces[it->second].stride != surface.stride;
+ }
+ 
++// GammaOS: every surface leaves the cache through UnregisterSurface, so its image is sentenced
++// and freed by the collector. ClearAll used to drop the page table alone: the surfaces stayed
++// registered in slot_surfaces with nothing to find or retire them, and since the renderer now
++// lives across save state loads (it was destroyed with the emulated system before) each save
++// left its whole working set of images behind in GPU memory, about 40 MB a save in Super Smash
++// Bros., held until the game was closed.
+ template <class T>
+ void RasterizerCache<T>::ClearAll(bool flush) {
+-    const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
+-    // Force flush all surfaces from the cache
+     if (flush) {
+         FlushRegion(0x0, 0xFFFFFFFF);
+     }
++    for (auto& [page, surfaces] : page_table) {
++        while (!surfaces.empty()) {
++            UnregisterSurface(surfaces.back());
++        }
++    }
++    DropPageState();
++}
++
++template <class T>
++void RasterizerCache<T>::DropPageState() {
++    ++cache_epoch;
++    const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
+     // Unmark all of the marked pages
+     for (auto& pair : RangeFromInterval(cached_pages, flush_interval)) {
+         const auto interval = pair.first & flush_interval;
+@@ -1380,6 +2472,7 @@
+     // Remove the whole cache without really looking at it.
+     cached_pages -= flush_interval;
+     dirty_regions.clear();
++    std::fill(unreadable_pages.begin(), unreadable_pages.end(), u64{0});
+     page_table.clear();
+ }
+ 
+@@ -1390,6 +2483,38 @@
+     }
+ 
+     const SurfaceInterval flush_interval(addr, addr + size);
++    // GammaOS: most calls (CPU and service memory access checks) touch memory with no dirty
++    // surface: leave before building the interval sets.
++    if (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end()) {
++        return;
++    }
++    // GammaOS direct writes: the stretch of memory about to be written back is first checked for
++    // bytes the guest wrote straight into open pages there, which are announced (invalidated
++    // here) before the GPU's copy can overwrite them (the Pokemon demo on the RG DS read a null
++    // out of its own heap after such a write back and jumped to 0). Only when a write back is
++    // due, and only over its own pages.
++    {
++        PAddr lo = 0xFFFFFFFF, hi = 0;
++        for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
++            if (flush_surface_id && surface_id != flush_surface_id) {
++                continue;
++            }
++            // (the whole surface, not just the interval: a download writes whole rows or tiles
++            // of it, and the interval alone let the Pokemon demo crash once in four runs)
++            const Surface& owner = slot_surfaces[surface_id];
++            lo = std::min<PAddr>(lo, owner.addr);
++            hi = std::max<PAddr>(hi, owner.end);
++        }
++        // Every open page is checked once a write back is due (not only those of the surfaces
++        // above): the form limited to the surfaces' own pages let the Pokemon demo crash once
++        // in four runs on the RG DS, where checking all of them before every flush ran 14 runs
++        // clean. What the check costs is now paid only when something is written back.
++        if (lo < hi && memory.AnnounceDirectWritesIn(0, 0xFFFFFFFF) &&
++            (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end())) {
++            return; // (what was due is invalidated now: nothing left to write back)
++        }
++    }
++    ++cache_epoch;
+     SurfaceRegions flushed_intervals;
+ 
+     for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
+@@ -1427,7 +2552,40 @@
+     }
+ 
+     // Reset dirty regions
+-    dirty_regions -= flushed_intervals;
++    if (!flushed_intervals.empty()) {
++        dirty_regions -= flushed_intervals;
++        for (const auto& interval : flushed_intervals) {
++            UpdateReadablePages(interval.lower(), interval.upper());
++        }
++    }
++}
++
++template <class T>
++void RasterizerCache<T>::UpdateReadablePages(PAddr lo, PAddr hi, bool known_dirty) {
++    if (hi <= lo) {
++        return;
++    }
++    const PAddr first = lo & ~Memory::CITRA_PAGE_MASK;
++    const u64 last = (u64{hi} + Memory::CITRA_PAGE_MASK) & ~u64{Memory::CITRA_PAGE_MASK};
++    // (the pages' view changes go out together: one mapping call per run, one word to the native
++    // helper; page by page they took a fifth of the GPU worker on the RG DS, an mmap each)
++    const Memory::MemorySystem::PageBatch batch;
++    for (u64 page = first; page < last; page += Memory::CITRA_PAGE_SIZE) {
++        const u64 index = page >> Memory::CITRA_PAGE_BITS;
++        u64& word = unreadable_pages[index >> 6];
++        const u64 bit = u64{1} << (index & 63);
++        bool readable = false;
++        if (!known_dirty) {
++            const SurfaceInterval page_interval(
++                static_cast<PAddr>(page), static_cast<PAddr>(page + Memory::CITRA_PAGE_SIZE));
++            readable = dirty_regions.find(page_interval) == dirty_regions.end();
++        }
++        if (((word & bit) == 0) == readable) {
++            continue;
++        }
++        word ^= bit;
++        memory.RasterizerMarkPageReadable(static_cast<PAddr>(page), readable);
++    }
+ }
+ 
+ template <class T>
+@@ -1440,6 +2598,29 @@
+     if (size == 0) [[unlikely]] {
+         return;
+     }
++    if (region_owner_id) {
++        // (before the repeat test below: the content changed even when the marks do not)
++        slot_surfaces[region_owner_id].NoteWrite();
++    }
++    // GammaOS: every draw invalidates its render targets' drawn region again. When the region
++    // lies inside one this owner invalidated before, and nothing in the cache changed since
++    // (cache_epoch: validation, upload, download, flush, register, unregister, mirrors), the
++    // result is the same: the owner is valid there, every other surface is invalid there, the
++    // dirty region and the readable pages are set. Skip the repeat.
++    if (region_owner_id && fresh_fills.empty()) {
++        for (const InvalidateMemo& m : invalidate_memo) {
++            if (m.owner == region_owner_id && m.epoch == cache_epoch && addr >= m.lo &&
++                addr + size <= m.hi) {
++                return;
++            }
++        }
++    }
++    // GammaOS stereo twins: a fill is no longer fresh once anything else writes into it.
++    if (!fresh_fills.empty()) {
++        std::erase_if(fresh_fills, [&](const FreshFill& f) {
++            return addr < f.end && f.start < addr + size;
++        });
++    }
+ 
+     const SurfaceInterval invalid_interval(addr, addr + size);
+ 
+@@ -1464,7 +2645,18 @@
+             return;
+         }
+         const auto interval = surface.GetInterval() & invalid_interval;
+-        surface.MarkInvalid(interval);
++        // Only a change in validity matters to the lookup memos: games invalidate the same
++        // aliasing surfaces again with every draw into a render target.
++        // persist.gammaos.azahar_nano.inv_skip=0 marks and counts every invalidation again.
++        static const bool inv_skip = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("persist.gammaos.azahar_nano.inv_skip", v);
++            return v[0] != '0';
++        }();
++        if (!inv_skip || !surface.IsRegionInvalid(interval)) {
++            surface.MarkInvalid(interval);
++            ++cache_epoch; // a texture lookup must validate it again
++        }
+         if (!surface.IsFullyInvalid()) {
+             return;
+         }
+@@ -1473,13 +2665,37 @@
+ 
+     if (region_owner_id) {
+         dirty_regions.set({invalid_interval, region_owner_id});
+-    } else {
++        UpdateReadablePages(invalid_interval.lower(), invalid_interval.upper(), true);
++    } else if (dirty_regions.find(invalid_interval) != dirty_regions.end()) {
+         dirty_regions.erase(invalid_interval);
++        UpdateReadablePages(invalid_interval.lower(), invalid_interval.upper());
+     }
+ 
+     for (const SurfaceId surface_id : remove_surfaces) {
+         UnregisterSurface(surface_id);
+     }
++
++    // Memos this invalidation overlaps are no longer what they recorded.
++    const PAddr end = addr + size;
++    for (InvalidateMemo& m : invalidate_memo) {
++        if (m.lo < end && addr < m.hi) {
++            m.epoch = ~0ull;
++        }
++    }
++    if (region_owner_id) {
++        InvalidateMemo* slot = &invalidate_memo[0];
++        for (InvalidateMemo& m : invalidate_memo) {
++            if (m.owner == region_owner_id || m.epoch != cache_epoch) {
++                slot = &m;
++                break;
++            }
++        }
++        if (slot->owner != region_owner_id && slot->epoch == cache_epoch) {
++            // All slots live: replace round robin.
++            slot = &invalidate_memo[invalidate_memo_next++ % invalidate_memo.size()];
++        }
++        *slot = InvalidateMemo{addr, end, region_owner_id, cache_epoch};
++    }
+ }
+ 
+ template <class T>
+@@ -1504,15 +2720,26 @@
+         if (it != sentenced.end()) {
+             const SurfaceId surface_id = it->first;
+             sentenced.erase(it);
++            Vulkan::GammaStats::Add(Vulkan::GammaStats::SurfacesRecycled);
+             return surface_id;
+         }
+-        return slot_surfaces.insert(runtime, params, initial_flags);
++        const SurfaceId new_id = slot_surfaces.insert(runtime, params, initial_flags);
++        if (ScaleLogLine(ScaleLogKind::NewSurface)) {
++            LOG_INFO(Render, "scale: new {:08X}-{:08X} {}x{} fmt {} tiled {} levels {} at {}x",
++                     params.addr, params.end, params.width, params.height,
++                     static_cast<u32>(params.pixel_format), params.is_tiled ? 1 : 0,
++                     params.levels, params.res_scale.ToFloat());
++        }
++        return new_id;
+     }();
+     Surface& surface = slot_surfaces[surface_id];
+-    if ((params.res_scale > surface.res_scale) || (params.sample_count > surface.sample_count)) {
+-        // Texture is going to be upscaled, remove any previous framebuffer references
+-        RemoveFramebuffers(surface_id);
+-        surface.ScaleUp(params.res_scale, params.sample_count);
++    // GammaOS: a recycled surface starts unlocked; its next use as a render target locks it again.
++    surface.flags &= ~SurfaceFlagBits::ScaleLocked;
++    if (params.res_scale > surface.res_scale || params.sample_count > surface.sample_count) {
++        // GammaOS: the whole surface is marked invalid below, so the new image gets no content
++        // (the stale one used to be blitted into it first).
++        RescaleSurface(surface_id, std::max(params.res_scale, surface.res_scale), false,
++                       "recycle", std::max(params.sample_count, surface.sample_count));
+     }
+     surface.MarkInvalid(surface.GetInterval());
+     return surface_id;
+@@ -1520,11 +2747,13 @@
+ 
+ template <class T>
+ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
++    ++cache_epoch;
+     Surface& surface = slot_surfaces[surface_id];
+     ASSERT_MSG(False(surface.flags & SurfaceFlagBits::Registered),
+                "Trying to register an already registered surface");
+ 
+     surface.flags |= SurfaceFlagBits::Registered;
++    memory.RasterizerNoteSurfaceBytes(surface.addr, surface.size, 1);
+     UpdatePagesCachedCount(surface.addr, surface.size, 1);
+     ForEachPage(surface.addr, surface.size,
+                 [this, surface_id](u64 page) { page_table[page].push_back(surface_id); });
+@@ -1532,11 +2761,13 @@
+ 
+ template <class T>
+ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
++    ++cache_epoch;
+     Surface& surface = slot_surfaces[surface_id];
+     ASSERT_MSG(True(surface.flags & SurfaceFlagBits::Registered),
+                "Trying to unregister an already unregistered surface");
+ 
+     surface.flags &= ~SurfaceFlagBits::Registered;
++    memory.RasterizerNoteSurfaceBytes(surface.addr, surface.size, -1);
+     UpdatePagesCachedCount(surface.addr, surface.size, -1);
+     ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
+         const auto page_it = page_table.find(page);
+@@ -1564,6 +2795,143 @@
+ }
+ 
+ template <class T>
++void RasterizerCache<T>::ResetForLoad() {
++    for (auto& [page, surfaces] : page_table) {
++        while (!surfaces.empty()) {
++            UnregisterSurface(surfaces.back());
++        }
++    }
++    ClearAll(false);
++    fb_memo.epoch = ~0ull;
++    // GammaOS per-screen resolution: the records stay (a state of the same game uses the same
++    // memory), this frame's lists go.
++    if (attr.Active()) {
++        attr.ResetFrame();
++    }
++    runtime.Finish();
++    RunGarbageCollector();
++}
++
++template <class T>
++void RasterizerCache<T>::NoteScreenShown(bool bottom, PAddr addr, u32 size) {
++    if (!attr.Active() || addr == 0 || size == 0) {
++        return;
++    }
++    const PAddr end = static_cast<PAddr>(std::min<u64>(u64{addr} + size, 0xFFFFFFFFull));
++    attr.Root(bottom ? ScreenAttribution::kBottom : ScreenAttribution::kTop, {addr, end});
++}
++
++/// GammaOS per-screen resolution: the promotions the attribution decided at the end of a frame
++/// (and the evening out of records merged from two scales). Every render target over a record's
++/// memory that is not at the new scale is replaced by a new one at it, filled from the old one by
++/// the ordinary validation (a resampling blit, ScaleLocked), which takes over the old one's dirty
++/// memory; the old one is unregistered at once, so no lookup that ranks the higher scale first
++/// meets a stale sibling. Between frames no FramebufferHelper is alive, and the work is the kind
++/// draws record (allocations, blits, unregistering into the sentenced list), so no idle worker is
++/// needed. Changes are taken whole and in order until the new scaled images would pass 32 MiB in
++/// this tick (one larger change is still done alone): a record half at each scale would make its
++/// lookups miss and create siblings every frame. The rest is decided again next tick.
++template <class T>
++void RasterizerCache<T>::ApplyScaleChanges(std::span<const ScreenAttribution::Change> changes) {
++    if (changes.empty()) {
++        return;
++    }
++    applying_scale_changes = true;
++    SCOPE_EXIT({ applying_scale_changes = false; });
++    const auto overlaps_mirror = [this](std::span<const AttrIv> spans) {
++        const std::array<AttrIv, 4> buffers{
++            AttrIv{mirror.canon_color, mirror.canon_color + mirror.color_size},
++            AttrIv{mirror.mirror_color, mirror.mirror_color + mirror.color_size},
++            AttrIv{mirror.canon_depth, mirror.canon_depth + mirror.depth_size},
++            AttrIv{mirror.mirror_depth, mirror.mirror_depth + mirror.depth_size},
++        };
++        return std::any_of(spans.begin(), spans.end(), [&](const AttrIv& s) {
++            return std::any_of(buffers.begin(), buffers.end(),
++                               [&](const AttrIv& b) { return b.Overlaps(s); });
++        });
++    };
++    u64 bytes_this_tick = 0;
++    boost::container::small_vector<SurfaceId, 16> old_ids;
++    for (const ScreenAttribution::Change& change : changes) {
++        const auto spans = attr.SpansOf(change.record);
++        // The stereo mirror ends at its old scale first (TwinTargets starts it again at the new
++        // one); this may create or drop surfaces, so it comes before the collection below.
++        if (mirror.active && overlaps_mirror(spans)) {
++            MaterializeMirror();
++        }
++        old_ids.clear();
++        u64 bytes = 0;
++        for (const AttrIv& span : spans) {
++            ForEachSurfaceInRegion(span.lo, span.hi - span.lo, [&](SurfaceId id, Surface& s) {
++                if (False(s.flags & SurfaceFlagBits::RenderTarget) ||
++                    s.type == SurfaceType::Fill || s.IsCustom() || s.res_scale == change.to ||
++                    std::find(old_ids.begin(), old_ids.end(), id) != old_ids.end()) {
++                    return;
++                }
++                old_ids.push_back(id);
++                bytes += u64{change.to.Edge(s.width)} * change.to.Edge(s.height) *
++                         s.GetInternalBytesPerPixel();
++            });
++        }
++        if (bytes_this_tick != 0 &&
++            bytes_this_tick + bytes > ScreenAttribution::kReplaceBudgetBytes) {
++            break;
++        }
++        bytes_this_tick += bytes;
++        u32 replaced = 0;
++        for (const SurfaceId old_id : old_ids) {
++            if (slot_surfaces[old_id].IsFullyInvalid()) {
++                // Nothing to carry over: it just goes.
++                RemoveFramebuffers(old_id);
++                UnregisterSurface(old_id);
++                continue;
++            }
++            ReplaceSurface(old_id, change.to);
++            ++replaced;
++        }
++        attr.Commit(change, replaced, bytes);
++    }
++    fb_memo.epoch = ~0ull;
++}
++
++template <class T>
++void RasterizerCache<T>::ReplaceSurface(SurfaceId old_id, ResScale scale) {
++    // Copies: CreateSurface may grow slot_surfaces, so no reference is held across it.
++    SurfaceParams params = slot_surfaces[old_id];
++    const SurfaceInterval old_interval = params.GetInterval();
++    const SurfaceFlagBits shadow = slot_surfaces[old_id].flags & SurfaceFlagBits::ShadowSource;
++    SurfaceRegions valid{old_interval};
++    valid -= slot_surfaces[old_id].invalid_regions;
++    params.res_scale = scale;
++
++    // A recycled surface keeps its old flags and comes back unlocked: lock it as the render
++    // target it is, and keep a shadow map's ShadowSource (its blits must stay NEAREST).
++    const SurfaceId new_id = CreateSurface(
++        params, SurfaceFlagBits::RenderTarget | SurfaceFlagBits::ScaleLocked | shadow);
++    slot_surfaces[new_id].flags |=
++        SurfaceFlagBits::RenderTarget | SurfaceFlagBits::ScaleLocked | shadow;
++    RegisterSurface(new_id);
++    // The content: whatever the old surface holds valid, by the ordinary validation (it finds
++    // the old surface as the source and blits it to the new scale).
++    for (const SurfaceInterval& v : valid) {
++        ValidateSurface(new_id, v.lower(), static_cast<u32>(boost::icl::length(v)));
++    }
++    // The old surface's dirty memory now belongs to the new one (an unregistered surface must own
++    // none: FlushRegion reads the owner).
++    boost::container::small_vector<SurfaceInterval, 8> owned;
++    for (const auto& [interval, owner] : RangeFromInterval(dirty_regions, old_interval)) {
++        if (owner == old_id) {
++            owned.push_back(interval & old_interval);
++        }
++    }
++    for (const SurfaceInterval& interval : owned) {
++        dirty_regions.set({interval, new_id});
++    }
++    RemoveFramebuffers(old_id);
++    UnregisterSurface(old_id);
++}
++
++template <class T>
+ void RasterizerCache<T>::UnregisterAll() {
+     FlushAll();
+     for (auto& [page, surfaces] : page_table) {
+@@ -1599,6 +2967,13 @@
+ 
+         if (delta > 0 && count == delta) {
+             memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, true);
++            // The memory system just made these pages readable: record that, then re-check.
++            for (u64 page = interval_start_addr; page < interval_end_addr;
++                 page += Memory::CITRA_PAGE_SIZE) {
++                const u64 index = page >> Memory::CITRA_PAGE_BITS;
++                unreadable_pages[index >> 6] &= ~(u64{1} << (index & 63));
++            }
++            UpdateReadablePages(interval_start_addr, interval_end_addr);
+         } else if (delta < 0 && count == -delta) {
+             memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, false);
+         } else {
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -15,6 +15,7 @@
+ 
+ #include "video_core/rasterizer_cache/framebuffer_base.h"
+ #include "video_core/rasterizer_cache/sampler_params.h"
++#include "video_core/rasterizer_cache/screen_attribution.h"
+ #include "video_core/rasterizer_cache/surface_params.h"
+ #include "video_core/rasterizer_cache/texture_cube.h"
+ 
+@@ -54,6 +55,17 @@
+ 
+ DECLARE_ENUM_FLAG_OPERATORS(MatchFlags);
+ 
++/// GammaOS: what the cache takes from the settings once per frame tick. The rasterizer samples it
++/// once (SampleFramePolicy) and hands the same value to TickFrameNeedsIdleWorker and TickFrame:
++/// two separate reads could see a settings reload in between and drop every surface without the
++/// idle worker the first call asked for.
++struct FramePolicy {
++    ResScale n;                      ///< the internal resolution scale of the frame
++    ScreenScales scales;             ///< the scale of each 3DS screen (ScreenScalesFor(n))
++    Settings::TextureFilter filter;  ///< the texture filter
++    bool custom;                     ///< custom textures on
++};
++
+ class CustomTexManager;
+ class RendererBase;
+ enum class SurfaceFlagBits : u32;
+@@ -81,12 +93,42 @@
+                              Runtime& runtime, Pica::RegsInternal& regs, RendererBase& renderer);
+     ~RasterizerCache();
+ 
++    /// GammaOS: reads the frame policy from the renderer and the settings (once per tick).
++    FramePolicy SampleFramePolicy();
++
+     /// Notify the cache that a new frame has been queued
+-    void TickFrame();
++    void TickFrame(const FramePolicy& policy);
++
++    /// GammaOS: the screen scales the cache latched at its last tick: the scales of the frame
++    /// being presented (the live setting may already differ).
++    ScreenScales FrameScreenScales() const noexcept {
++        return frame_scales;
++    }
++
++    /// GammaOS: counts the downloads that wrote guest memory (surface flushes and fills), so a
++    /// caller can tell that guest memory did not change in between.
++    u64 GuestWrites() const noexcept {
++        return guest_writes;
++    }
++
++    /// GammaOS: changes whenever a lookup could return something different (surfaces validated,
++    /// uploaded, invalidated, registered, unregistered...). Callers memoize lookups on it.
++    u64 Epoch() const noexcept {
++        return cache_epoch;
++    }
++
++    /// GammaOS: true when the next TickFrame may drop every surface or upload custom textures,
++    /// which needs the worker thread idle. Plain garbage collection does not: it only deletes
++    /// surfaces whose last use the GPU has already completed.
++    bool TickFrameNeedsIdleWorker(const FramePolicy& policy) const;
+ 
+     /// Perform hardware accelerated texture copy according to the provided configuration
+     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
+ 
++    /// GammaOS: GPU path for a gapless texture copy whose source lies in GPU-modified tiled
++    /// surface memory but does not start on a tile row (see the definition).
++    bool AccelerateTiledByteCopy(PAddr src_addr, PAddr dst_addr, u32 size);
++
+     /// Perform hardware accelerated display transfer according to the provided configuration
+     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config);
+ 
+@@ -98,10 +140,35 @@
+ 
+     /// Returns a reference to the sampler object matching the provided configuration
+     Sampler& GetSampler(const Pica::TexturingRegs::TextureConfig& config);
++
++    /// GammaOS stereo twins. Two eye buffers (colour + depth each) that are known to hold the
++    /// same content can take a pair of identical draws as one draw into the canonical pair.
++    /// TwinTargets returns the canonical colour/depth addresses to draw into when the draw
++    /// from (cur_color, cur_depth) and its twin to (next_color, next_depth) qualify: the pair
++    /// is already mirrored, or all four buffers were freshly filled with matching values.
++    bool TwinTargets(PAddr cur_color, PAddr cur_depth, PAddr next_color, PAddr next_depth,
++                     u32 color_size, u32 depth_size, std::span<const PAddr> textures,
++                     PAddr& canon_color, PAddr& canon_depth);
++    /// While set, draws into the mirrored buffers do not end the mirror.
++    void SetTwinDraw(bool active) {
++        twin_draw = active;
++    }
++    /// Any access to the mirror buffers, or a write to the canonical ones, ends the mirror:
++    /// the canonical content is copied over first. Called by every cache entry point.
++    void MirrorAccess(PAddr addr, u32 size, bool write) {
++        // Called on every flush/invalidate (CPU memory access checks): keep the common case,
++        // no mirror, to one test.
++        if (mirror.active) [[unlikely]] {
++            MirrorAccessSlow(addr, size, write);
++        }
++    }
++    void MirrorAccessSlow(PAddr addr, u32 size, bool write);
++    /// Count of twin draws drawn once and of mirror copies (stats).
++    u32 TakeTwinStats(u32& copies);
+     Sampler& GetSampler(SamplerId sampler_id);
+ 
+     /// Copy one surface's region to another
+-    void CopySurface(Surface& src_surface, Surface& dst_surface, SurfaceInterval copy_interval);
++    void CopySurface(Surface& src_surface, SurfaceId dst_id, SurfaceInterval copy_interval);
+ 
+     /// Load a texture from 3DS memory to OpenGL and cache it (if not already cached)
+     SurfaceId GetSurface(const SurfaceParams& params, ScaleMatch match_res_scale,
+@@ -115,6 +182,13 @@
+ 
+     /// Get a surface based on the texture configuration
+     Surface& GetTextureSurface(const Pica::TexturingRegs::FullTextureConfig& config);
++
++    /// GammaOS: as GetTextureSurface, for a texture read through its storage view (shadow maps).
++    Surface& GetStorageTextureSurface(const Pica::TexturingRegs::FullTextureConfig& config);
++
++    /// GammaOS: gives the surface the storage view it lacks (Surface::EnsureStorage) and drops
++    /// what referenced its old images.
++    void EnsureStorage(SurfaceId surface_id);
+     SurfaceId GetTextureSurface(const Pica::Texture::TextureInfo& info, u32 max_level = 0);
+ 
+     /// Get a texture cube based on the texture configuration
+@@ -123,8 +197,16 @@
+     /// Get the color and depth surfaces based on the framebuffer configuration
+     FramebufferHelper<T> GetFramebufferSurfaces(bool using_color_fb, bool using_depth_fb);
+ 
++    /// GammaOS: the surface a texture copy reads, the scaled rectangle it reads and the same
++    /// rectangle in 3DS pixels (so nothing divides the scaled one back).
++    struct TexCopyMatch {
++        SurfaceId id;
++        Common::Rectangle<u32> rect;
++        Common::Rectangle<u32> unscaled;
++    };
++
+     /// Get a surface that matches a "texture copy" display transfer config
+-    SurfaceRect_Tuple GetTexCopySurface(const SurfaceParams& params);
++    TexCopyMatch GetTexCopySurface(const SurfaceParams& params);
+ 
+     /// Write any cached resources overlapping the region back to memory (if dirty)
+     void FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface = {});
+@@ -138,6 +220,21 @@
+     /// Clear all cached resources tracked by this cache manager
+     void ClearAll(bool flush);
+ 
++    /// GammaOS: forgets every page and dirty region without unregistering anything (ClearAll's
++    /// last step, and the destructor's whole work).
++    void DropPageState();
++
++    /// GammaOS per-screen resolution: a screen (bottom, else top) shows [addr, addr + size) at
++    /// this vblank. The renderer notes it from its own registers (the rasterizer's copy is stale
++    /// under gpu_split).
++    void NoteScreenShown(bool bottom, PAddr addr, u32 size);
++
++    /// GammaOS per-screen resolution: the draw in progress ended (FramebufferHelper), so a texture
++    /// lookup outside a draw never records a texture edge.
++    void ClearCurrentTarget() noexcept {
++        attr.ClearCurrentTarget();
++    }
++
+ private:
+     /// Iterate over all page indices in a range
+     template <typename Func>
+@@ -166,10 +263,82 @@
+ 
+     /// Unregisters sentenced surfaces that have surpassed the destruction threshold.
+     void RunGarbageCollector();
++    /// GammaOS: keeps the sampled textures under a memory budget on low memory devices.
++    void EnforceTextureBudget();
+ 
+     /// Removes any framebuffers that reference the provided surface_id.
+     void RemoveFramebuffers(SurfaceId surface_id);
+ 
++    /// GammaOS: the scale render targets and the stereo mirror are created at.
++    ResScale TargetScale() const noexcept;
++
++    /// GammaOS: the scale textures load at. The texture filters upscale, so a filtered texture
++    /// follows the internal resolution but never goes below native.
++    ResScale TextureScale() const noexcept;
++
++    /// GammaOS: copies one surface's rectangle to another's, by a blit when the sizes differ.
++    void CopyRegion(Surface& src, Surface& dst, u32 src_level, u32 dst_level,
++                    const Common::Rectangle<u32>& src_rect, const Common::Rectangle<u32>& dst_rect);
++
++    /// GammaOS: moves a surface to another scale (see the definition). `why` names the caller
++    /// in the scale_log line: copy, reinterpret or recycle.
++    void RescaleSurface(SurfaceId surface_id, ResScale scale, bool keep_content, const char* why,
++                        u8 samples = 0);
++
++    /// GammaOS: the surface a display transfer, texture copy or tiled byte copy writes (see the
++    /// definition); sets dst_params.res_scale to its scale.
++    SurfaceId CopyDestination(SurfaceParams& dst_params, ResScale src_scale, bool load_if_create);
++
++    /// GammaOS: true when a texture copy or tiled byte copy whose two rectangles differ in size
++    /// is resampled by a blit rather than left to the CPU (see the definition).
++    bool ResampleCopy(const Surface& src, const Surface& dst) const;
++
++    /// GammaOS: counts a render target filled by a blit from a surface at another scale, for
++    /// scale_log (every 256th is logged: a steady rate is the churn ScaleLocked prevents).
++    void NoteLockedBlit(const Surface& src, const Surface& dst);
++
++    /// GammaOS: true while both screens render at one scale of 1x or more. Every render target is
++    /// then at that scale and every other surface at or below it: the only case the code before
++    /// quarter steps and per-screen scales ran.
++    bool OneScale() const noexcept;
++
++    /// GammaOS per-screen resolution: moves the render targets of each record the attribution
++    /// promoted to its new scale by replacing their surfaces (see the definition).
++    void ApplyScaleChanges(std::span<const ScreenAttribution::Change> changes);
++
++    /// GammaOS per-screen resolution: replaces one render target surface by one at `scale`
++    /// holding the same content.
++    void ReplaceSurface(SurfaceId old_id, ResScale scale);
++
++    /// GammaOS per-screen resolution: hook 4, a draw samples GPU-written memory.
++    void NoteTextureEdge(const SurfaceParams& params, SurfaceId surface_id);
++
++    /// GammaOS per-screen resolution: a render target filled from a higher scale (see the
++    /// definition).
++    void NoteRefillFromAbove(const Surface& surface, const SurfaceInterval& interval);
++
++    /// GammaOS: the kinds of scale_log line, each with its own budget (see ScaleLogLine).
++    enum class ScaleLogKind : u32 {
++        InexactCopy,
++        ZeroExtent,
++        NewSurface,
++        Rescale,
++        RescaleRefused,
++        DepthDropped,
++        LockedBlit,
++        Count,
++    };
++
++    /// GammaOS: true when scale_log is on and this kind has lines left: at most 300 of each kind
++    /// between two internal resolution changes, so a busy game cannot flood the log.
++    bool ScaleLogLine(ScaleLogKind kind);
++
++public:
++    /// GammaOS: unregisters every surface without flushing it (save state load).
++    void ResetForLoad();
++
++private:
++
+     /// Removes any references of the provided surface id from cached texture cubes.
+     void RemoveTextureCubeFace(SurfaceId surface_id);
+ 
+@@ -192,7 +361,7 @@
+     void DownloadFillSurface(Surface& surface, SurfaceInterval interval);
+ 
+     /// Attempt to find a reinterpretable surface in the cache and use it to copy for validation
+-    bool ValidateByReinterpretation(Surface& surface, SurfaceParams params,
++    bool ValidateByReinterpretation(SurfaceId surface_id, Surface& surface, SurfaceParams params,
+                                     const SurfaceInterval& interval);
+ 
+     /// Create a new surface
+@@ -210,6 +379,11 @@
+     /// Increase/decrease the number of surface in pages touching the specified region
+     void UpdatePagesCachedCount(PAddr addr, u32 size, int delta);
+ 
++    /// GammaOS: re-evaluates, for every page touching [lo, hi), whether CPU reads may skip the
++    /// flush (no dirty region overlaps the page) and tells the memory system when that changes.
++    /// `known_dirty` skips the lookup when the caller just marked the whole range dirty.
++    void UpdateReadablePages(PAddr lo, PAddr hi, bool known_dirty = false);
++
+ private:
+     Memory::MemorySystem& memory;
+     CustomTexManager& custom_tex_manager;
+@@ -220,18 +394,93 @@
+     tsl::robin_pg_map<u64, std::vector<SurfaceId>, Common::IdentityHash<u64>> page_table;
+     std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
+     std::unordered_map<SamplerParams, SamplerId> samplers;
+-    std::list<std::pair<SurfaceId, u64>> sentenced;
++    // GammaOS: a sentenced surface also remembers the collector frame in which the
++    // GPU was first seen done with it, so it can stay recyclable for a few frames.
++    struct SentencedSurface {
++        SentencedSurface(SurfaceId id, u64 tick) : first{id}, second{tick} {}
++        SurfaceId first;
++        u64 second;     // resource tick of its last use
++        u64 idle_since = 0; // collector frame it became idle in (0 = still in use)
++    };
++    std::list<SentencedSurface> sentenced;
++    u64 gc_frame = 1;
+     Common::SlotVector<Surface> slot_surfaces;
+     Common::SlotVector<Sampler> slot_samplers;
+     Common::SlotVector<Framebuffer> slot_framebuffers;
+     SurfaceMap dirty_regions;
++    /// GammaOS: one bit per physical page, set while the memory system has the page marked as
++    /// not directly readable by the JIT (see UpdateReadablePages).
++    std::vector<u64> unreadable_pages = std::vector<u64>((u64{1} << 20) / 64);
+     PageMap cached_pages;
+-    u32 resolution_scale_factor;
++    /// GammaOS: the internal resolution scale latched at the last tick (FramePolicy::n), and the
++    /// scale of each 3DS screen latched with it. Lookups read these, never the live setting.
++    ResScale resolution_scale{};
++    ScreenScales frame_scales{};
+     u8 sample_count;
++    u32 inexact_copies = 0;
++    u32 locked_blits = 0; ///< GammaOS: blits into a render target from another scale (scale_log)
++    std::array<u32, static_cast<std::size_t>(ScaleLogKind::Count)> scale_log_lines{};
+     FramebufferParams fb_params;
++    // GammaOS stereo twins (see TwinTargets).
++    struct FreshFill {
++        PAddr start;
++        PAddr end;
++        u32 value;
++        u32 mode;   // fill width: 16, 24 or 32 bit
++    };
++    std::vector<FreshFill> fresh_fills;
++    /// GammaOS: render target invalidations already done (see InvalidateRegion).
++    struct InvalidateMemo {
++        PAddr lo = 0;
++        PAddr hi = 0;
++        SurfaceId owner{};
++        u64 epoch = ~0ull;
++    };
++    /// GammaOS: the previous GetFramebufferSurfaces result, valid while its inputs and the
++    /// cache epoch are unchanged (the lookups and validations would repeat exactly).
++    struct FramebufferMemo {
++        Pica::FramebufferRegs::FramebufferConfig config{};
++        Common::Rectangle<u32> viewport{};
++        u64 epoch = ~0ull;
++        ResScale res_scale{};
++        bool using_color = false;
++        bool using_depth = false;
++        bool shadow = false;
++        FramebufferId fb_id{};
++        Common::Rectangle<u32> fb_rect{}; ///< the framebuffer in its surfaces, in 3DS pixels
++        /// GammaOS per-screen resolution: the attribution's epoch the result holds for (it moves
++        /// with every scale change of a record), the request's memory (the current target of a
++        /// hit) and the records it touched (a hit in a later frame still uses them).
++        u64 attr_epoch = 0;
++        AttrIv color_iv{};
++        AttrIv depth_iv{};
++        ScreenAttribution::Touched attr_touched{};
++    };
++    FramebufferMemo fb_memo{};
++    std::array<InvalidateMemo, 4> invalidate_memo{};
++    u32 invalidate_memo_next = 0;
++    u64 cache_epoch = 0;
++    u64 guest_writes = 0;
++    struct Mirror {
++        bool active = false;
++        PAddr canon_color = 0, canon_depth = 0, mirror_color = 0, mirror_depth = 0;
++        u32 color_size = 0, depth_size = 0;
++        SurfaceParams color_params{};   // canonical colour surface (address set per copy)
++        SurfaceParams depth_params{};
++    } mirror;
++    bool twin_draw = false;
++    bool in_materialize = false;
++    bool mirror_dirty = false;   // the canonical buffers took twin draws since the last copy
++    u32 twin_pairs = 0, mirror_copies = 0;
++    const FreshFill* FindFreshFill(PAddr start, u32 size) const;
++    void MaterializeMirror();
+     Settings::TextureFilter filter;
+     bool dump_textures;
+     bool use_custom_textures;
++    /// GammaOS per-screen resolution (see ScreenAttribution). Idle while both screens render at
++    /// one scale: every hook is then one test of attr.Active().
++    ScreenAttribution attr;
++    bool applying_scale_changes = false; ///< ApplyScaleChanges runs: its blits are not churn
+ };
+ 
+ } // namespace VideoCore
+--- a/src/video_core/rasterizer_cache/surface_base.h
++++ b/src/video_core/rasterizer_cache/surface_base.h
+@@ -21,6 +21,7 @@
+     Custom = 1 << 3,       ///< Surface texture has been replaced with a custom texture.
+     ShadowSource = 1 << 4, ///< Surface is used as a shadow source.
+     RenderTarget = 1 << 5, ///< Surface was a render target.
++    ScaleLocked = 1 << 6,  ///< GammaOS: its scale was chosen for it; validation never rescales it.
+ };
+ DECLARE_ENUM_FLAG_OPERATORS(SurfaceFlagBits);
+ 
+@@ -56,6 +57,16 @@
+         return modification_tick;
+     }
+ 
++    /// GammaOS: counts every write into this surface as its region's owner (a draw, a transfer,
++    /// a fill), also the ones InvalidateRegion finds nothing left to mark for, which leave
++    /// ModificationTick as it is. Read by the unchanged panel test of the present.
++    u64 WriteSerial() const noexcept {
++        return write_serial;
++    }
++    void NoteWrite() noexcept {
++        write_serial++;
++    }
++
+     bool IsCustom() const noexcept {
+         return True(flags & SurfaceFlagBits::Custom) && custom_format != CustomPixelFormat::Invalid;
+     }
+@@ -69,6 +80,11 @@
+         modification_tick++;
+     }
+ 
++    /// GammaOS: true when every byte of `interval` is already invalid.
++    bool IsRegionInvalid(SurfaceInterval interval) const {
++        return boost::icl::contains(invalid_regions, interval);
++    }
++
+     void MarkInvalid(SurfaceInterval interval) {
+         invalid_regions.insert(interval);
+         modification_tick++;
+@@ -90,6 +106,8 @@
+     u32 fill_size = 0;
+     std::array<u8, 4> fill_data{};
+     u64 modification_tick = 1;
++    u64 write_serial = 0;
++    u64 last_use_frame = 0; ///< GammaOS: the collector frame a texture lookup last returned it
+ };
+ 
+ } // namespace VideoCore
+--- a/src/video_core/rasterizer_cache/surface_params.cpp
++++ b/src/video_core/rasterizer_cache/surface_params.cpp
+@@ -98,7 +98,7 @@
+ }
+ 
+ Common::Rectangle<u32> SurfaceParams::GetScaledSubRect(const SurfaceParams& sub_surface) const {
+-    return GetSubRect(sub_surface) * res_scale;
++    return res_scale.Rect(GetSubRect(sub_surface));
+ }
+ 
+ SurfaceParams SurfaceParams::FromInterval(SurfaceInterval interval) const {
+--- a/src/video_core/rasterizer_cache/surface_params.h
++++ b/src/video_core/rasterizer_cache/surface_params.h
+@@ -8,6 +8,7 @@
+ #include "common/math_util.h"
+ #include "video_core/custom_textures/custom_format.h"
+ #include "video_core/rasterizer_cache/pixel_format.h"
++#include "video_core/rasterizer_cache/res_scale.h"
+ 
+ namespace VideoCore {
+ 
+@@ -64,11 +65,11 @@
+     }
+ 
+     [[nodiscard]] u32 GetScaledWidth() const noexcept {
+-        return width * res_scale;
++        return res_scale.Edge(width);
+     }
+ 
+     [[nodiscard]] u32 GetScaledHeight() const noexcept {
+-        return height * res_scale;
++        return res_scale.Edge(height);
+     }
+ 
+     [[nodiscard]] u8 GetSampleCount() const noexcept {
+@@ -91,6 +92,14 @@
+         return pixels * GetFormatBpp() / 8;
+     }
+ 
++    /// GammaOS: the scale a surface with these params takes when `want` is asked for. Linear
++    /// surfaces start sub-rectangles on any pixel: below native a one pixel strip would map to no
++    /// scaled pixel at all, so they stay at 1x. Tiled surfaces take any quarter step (all their
++    /// edges are multiples of 8).
++    [[nodiscard]] ResScale FitScale(ResScale want) const noexcept {
++        return want.IsBelowNative() && !is_tiled ? ResScale{} : want;
++    }
++
+ private:
+     /// Computes the offset of each mipmap level
+     void CalculateMipLevelOffsets();
+@@ -107,7 +116,7 @@
+     u32 height = 0;
+     u32 stride = 0;
+     u32 levels = 1;
+-    u32 res_scale = 1;
++    ResScale res_scale{};
+     u8 sample_count = 1;
+ 
+     bool is_tiled = false;

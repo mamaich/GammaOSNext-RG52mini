@@ -1,0 +1,11 @@
+-I external/libcxx/include
+-I external/zlib
+-I system/logging/liblog/include
+-isystem bionic/libc/include
+-isystem bionic/libc/kernel/uapi/asm-arm64
+-isystem bionic/libc/kernel/uapi
+-isystem bionic/libc/kernel/android/uapi
+-I system/logging/liblog/include
+-I system/media/audio/include
+-I frameworks/native/include
+-I frameworks/native/opengl/include

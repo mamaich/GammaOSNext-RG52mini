@@ -1927,6 +1927,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                         "sys.gammaos.drastic_nano.exit_home", "1");
                 return;
             }
+            // RG52 Mini: melonds-nano reads Back and Home itself (one panel: Back the DS
+            // screens, Home held exits with its autosave); nothing to do for it here
+            if ("1".equals(android.os.SystemProperties.get(
+                    "sys.gammaos.melonds_nano.session", "0"))) {
+                return;
+            }
             String fgApp = getForegroundAppPackageName();
             // GammaOS Nano Control Center: a BACK hold with the grid-launched BOTTOM app focused
             // does not exit anything. It summons the Control Center over that app (the way the
@@ -2549,8 +2555,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         // overlay and the mid-restart input strand. Graceful DS exit runs through
         // the session-gated backLongPress exit_home path before session clears.
         if ("1".equals(android.os.SystemProperties.get(
-                "sys.gammaos.drastic_nano.session", "0"))) {
-            Slog.i(TAG, "GammaOS Nano: drastic session live, suppressing overlay raise (PWM)");
+                "sys.gammaos.drastic_nano.session", "0"))
+                || "1".equals(android.os.SystemProperties.get(
+                        "sys.gammaos.melonds_nano.session", "0"))) {
+            Slog.i(TAG, "GammaOS Nano: native DS session live, suppressing overlay raise (PWM)");
             return true;
         }
         Slog.i(TAG, "GammaOS Nano: overlay-home, raising overlay launcher (PWM)");
@@ -4876,6 +4884,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 && "app".equals(SystemProperties.get("sys.gammaos.azahar_nano.host", ""))) {
             return true;
         }
+        // RG52 Mini: the same for melonds-nano started from Android (MelonDsSf): Home is its
+        // menu and, held, its exit
+        if (keyCode == KeyEvent.KEYCODE_HOME
+                && "1".equals(SystemProperties.get("sys.gammaos.melonds_nano.session", "0"))
+                && "app".equals(SystemProperties.get("sys.gammaos.melonds_nano.host", ""))) {
+            return true;
+        }
 
         switch (keyCode) {
             case KeyEvent.KEYCODE_HOME:
@@ -6950,7 +6965,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                         && "1".equals(android.os.SystemProperties.get(
                                 "service.bootanim.exit", "0"))
                         && !"1".equals(android.os.SystemProperties.get(
-                                "sys.gammaos.drastic_nano.session", "0"))) {
+                                "sys.gammaos.drastic_nano.session", "0"))
+                        && !"1".equals(android.os.SystemProperties.get(
+                                "sys.gammaos.melonds_nano.session", "0"))) {
                     android.os.SystemProperties.set(
                             "sys.gammaos.nano.pending_exit", "1");
                 }
