@@ -81,10 +81,10 @@ PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
 PRODUCT_COPY_FILES += \
     device/rg52mini/rg52-trim.rc:system/etc/init/rg52-trim.rc
 
-# Замена vendor-службы audio_standby: смысл тот же (audioserver гасится, пока
-# экран погашен), но по триггеру init, а не опросом подсветки раз в секунду -
-# тот съедал 5-6 % ядра и глушил звук в режиме HDMI «Internal Display Off».
-# Разбор - в самом rg52-audio-standby.rc.
+# Пустышка вместо vendor-службы audio_standby: та опрашивала подсветку раз в
+# секунду (5-6 % ядра) и останавливала audioserver при погашенном экране, а без
+# audioserver system_server в 22:00 и 07:00 зависал и перезапускался. Разбор -
+# в самом rg52-audio-standby.rc.
 PRODUCT_COPY_FILES += \
     device/rg52mini/rg52-audio-standby.rc:system/etc/init/rg52-audio-standby.rc
 
@@ -119,6 +119,18 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # записи и дозаписи через /sdcard.
 PRODUCT_PRODUCT_PROPERTIES += \
     persist.sys.fuse.passthrough.enable=true
+
+# vold: у /data на карте нет ext4-свойства project (в fstab vendor нет флага
+# quota, vold.has_quota=0), и назначение project ID (FS_IOC_FSSETXATTR) даёт
+# EOPNOTSUPP. vold считал это ошибкой: папка Android/data/<pkg> появлялась, а
+# files/ и cache/ в ней - нет, getExternalFilesDir() и getExternalCacheDir()
+# возвращали null. Unity-игры при первом запуске сохранялись во внутреннюю
+# память, со второго - во внешнюю папку, и прогресс «пропадал»; cache/ не
+# создавалась никогда. Переключатель из апстрима GammaOS (system/vold/Utils.cpp)
+# пропускает назначение project ID; квоты по ним при vold.has_quota=0 никто не
+# считает. Свойство читается при каждом вызове.
+PRODUCT_PRODUCT_PROPERTIES += \
+    persist.gammaos.legacy_external_quota=true
 
 
 # Штатный геймпад-демон GammaOS вместо vendor-овского rgp2pad. Умеет то же и
