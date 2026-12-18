@@ -221,7 +221,7 @@
  #include "video_core/renderer_software/sw_blitter.h"
  #include "video_core/right_eye_disabler.h"
  #include "video_core/video_core.h"
-@@ -83,6 +111,1417 @@
+@@ -83,6 +111,1451 @@
      }
  };
  
@@ -613,6 +613,16 @@
 +    std::unique_ptr<Pica::RegsInternal> shadow_internal;
 +    std::atomic<int> pending{0};
 +    std::atomic<u64> done{0}; // jobs finished, for the progress wait
++    u64 enqueued = 0;         // jobs queued (under mutex): a job's number, compared with done
++    // Mode 3 (emulation thread): the output of fills, transfers and copies the guest was told
++    // are done while they wait for the worker, held until it ran them (see the queued branch
++    // of SubmitGpuCommand).
++    struct Hold {
++        u64 job;
++        PAddr start;
++        u32 size;
++    };
++    std::deque<Hold> holds;
 +    // Learned early completions: the number of P3D interrupts the worker raised for a command
 +    // list the last time it ran, by the list's place in memory and length. The submit-time
 +    // scan of a list misses interrupts whose compare value an earlier list set, or that come
@@ -705,13 +715,16 @@
 +        NoteGpuWait(begin);
 +    }
 +
-+    void Enqueue(std::function<void()> job) {
++    u64 Enqueue(std::function<void()> job) {
++        u64 number;
 +        {
 +            std::scoped_lock lock{mutex};
 +            jobs.push_back(std::move(job));
 +            pending.fetch_add(1, std::memory_order_release);
++            number = ++enqueued;
 +        }
 +        work_cv.notify_one();
++        return number;
 +    }
 +
 +    // True once the walker has stayed parked on a self-triggering list for 100 ms of one wait:
@@ -881,6 +894,7 @@
 +        }
 +    }
 +    async->Deliver();
++    ReleaseHolds(true);
 +}
 +
 +void GPU::AsyncPoll() {
@@ -888,6 +902,25 @@
 +        return;
 +    }
 +    async->Deliver();
++    ReleaseHolds(false);
++}
++
++void GPU::ReleaseHolds(bool drained) {
++    if (!async || t_gpu_worker || async->holds.empty() || (draw && !drained)) {
++        return;
++    }
++    if (draw) {
++        // (a drain waits for the draw stage only while the walker has work: it may still be
++        // writing what the walker handed it)
++        draw->WaitIdle();
++    }
++    // (jobs end in queue order)
++    const u64 finished = async->done.load(std::memory_order_acquire);
++    while (!async->holds.empty() && async->holds.front().job <= finished) {
++        const Async::Hold hold = async->holds.front();
++        async->holds.pop_front();
++        impl->memory.RasterizerHoldRegion(hold.start, hold.size, false);
++    }
 +}
 +
 +bool GPU::AsyncWaitProgress() {
@@ -915,6 +948,7 @@
 +            async->WaitProgress();
 +            delivered = async->Deliver();
 +        }
++        ReleaseHolds(false);
 +        return delivered != 0;
 +    }
 +    if (async->pending.load(std::memory_order_acquire) != 0) {
@@ -1639,7 +1673,7 @@
  MICROPROFILE_DEFINE(GPU_DisplayTransfer, "GPU", "DisplayTransfer", MP_RGB(100, 100, 255));
  MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(100, 255, 100));
  
-@@ -90,16 +1529,401 @@
+@@ -90,16 +1563,401 @@
           Frontend::EmuWindow* secondary_window)
      : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
        impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
@@ -2046,7 +2080,7 @@
  
  constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                          ErrorSummary::InvalidArgument,
-@@ -143,23 +1967,532 @@
+@@ -143,23 +2001,639 @@
  }
  
  void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
@@ -2401,39 +2435,39 @@
 +            switch (command.id) {
 +            case CommandId::CacheFlush: {
 +                const auto& r = command.cache_flush.regions;
-+                LOG_INFO(HW_GPU, "gx flush {:08X}/{:X} {:08X}/{:X} {:08X}/{:X}",
++                LOG_INFO(HW_GPU, "tk {} gx flush {:08X}/{:X} {:08X}/{:X} {:08X}/{:X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(r[0].address), r[0].size,
 +                         VirtualToPhysicalAddress(r[1].address), r[1].size,
 +                         VirtualToPhysicalAddress(r[2].address), r[2].size);
 +                break;
 +            }
 +            case CommandId::MemoryFill:
-+                LOG_INFO(HW_GPU, "gx fill {:08X}-{:08X} {:08X}-{:08X}",
++                LOG_INFO(HW_GPU, "tk {} gx fill {:08X}-{:08X} {:08X}-{:08X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(command.memory_fill.start1),
 +                         VirtualToPhysicalAddress(command.memory_fill.end1),
 +                         VirtualToPhysicalAddress(command.memory_fill.start2),
 +                         VirtualToPhysicalAddress(command.memory_fill.end2));
 +                break;
 +            case CommandId::DisplayTransfer:
-+                LOG_INFO(HW_GPU, "gx transfer {:08X} -> {:08X} out {:X}",
++                LOG_INFO(HW_GPU, "tk {} gx transfer {:08X} -> {:08X} out {:X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(command.display_transfer.in_buffer_address),
 +                         VirtualToPhysicalAddress(command.display_transfer.out_buffer_address),
 +                         command.display_transfer.out_buffer_size);
 +                break;
 +            case CommandId::TextureCopy:
-+                LOG_INFO(HW_GPU, "gx texcopy {:08X} -> {:08X} size {:X}",
++                LOG_INFO(HW_GPU, "tk {} gx texcopy {:08X} -> {:08X} size {:X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(command.texture_copy.in_buffer_address),
 +                         VirtualToPhysicalAddress(command.texture_copy.out_buffer_address),
 +                         command.texture_copy.size);
 +                break;
 +            case CommandId::RequestDma:
-+                LOG_INFO(HW_GPU, "gx dma {:08X} -> {:08X} size {:X}",
++                LOG_INFO(HW_GPU, "tk {} gx dma {:08X} -> {:08X} size {:X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(command.dma_request.source_address),
 +                         VirtualToPhysicalAddress(command.dma_request.dest_address),
 +                         command.dma_request.size);
 +                break;
 +            case CommandId::SubmitCmdList:
-+                LOG_INFO(HW_GPU, "gx list {:08X} size {:X}",
++                LOG_INFO(HW_GPU, "tk {} gx list {:08X} size {:X}", impl->Timing().GetTicks(),
 +                         VirtualToPhysicalAddress(command.submit_gpu_cmdlist.address),
 +                         command.submit_gpu_cmdlist.size);
 +                break;
@@ -2461,6 +2495,7 @@
 +            async->WaitPendingAtMost(flush_lag);
 +        }
 +        async->Deliver();
++        ReleaseHolds(false);
 +        return ResultSuccess;
 +    }
 +    // A queued command cannot hand its result back. The only command that fails on its
@@ -2468,7 +2503,65 @@
 +    // below after a wait and returns its error to the GSP module as it would without the worker.
 +    const bool fill_fails =
 +        command.id == CommandId::MemoryFill && !MemoryFillBuffersValid(command.memory_fill);
-+    if (AsyncQueued() && !fill_fails &&
++    // Mode 3 tells the guest a fill, transfer or copy is done when it submits one: whatever the
++    // CPU reads or writes of its output before the worker ran it is read too early or written
++    // over later. Luigi's Mansion (2018) copies from VRAM into its heap at boot and goes on at
++    // once; with a recompiler warmed up ahead the worker, still setting up the host GPU, ran
++    // the copy after the game had used those bytes: null command buffers, a black screen. The
++    // output pages in FCRAM are held until the worker ran the job (an access waits for it);
++    // GPU memory is left alone (the CPU seldom touches it, and every frame copies into it).
++    // sys.gammaos.azahar_nano.gpu_hold=0: no holds, as before.
++    static const bool hold_on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.gpu_hold", v);
++        return v[0] != '0';
++    }();
++    std::array<std::pair<PAddr, u32>, 2> outputs{};
++    bool run_here = false;
++    if (hold_on && AsyncQueued() && async->eager) {
++        const auto in_fcram = [](PAddr start, u32 size) {
++            return start >= Memory::FCRAM_PADDR && start < Memory::FCRAM_N3DS_PADDR_END &&
++                   size != 0;
++        };
++        if (command.id == CommandId::MemoryFill && !fill_fails) {
++            const auto& f = command.memory_fill;
++            const u32 starts[2] = {f.start1, f.start2};
++            const u32 ends[2] = {f.end1, f.end2};
++            for (int i = 0; i < 2; i++) {
++                if (starts[i] == 0) {
++                    continue;
++                }
++                const PAddr start = VirtualToPhysicalAddress(starts[i], 1).value_or(0);
++                if (in_fcram(start, ends[i] - starts[i])) {
++                    outputs[i] = {start, ends[i] - starts[i]};
++                }
++            }
++        } else if (command.id == CommandId::DisplayTransfer ||
++                   command.id == CommandId::TextureCopy) {
++            PAddr start = 0;
++            u32 extent = 0;
++            const u32 out = command.id == CommandId::DisplayTransfer
++                                ? command.display_transfer.out_buffer_address
++                                : command.texture_copy.out_buffer_address;
++            if (CopyOutput(command, start, extent)) {
++                if (in_fcram(start, extent)) {
++                    outputs[0] = {start, extent};
++                }
++            } else {
++                // (its size is unknown here: into FCRAM, it runs here after a wait)
++                const PAddr at = VirtualToPhysicalAddress(out, 1).value_or(0);
++                run_here = in_fcram(at, 1);
++            }
++        }
++        // (a huge one, a clear of most of memory, runs here as well)
++        for (const auto& [start, size] : outputs) {
++            run_here |= size > 8 * 1024 * 1024;
++        }
++        if (run_here) {
++            outputs = {};
++        }
++    }
++    if (AsyncQueued() && !fill_fails && !run_here &&
 +        (command.id == CommandId::MemoryFill || command.id == CommandId::DisplayTransfer ||
 +         command.id == CommandId::TextureCopy ||
 +         (command.id == CommandId::RequestDma && async->eager && dma_queued))) {
@@ -2525,11 +2618,55 @@
 +        if (command.id == CommandId::RequestDma) {
 +            process = impl->system.Kernel().GetCurrentProcess();
 +        }
-+        async->Enqueue([this, command, process] { ExecuteCommand(command, process); });
++        // (held before the job is queued, so that no access gets in between)
++        for (const auto& [start, size] : outputs) {
++            impl->memory.RasterizerHoldRegion(start, size, true);
++        }
++        const u64 job =
++            async->Enqueue([this, command, process] { ExecuteCommand(command, process); });
++        for (const auto& [start, size] : outputs) {
++            if (size != 0) {
++                async->holds.push_back({job, start, size});
++            }
++        }
 +        return ResultSuccess;
 +    }
 +    AsyncDrain();
 +    return ExecuteCommand(command, nullptr);
++}
++
++bool GPU::CopyOutput(const Service::GSP::Command& command, PAddr& start, u32& extent) {
++    start = 0;
++    extent = 0;
++    if (command.id == Service::GSP::CommandId::DisplayTransfer) {
++        const auto& t = command.display_transfer;
++        if ((t.flags & 8) != 0) {
++            return false; // (a copy through the transfer engine: its size is in the registers)
++        }
++        start = VirtualToPhysicalAddress(t.out_buffer_address, 1).value_or(0) & ~7u;
++        const auto format = static_cast<Pica::PixelFormat>((t.flags >> 12) & 7);
++        if (static_cast<u32>(format) > static_cast<u32>(Pica::PixelFormat::RGBA4)) {
++            return false; // (no pixel size: into FCRAM, it runs here after a wait)
++        }
++        extent = (t.out_buffer_size & 0xFFFF) * (t.out_buffer_size >> 16) * Pica::BytesPerPixel(format);
++        return true;
++    }
++    if (command.id == Service::GSP::CommandId::TextureCopy) {
++        const auto& c = command.texture_copy;
++        if ((c.flags & 8) == 0) {
++            return false; // (without the copy flag the engine does a transfer the fields do not size)
++        }
++        start = VirtualToPhysicalAddress(c.out_buffer_address, 1).value_or(0) & ~7u;
++        extent = c.size;
++        const u32 row = (c.out_width_gap & 0xFFFF) * 16;
++        const u32 gap = (c.out_width_gap >> 16) * 16;
++        if (row != 0 && gap != 0 && c.size > row) {
++            // (rows with gaps between them; a last row cut short counted whole)
++            extent = ((c.size + row - 1) / row - 1) * (row + gap) + row;
++        }
++        return true;
++    }
++    return false;
 +}
 +
 +// The top screen buffer (one the game has shown lately) a transfer or copy writes into, or 0.
@@ -2543,6 +2680,9 @@
 +        }
 +        start = VirtualToPhysicalAddress(t.out_buffer_address, 1).value_or(0) & ~7u;
 +        const auto format = static_cast<Pica::PixelFormat>((t.flags >> 12) & 7);
++        if (static_cast<u32>(format) > static_cast<u32>(Pica::PixelFormat::RGBA4)) {
++            return 0;
++        }
 +        extent = (t.out_buffer_size & 0xFFFF) * (t.out_buffer_size >> 16) * Pica::BytesPerPixel(format);
 +    } else if (command.id == Service::GSP::CommandId::TextureCopy) {
 +        const auto& c = command.texture_copy;
@@ -2554,7 +2694,8 @@
 +        const u32 row = (c.out_width_gap & 0xFFFF) * 16;
 +        const u32 gap = (c.out_width_gap >> 16) * 16;
 +        if (row != 0 && gap != 0 && c.size > row) {
-+            extent = (c.size / row - 1) * (row + gap) + row; // (rows with gaps between them)
++            // (rows with gaps between them; a last row cut short counted whole)
++            extent = ((c.size + row - 1) / row - 1) * (row + gap) + row;
 +        }
 +    }
 +    if (start == 0 || extent == 0 || async->top_bytes == 0) {
@@ -2581,7 +2722,7 @@
      using Service::GSP::CommandId;
      auto& regs = impl->pica.regs;
      Result result = ResultSuccess;
-@@ -174,7 +2507,8 @@
+@@ -174,7 +2648,8 @@
  
          // TODO(Subv): These memory accesses should not go through the application's memory mapping.
          // They should go through the GSP module's memory mapping.
@@ -2591,7 +2732,7 @@
          impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                 command.dma_request.source_address, command.dma_request.size);
  
-@@ -303,6 +2637,814 @@
+@@ -303,6 +2778,814 @@
  }
  
  void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
@@ -3406,7 +3547,7 @@
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -334,6 +3476,15 @@
+@@ -334,6 +3617,15 @@
      framebuffer.stride = info.stride;
      framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
      framebuffer.active_fb = info.shown_fb & 0xFF;
@@ -3422,7 +3563,7 @@
  
      // Notify debugger about the buffer swap.
      if (impl->debug_context) {
-@@ -341,46 +3492,184 @@
+@@ -341,46 +3633,184 @@
      }
  
      if (screen_id == 0) {
@@ -3616,7 +3757,7 @@
          impl->pica.regs_lcd[index] = data;
          break;
      }
-@@ -389,8 +3678,10 @@
+@@ -389,8 +3819,10 @@
          const u32 offset = addr - VADDR_GPU;
          const u32 index = offset / sizeof(u32);
  
@@ -3629,7 +3770,7 @@
          impl->pica.regs.reg_array[index] = data;
  
          // Handle registers that trigger GPU actions
-@@ -405,10 +3696,18 @@
+@@ -405,10 +3837,18 @@
              MemoryTransfer();
              break;
          case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
@@ -3650,7 +3791,7 @@
              break;
          default:
              break;
-@@ -416,7 +3715,8 @@
+@@ -416,7 +3856,8 @@
          break;
      }
      default:
@@ -3660,7 +3801,7 @@
      }
  }
  
-@@ -443,6 +3743,7 @@
+@@ -443,6 +3884,7 @@
  #endif
  
  void GPU::ApplyPerProgramSettings(u64 program_ID) {
@@ -3668,7 +3809,7 @@
      auto hack = Common::Hacks::hack_manager.GetHack(
          Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
      bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
-@@ -459,6 +3760,20 @@
+@@ -459,6 +3901,20 @@
              break;
          }
      }
@@ -3689,7 +3830,7 @@
      impl->rasterizer->SetAccurateMul(use_accurate_mul);
  }
  
-@@ -473,21 +3788,32 @@
+@@ -473,21 +3929,32 @@
  
      // Forward command list processing to the PICA core.
      const PAddr addr = config.GetPhysicalAddress(index);
@@ -3733,7 +3874,7 @@
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,10 +3822,50 @@
+@@ -496,10 +3963,50 @@
      if (!config.trigger) {
          return;
      }
@@ -3787,7 +3928,7 @@
      }
  
      // Treat fill as texture transfer from VRAM
-@@ -516,11 +3882,6 @@
+@@ -516,11 +4023,6 @@
              impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
          }
      }
@@ -3799,7 +3940,7 @@
  }
  
  void GPU::MemoryTransfer() {
-@@ -529,7 +3890,45 @@
+@@ -529,7 +4031,45 @@
      if (!config.trigger.Value()) {
          return;
      }
@@ -3813,7 +3954,7 @@
 +    ExecuteTransfer(config);
 +    config.trigger.Assign(0);
 +}
- 
++
 +uint64_t VideoCore::FrameSkip::RingFrame() {
 +    return VideoCore::HostGpuLag::vblanks.load(std::memory_order_relaxed);
 +}
@@ -3836,7 +3977,7 @@
 +    }
 +    std::fclose(f);
 +}
-+
+ 
 +void VideoCore::FrameSkip::TraceLine(const char* text) {
 +    __android_log_print(ANDROID_LOG_INFO, "azahar-fs", "%s", text);
 +}
@@ -3845,7 +3986,7 @@
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +3937,76 @@
+@@ -538,8 +4078,76 @@
      }
  
      u64 delay{};
@@ -3923,7 +4064,7 @@
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -548,34 +4015,232 @@
+@@ -548,34 +4156,232 @@
              config.texture_copy.size);
      } else {
          if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
@@ -4160,7 +4301,7 @@
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +4248,9 @@
+@@ -583,6 +4389,9 @@
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -4170,7 +4311,7 @@
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +4271,9 @@
+@@ -603,9 +4412,9 @@
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -4182,7 +4323,7 @@
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +4283,7 @@
+@@ -615,6 +4424,7 @@
  }
  
  void GPU::ReleaseRenderer() {
@@ -4190,7 +4331,7 @@
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +4293,11 @@
+@@ -624,7 +4434,11 @@
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {
@@ -4293,7 +4434,7 @@
      /// Returns a mutable reference to the renderer.
      [[nodiscard]] VideoCore::RendererBase& Renderer();
  
-@@ -109,14 +143,75 @@
+@@ -109,14 +143,81 @@
      /// Releases the renderer (for GL context destroy in libretro)
      void ReleaseRenderer();
  
@@ -4342,6 +4483,12 @@
 +    /// True when both buffers of a fill are unused or inside GPU visible memory, which is when
 +    /// the fill succeeds.
 +    PAddr TopBufferWritten(const Service::GSP::Command& command);
++    /// The bytes a transfer or texture copy writes (false when the command does not tell them:
++    /// a transfer engine copy sized by registers).
++    bool CopyOutput(const Service::GSP::Command& command, PAddr& start, u32& extent);
++    /// Mode 3: ends the holds on the output of queued jobs the worker has finished (all of them
++    /// after a drain; with a split worker only then).
++    void ReleaseHolds(bool drained);
 +    bool MemoryFillBuffersValid(const Service::GSP::MemoryFillCommand& params);
 +    /// GammaOS: at each top screen swap, whether the host leaves the next frame undrawn
 +    /// (VideoCore::FrameSkip, persist.gammaos.azahar_nano.frameskip).
@@ -4369,7 +4516,7 @@
      void VBlankCallback(uintptr_t user_data, s64 cycles_late);
  
      friend class boost::serialization::access;
-@@ -124,6 +219,23 @@
+@@ -124,6 +225,23 @@
      void serialize(Archive& ar, const u32 file_version);
  
      std::unique_ptr<RightEyeDisabler> right_eye_disabler;

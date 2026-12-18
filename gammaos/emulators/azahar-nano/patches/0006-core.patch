@@ -1603,9 +1603,15 @@
          } catch (const std::exception& e) {
              LOG_ERROR(Core, "Error loading: {}", e.what());
              status_details = e.what();
-@@ -214,6 +375,9 @@
+@@ -213,7 +374,15 @@
+         save_state_request_status = SaveStateStatus::NONE;
          const u32 slot = save_state_slot;
          LOG_INFO(Core, "Begin save to slot {}", slot);
++        // GammaOS async GPU: the pages held for its queued jobs (mode 3) are let go first, so that
++        // the state keeps them as the renderer's cache has them.
++        if (gpu) {
++            gpu->AsyncDrain();
++        }
          try {
 +#ifdef ANDROID
 +            GammaRtPause rt_pause;
@@ -1613,7 +1619,7 @@
              System::SaveState(slot);
              LOG_INFO(Core, "Save completed");
          } catch (const std::exception& e) {
-@@ -232,6 +396,212 @@
+@@ -232,6 +401,212 @@
          return ResultStatus::ErrorSavestate;
      }
  
@@ -1826,7 +1832,7 @@
      // All cores should have executed the same amount of ticks. If this is not the case an event was
      // scheduled with a cycles_into_future smaller then the current downcount.
      // So we have to get those cores to the same global time first
-@@ -269,46 +639,196 @@
+@@ -269,46 +644,196 @@
          Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
          if (thread == nullptr) {
              LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
@@ -2052,7 +2058,7 @@
          }
      }
  
-@@ -352,6 +872,7 @@
+@@ -352,6 +877,7 @@
      }
      current_signal = signal;
      signal_param = param;
@@ -2060,7 +2066,7 @@
      return true;
  }
  
-@@ -396,6 +917,21 @@
+@@ -396,6 +922,21 @@
          m_mem_mode = {};
      } else {
          // Use default memory mode based on the n3ds setting
@@ -2082,7 +2088,7 @@
          system_mem_mode = Settings::values.is_new_3ds.GetValue() ? Kernel::MemoryMode::NewProd
                                                                   : Kernel::MemoryMode::Prod;
          used_default_mem_mode = true;
-@@ -554,8 +1090,219 @@
+@@ -554,8 +1095,219 @@
  }
  
  PerfStats::Results System::GetAndResetPerfStats() {
@@ -2304,7 +2310,7 @@
  }
  
  PerfStats::Results System::GetLastPerfStats() {
-@@ -566,6 +1313,12 @@
+@@ -566,6 +1318,12 @@
      return perf_stats->GetStableFrameTimeScale();
  }
  
@@ -2317,7 +2323,7 @@
  void System::Reschedule() {
      if (!curr_core_reschedule_pending) {
          return;
-@@ -610,9 +1363,15 @@
+@@ -610,9 +1368,15 @@
  
      LOG_DEBUG(HW_Memory, "initialized OK");
  
@@ -2335,7 +2341,7 @@
                                        movie.GetOverrideBaseTicks());
  
      kernel = std::make_unique<Kernel::KernelSystem>(
-@@ -679,10 +1438,16 @@
+@@ -679,10 +1443,16 @@
          registered_image_interface = std::make_shared<Frontend::ImageInterface>();
      }
  
@@ -2354,7 +2360,7 @@
      gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
          gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
      });
-@@ -798,6 +1563,7 @@
+@@ -798,6 +1568,7 @@
  }
  
  void System::Shutdown(bool is_deserializing) {
@@ -2362,7 +2368,7 @@
  
  #ifdef ENABLE_SCRIPTING
      // Stop the RPC server before anything its requests may touch is torn down
-@@ -807,7 +1573,22 @@
+@@ -807,7 +1578,22 @@
      // Shutdown emulation session
      is_powered_on = false;
  
@@ -2386,7 +2392,7 @@
      if (!is_deserializing) {
          lle_modules.clear();
  #ifdef ENABLE_GDBSTUB
-@@ -816,7 +1597,9 @@
+@@ -816,7 +1602,9 @@
          perf_stats.reset();
          app_loader.reset();
      }
@@ -2397,7 +2403,7 @@
      archive_manager.reset();
      service_manager.reset();
      dsp_core.reset();
-@@ -834,7 +1617,9 @@
+@@ -834,7 +1622,9 @@
          room_member->SendGameInfo(game_info);
      }
  
@@ -2408,7 +2414,7 @@
  
      SetInfoLEDColor({});
  
-@@ -892,7 +1677,12 @@
+@@ -892,7 +1682,12 @@
      }
  
      if (IsPoweredOn()) {
@@ -2422,7 +2428,7 @@
          dsp_core->SetSink(Settings::values.output_type.GetValue(),
                            Settings::values.output_device.GetValue());
          dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
-@@ -964,6 +1754,17 @@
+@@ -964,6 +1759,17 @@
  
  template <class Archive>
  void System::serialize(Archive& ar, const unsigned int file_version) {
@@ -2440,7 +2446,7 @@
  
      if (Archive::is_loading::value) {
          save_state_status = SaveStateStatus::LOADING;
-@@ -985,23 +1786,55 @@
+@@ -985,23 +1791,55 @@
      ar & mem_mode;
  
      if (Archive::is_loading::value) {
@@ -2499,7 +2505,7 @@
  
      // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
      // serialization; this means that the DSP Settings need to match for loading to work.
-@@ -1012,10 +1845,14 @@
+@@ -1012,10 +1850,14 @@
          throw std::runtime_error("LLE audio not supported for save states");
      }
  
@@ -2514,7 +2520,7 @@
  
      // This needs to be set from somewhere - might as well be here!
      if (Archive::is_loading::value) {
-@@ -1057,9 +1894,725 @@
+@@ -1057,9 +1899,725 @@
          ar & cheats_pid;
      }
  
@@ -6300,12 +6306,33 @@
  }
  
  class RasterizerCacheMarker {
-@@ -98,17 +631,90 @@
+@@ -98,19 +631,123 @@
      }
  };
  
 +namespace {
 +bool WriteMeetsSurface(PAddr paddr, u32 size);
++
++// GammaOS async GPU: the FCRAM pages held for queued GPU writes (RasterizerHoldRegion), one bit
++// each, so that any thread can test a page without the lock; set and cleared under it.
++std::array<std::atomic<u64>, FCRAM_N3DS_SIZE / CITRA_PAGE_SIZE / 64> g_gpu_held{};
++std::atomic<u32> g_gpu_held_pages{0};
++std::atomic<u64> g_gpu_held_touches{0};
++
++bool GpuHeld(PAddr start, u32 size) {
++    if (g_gpu_held_pages.load(std::memory_order_acquire) == 0 || size == 0) {
++        return false;
++    }
++    const u64 end = std::min<u64>(u64{start} + size, FCRAM_N3DS_PADDR_END);
++    for (u64 page = std::max<u64>(start, FCRAM_PADDR) & ~u64{CITRA_PAGE_MASK}; page < end;
++         page += CITRA_PAGE_SIZE) {
++        const u32 index = static_cast<u32>((page - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++        if (g_gpu_held[index >> 6].load(std::memory_order_acquire) & (u64{1} << (index & 63))) {
++            return true;
++        }
++    }
++    return false;
++}
 +} // Anonymous namespace
 +
  class MemorySystem::Impl {
@@ -6394,8 +6421,20 @@
 +    u64 stat_pages = 0, stat_same = 0, stat_none = 0, stat_full = 0, stat_cells = 0;
      RasterizerCacheMarker cache_marker;
      std::vector<std::shared_ptr<PageTable>> page_table_list;
++    // GammaOS async GPU: the held FCRAM pages by index (see RasterizerHoldRegion): how many
++    // holds each, and whether the renderer's cache wants JIT reads of it direct (while held it
++    // only records its marks here; cache_marker keeps whether it caches the page at all).
++    struct GpuHold {
++        u32 count = 0;
++        bool readable = false;
++    };
++    std::mutex gpu_hold_mutex;
++    std::unordered_map<u32, GpuHold> gpu_holds;
++    u64 gpu_hold_total = 0;
  
-@@ -308,6 +914,25 @@
+     std::shared_ptr<BackingMem> fcram_mem;
+     std::shared_ptr<BackingMem> vram_mem;
+@@ -308,6 +945,25 @@
  
      void RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
          const VAddr end = start + size;
@@ -6421,14 +6460,21 @@
  
          auto CheckRegion = [&](VAddr region_start, VAddr region_end, PAddr paddr_region_start) {
              if (start >= region_end || end <= region_start) {
-@@ -321,7 +946,15 @@
+@@ -321,7 +977,22 @@
              PAddr physical_start = paddr_region_start + (overlap_start - region_start);
              u32 overlap_size = overlap_end - overlap_start;
  
 +            // A write beside every cached surface, on a page one of them merely shares with
 +            // the game's own data: nothing the renderer has to hear of, and nothing to wait
 +            // for the GPU worker over (each such write used to wait for all its queued work).
-+            if (mode == FlushMode::Invalidate && !WriteMeetsSurface(physical_start, overlap_size)) {
++            // (a write into bytes a queued GPU job is still to write is the renderer's business
++            // even with no surface there yet: the wait below puts it after the job)
++            const bool held = GpuHeld(physical_start, overlap_size);
++            if (held) {
++                g_gpu_held_touches.fetch_add(1, std::memory_order_relaxed);
++            }
++            if (mode == FlushMode::Invalidate && !held &&
++                !WriteMeetsSurface(physical_start, overlap_size)) {
 +                return;
 +            }
              auto* rasterizer = renderer.Rasterizer();
@@ -6437,7 +6483,7 @@
              switch (mode) {
              case FlushMode::Flush:
                  rasterizer->FlushRegion(physical_start, overlap_size);
-@@ -349,12 +982,18 @@
+@@ -349,12 +1020,18 @@
      void serialize(Archive& ar, const unsigned int file_version) {
          bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
          ar & save_n3ds_ram;
@@ -6462,7 +6508,24 @@
          ar & cache_marker;
          ar & page_table_list;
          // dsp is set from Core::System at startup
-@@ -414,6 +1053,10 @@
+@@ -398,7 +1075,15 @@
+     : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
+       vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
+       n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
+-      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {}
++      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {
++    // (the held-page bits belong to the process: the GPU of an earlier session went away with
++    // holds of its own, and a game loaded after it must not find them)
++    for (auto& word : g_gpu_held) {
++        word.store(0, std::memory_order_relaxed);
++    }
++    g_gpu_held_pages.store(0, std::memory_order_release);
++    g_gpu_held_touches.store(0, std::memory_order_relaxed);
++}
+ 
+ MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
+ MemorySystem::~MemorySystem() = default;
+@@ -414,6 +1099,10 @@
      impl->current_page_table = page_table;
  }
  
@@ -6473,7 +6536,7 @@
  std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
      return impl->current_page_table;
  }
-@@ -453,6 +1096,7 @@
+@@ -453,6 +1142,7 @@
              case PageType::RasterizerCachedMemory:
                  mem = GetPointerForRasterizerCache(page_base);
                  type = PageType::RasterizerCachedMemoryWatchpoint;
@@ -6481,7 +6544,7 @@
                  break;
              default:
                  LOG_ERROR(HW_Memory, "Cannot get pointer to register watchpoint for page 0x{:08X}",
-@@ -518,6 +1162,7 @@
+@@ -518,6 +1208,7 @@
                                       FlushMode::FlushAndInvalidate);
      }
  
@@ -6489,7 +6552,21 @@
      u32 end = base + size;
      while (base != end) {
          ASSERT_MSG(base < PAGE_TABLE_NUM_ENTRIES, "out of range mapping at {:08X}", base);
-@@ -892,11 +1537,10 @@
+@@ -555,10 +1246,13 @@
+ }
+ 
+ void MemorySystem::RegisterPageTable(std::shared_ptr<PageTable> page_table) {
++    // (the GPU worker walks the list when it marks pages: see RasterizerMarkRegionCached)
++    std::scoped_lock lock{impl->gpu_hold_mutex};
+     impl->page_table_list.push_back(page_table);
+ }
+ 
+ void MemorySystem::UnregisterPageTable(std::shared_ptr<PageTable> page_table) {
++    std::scoped_lock lock{impl->gpu_hold_mutex};
+     auto it = std::find(impl->page_table_list.begin(), impl->page_table_list.end(), page_table);
+     if (it != impl->page_table_list.end()) {
+         impl->page_table_list.erase(it);
+@@ -892,11 +1586,10 @@
  }
  
  MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
@@ -6505,7 +6582,7 @@
      constexpr std::array memory_areas = {
          std::make_pair(VRAM_PADDR, VRAM_SIZE),
          std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
-@@ -913,28 +1557,21 @@
+@@ -913,28 +1606,21 @@
      if (area == memory_areas.end()) [[unlikely]] {
          LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
                    impl->GetPC());
@@ -6540,7 +6617,7 @@
  }
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
-@@ -948,6 +1585,18 @@
+@@ -948,6 +1634,18 @@
      return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
  }
  
@@ -6559,7 +6636,7 @@
  MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
      const auto& target_mem = GetPhysMemRegionInfo(address);
  
-@@ -984,10 +1633,129 @@
+@@ -984,15 +1682,148 @@
      return {};
  }
  
@@ -6685,11 +6762,30 @@
      if (start == 0) {
          return;
      }
++    std::scoped_lock hold_lock{impl->gpu_hold_mutex};
 +    FastmemBatch batch;
  
      u32 num_pages = ((start + size - 1) >> CITRA_PAGE_BITS) - (start >> CITRA_PAGE_BITS) + 1;
      PAddr paddr = start;
-@@ -1011,6 +1779,13 @@
+ 
+     for (unsigned i = 0; i < num_pages; ++i, paddr += CITRA_PAGE_SIZE) {
++        // (a held page stays as the hold left it; the mark is applied when the hold ends, and a
++        // newly cached page holds no GPU-modified data yet, as below)
++        if (GpuHeld(paddr & ~CITRA_PAGE_MASK, 1)) {
++            for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++                impl->cache_marker.Mark(vaddr, cached);
++            }
++            const auto held =
++                impl->gpu_holds.find(((paddr & ~CITRA_PAGE_MASK) - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++            if (held != impl->gpu_holds.end()) {
++                held->second.readable = cached;
++            }
++            continue;
++        }
+         for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
+             impl->cache_marker.Mark(vaddr, cached);
+             for (auto& page_table : impl->page_table_list) {
+@@ -1011,6 +1842,13 @@
                                          ? PageType::RasterizerCachedMemory
                                          : PageType::RasterizerCachedMemoryWatchpoint;
                          page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
@@ -6703,11 +6799,10 @@
                          break;
                      default:
                          UNREACHABLE();
-@@ -1042,6 +1817,333 @@
-         }
+@@ -1043,6 +1881,422 @@
      }
  }
-+
+ 
 +u8* MemorySystem::GetFastmemBase(PageTable& page_table) {
 +    if (g_guest_ram.fd < 0) {
 +        return nullptr;
@@ -6786,8 +6881,10 @@
 +        return false;
 +    }
 +    impl->RasterizerFlushVirtualRegion(vaddr & ~CITRA_PAGE_MASK, CITRA_PAGE_SIZE, FlushMode::Flush);
-+    const bool readable = table->attributes[index] == PageType::RasterizerCachedMemory &&
-+                          table->GetReadPointerArray()[index] != nullptr;
++    // (a page held for a queued GPU job is plain memory again once the flush has waited for it)
++    const bool readable = (table->attributes[index] == PageType::RasterizerCachedMemory &&
++                           table->GetReadPointerArray()[index] != nullptr) ||
++                          table->attributes[index] == PageType::Memory;
 +    // (diagnostic, sys.gammaos.azahar_nano.retry_log=1: the first 400 pages made current this way)
 +    static const bool log_on = [] {
 +        char v[PROP_VALUE_MAX] = {};
@@ -7016,6 +7113,14 @@
 +    if (paddr == 0) {
 +        return;
 +    }
++    std::scoped_lock hold_lock{impl->gpu_hold_mutex};
++    if (GpuHeld(paddr, 1)) {
++        const auto held = impl->gpu_holds.find((paddr - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++        if (held != impl->gpu_holds.end()) {
++            held->second.readable = readable;
++        }
++        return;
++    }
 +    FastmemBatch batch;
 +    for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
 +        const std::size_t index = vaddr >> CITRA_PAGE_BITS;
@@ -7034,9 +7139,89 @@
 +        }
 +    }
 +}
- 
++
++void MemorySystem::RasterizerHoldRegion(PAddr start, u32 size, bool hold) {
++    if (size == 0 || start < FCRAM_PADDR || start >= FCRAM_N3DS_PADDR_END) {
++        return;
++    }
++    const u64 end = std::min<u64>(u64{start} + size, FCRAM_N3DS_PADDR_END);
++    std::scoped_lock lock{impl->gpu_hold_mutex};
++    FastmemBatch batch;
++    for (u64 page = start & ~u64{CITRA_PAGE_MASK}; page < end; page += CITRA_PAGE_SIZE) {
++        const PAddr paddr = static_cast<PAddr>(page);
++        const u32 index = (paddr - FCRAM_PADDR) >> CITRA_PAGE_BITS;
++        std::atomic<u64>& word = g_gpu_held[index >> 6];
++        const u64 bit = u64{1} << (index & 63);
++        const auto it = impl->gpu_holds.find(index);
++        if (hold) {
++            if (it != impl->gpu_holds.end()) {
++                it->second.count++;
++                continue;
++            }
++            Impl::GpuHold held;
++            held.count = 1;
++            // Every view of the page faults or calls out for reads and writes alike (a page
++            // open for direct writes is shut: what was written so far is still announced at
++            // the next check, from its copy).
++            for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++                const std::size_t entry = vaddr >> CITRA_PAGE_BITS;
++                for (auto& table : impl->page_table_list) {
++                    PageType& type = table->attributes[entry];
++                    if (type == PageType::RasterizerCachedMemory) {
++                        held.readable |= table->GetReadPointerArray()[entry] != nullptr;
++                        table->pointers[entry] = nullptr;
++                    } else if (type == PageType::Memory) {
++                        type = PageType::RasterizerCachedMemory;
++                        table->pointers[entry] = nullptr;
++                    }
++                }
++            }
++            impl->gpu_holds.emplace(index, held);
++            word.fetch_or(bit, std::memory_order_release);
++            g_gpu_held_pages.fetch_add(1, std::memory_order_release);
++            continue;
++        }
++        if (it == impl->gpu_holds.end() || --it->second.count != 0) {
++            continue;
++        }
++        const bool readable = it->second.readable;
++        impl->gpu_holds.erase(it);
++        word.fetch_and(~bit, std::memory_order_release);
++        g_gpu_held_pages.fetch_sub(1, std::memory_order_release);
++        // As the renderer's cache has it now: a page it caches stays cached (JIT reads direct
++        // if it said so), any other goes back to plain memory.
++        for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++            const std::size_t entry = vaddr >> CITRA_PAGE_BITS;
++            const bool cached = impl->cache_marker.IsCached(vaddr);
++            for (auto& table : impl->page_table_list) {
++                PageType& type = table->attributes[entry];
++                if (type != PageType::RasterizerCachedMemory) {
++                    continue;
++                }
++                if (cached) {
++                    table->SetReadPointer(
++                        entry, readable
++                                   ? GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK).GetPtr()
++                                   : nullptr);
++                } else {
++                    type = PageType::Memory;
++                    table->pointers[entry] = GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK);
++                }
++            }
++        }
++    }
++    // (the first few and then every 1024th: how many, and how often the CPU came too early)
++    if (hold && (++impl->gpu_hold_total <= 8 || (impl->gpu_hold_total & 0x3FF) == 0)) {
++        LOG_INFO(HW_Memory,
++                 "gpu holds: {} so far ({:08X}+{:X}), {} pages held now, {} CPU accesses waited",
++                 impl->gpu_hold_total, start, size, g_gpu_held_pages.load(std::memory_order_relaxed),
++                 g_gpu_held_touches.load(std::memory_order_relaxed));
++    }
++}
++
  u8 MemorySystem::Read8(const VAddr addr) {
      return Read<u8>(impl->current_page_table, addr);
+ }
 --- a/src/core/memory.h
 +++ b/src/core/memory.h
 @@ -7,7 +7,11 @@
@@ -7238,7 +7423,7 @@
      /**
       * Gets a pointer to the given address.
       *
-@@ -660,6 +789,55 @@
+@@ -660,6 +789,61 @@
       */
      void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
  
@@ -7275,6 +7460,12 @@
 +    /// GammaOS: sets whether JIT reads of a rasterizer cached page may bypass the flush (true
 +    /// while no GPU-modified surface data overlaps the page).
 +    void RasterizerMarkPageReadable(PAddr paddr, bool readable);
++    /// GammaOS async GPU (mode 3): the guest has been told a fill, transfer or copy is done that
++    /// the GPU worker has yet to run. While these FCRAM bytes are held (hold true; false ends one
++    /// hold), every CPU access to their pages takes the slow path, whose flush waits for the worker
++    /// first; what the renderer's cache marks there meanwhile is applied when the last hold ends.
++    /// Emulation thread.
++    void RasterizerHoldRegion(PAddr start, u32 size, bool hold);
 +    /// GammaOS: the page view changes made while one of these lives (on this thread) are applied
 +    /// together when the outermost ends: one mapping call per run of pages, and the native helper
 +    /// told once (sys.gammaos.azahar_nano.page_batch=1; otherwise it does nothing).
@@ -7294,7 +7485,7 @@
      /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
      std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
  
-@@ -669,6 +847,10 @@
+@@ -669,6 +853,10 @@
      /// Returns a reference to the memory region beginning at the specified physical address
      MemoryRef GetPhysicalRef(PAddr address);
  
@@ -7305,7 +7496,7 @@
      /// Determines if the given VAddr is valid for the specified process.
      bool IsValidVirtualAddress(const Kernel::Process& process, VAddr vaddr);
  
-@@ -753,7 +935,6 @@
+@@ -753,7 +941,6 @@
      class Impl;
      std::unique_ptr<Impl> impl;
  
@@ -7313,7 +7504,7 @@
  
      friend class boost::serialization::access;
      template <class Archive>
-@@ -770,3 +951,6 @@
+@@ -770,3 +957,6 @@
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::VRAM>)
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::DSP>)
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::N3DS>)
