@@ -2748,7 +2748,33 @@ RunLoopResult runLoop(Display* dpy, DrasticRunner* dr,
         }
     });
 
+    // A sleep the framework started itself on the DRM path (the attentive timeout): see below.
+    bool drmPausedForSleep = false;
     while (!exitRequested) {
+        // A sleep the framework started itself (the attentive timeout, adb's KEYCODE_SLEEP):
+        // the power key is ours here, so doSleep() did not run, and the DS core went on with its
+        // sound. drastic's OpenSL player then kept AudioFlinger's wakelock and the speaker
+        // amplifier, and the device did not suspend (audioserver is no longer stopped for the
+        // sleep). The core stands while sys.gammaos.nano.screen_off says the screen is off, as on
+        // the SurfaceFlinger path; the loop goes on reading input, so a power press is handled as
+        // before. Only a pause of ours is undone (not the menu's).
+        {
+            const bool screenOff = property_get_int32("sys.gammaos.nano.screen_off", 0) != 0;
+            if (screenOff && !drmPausedForSleep && !overlay.isOpen()) {
+                // (the stopped core is what stops the sound here: with no fast AAudio path the
+                // OpenSL player runs dry and AudioFlinger's mixer goes to standby; the AAudio
+                // sink, where there is one, stops as in doSleep())
+                dr->pauseToggle(true);
+                dr->setAudioSleep(true);
+                drmPausedForSleep = true;
+                ALOGI("drastic-nano: the system turned the screen off, pausing DS core");
+            } else if (!screenOff && drmPausedForSleep) {
+                dr->setAudioSleep(false);
+                dr->pauseToggle(false);
+                drmPausedForSleep = false;
+                ALOGI("drastic-nano: screen on, resuming DS core");
+            }
+        }
         // A suspend cycle this session did not run itself (the deep-sleep tile, the
         // home, the vendor sleep script): resume leaves both CRTCs active with no
         // planes attached and every flip fails with EINVAL until the modeset is
