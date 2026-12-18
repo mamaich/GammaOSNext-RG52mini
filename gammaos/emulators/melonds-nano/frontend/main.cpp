@@ -7186,7 +7186,11 @@ static int RunGame(int argc, char** argv)
                             }
                         }
                         mic.Pause(true);    // (stopped for the menu or running behind it: closed for the sleep)
+                        if (audioOn)
+                            audio.Hold(true);
                         power.SleepUntilWake(drm, d == 1, opt.RealTime ? kPrioEmu : 0, StopRequested);
+                        if (audioOn)
+                            audio.Hold(false);
                         concIdle = 0;
                         if (wasLive)
                         {
@@ -7578,7 +7582,11 @@ static int RunGame(int argc, char** argv)
         {
             if (want.Sleep)
             {
+                if (audioOn)
+                    audio.Hold(true);
                 power.SleepUntilWake(drm, want.Sleep == 1, opt.RealTime ? kPrioEmu : 0, StopRequested);
+                if (audioOn)
+                    audio.Hold(false);
                 // (the press that woke it is the player's: the pacer plays tight from here)
                 concIdle = 0;
             }

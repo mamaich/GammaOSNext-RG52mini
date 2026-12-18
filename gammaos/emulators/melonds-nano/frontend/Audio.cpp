@@ -635,6 +635,25 @@ void AudioOut::Pause()
     PauseState.store(2, std::memory_order_release);
 }
 
+// A paused stream (Pause above) still runs: its callback plays silence, so AudioFlinger holds
+// its wakelock and keeps the speaker amplifier on, and the console cannot suspend. While
+// audioserver was stopped for the sleep that did not matter; it is no longer stopped (the
+// framework's own waits on it restarted system_server), so the stream itself stops for the
+// sleep and starts again at the wake, where Resume() fades the game's sound back in.
+void AudioOut::Hold(bool on)
+{
+    if (on == Held || !Stream || ReopenState.load(std::memory_order_acquire) != 0)
+        return;
+    AAudioStream* s = (AAudioStream*)Stream;
+    const aaudio_result_t r = on ? AAudioStream_requestStop(s) : AAudioStream_requestStart(s);
+    if (r != AAUDIO_OK)
+        fprintf(stderr, "audio: %s for the sleep failed: %s\n", on ? "requestStop" : "requestStart",
+                AAudio_convertResultToText(r));
+    else
+        fprintf(stderr, "audio: stream %s for the sleep\n", on ? "stopped" : "started again");
+    Held = on && r == AAUDIO_OK;
+}
+
 void AudioOut::Resume()
 {
     if (!Stream)

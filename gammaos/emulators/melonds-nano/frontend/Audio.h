@@ -143,6 +143,8 @@ public:
     // drift the same with or without the pause
     void Pause();
     void Resume();
+    // the stream stopped for the device's sleep and started again at the wake (see Audio.cpp)
+    void Hold(bool on);
 
     // Fast forward (main.cpp's FastForwardState): every emulated frame still
     // feeds its samples, several frames a display period, and the sound plays
@@ -204,6 +206,7 @@ private:
     bool Open(bool exclusive);
 
     AAudioStreamStruct* Stream = nullptr;
+    bool Held = false;                    // stopped by Hold(true), started again by Hold(false)
     int Rate = 48000;
     bool IsExclusive = false;
     int Burst = 0;
