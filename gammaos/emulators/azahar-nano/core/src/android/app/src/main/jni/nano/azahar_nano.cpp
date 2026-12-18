@@ -40,6 +40,7 @@
 #include "core/cheats/cheats.h"
 #include "core/core.h"
 #include "core/hle/service/cfg/cfg.h"
+#include "core/hle/service/mic/mic_u.h"
 #include "common/string_util.h"
 #include "core/perf_stats.h"
 #include "video_core/host_gpu_lag.h"
@@ -643,6 +644,9 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
                         system.DSP().SetSink(Settings::values.output_type.GetValue(),
                                              Settings::values.output_device.GetValue());
                     }
+                    // and the real microphone a game samples (its capture stream holds
+                    // AudioFlinger's AudioIn wakelock as the output stream holds AudioMix)
+                    Service::MIC::SetSleep(system, audio_off);
                 }
                 // GammaOS: a menu change, loaded here on the thread that owns the core while the
                 // menu holds the pause. The loaded volume becomes the one the pause gives back,
@@ -673,6 +677,7 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
             if (audio_off) {
                 system.DSP().SetSink(Settings::values.output_type.GetValue(),
                                      Settings::values.output_device.GetValue());
+                Service::MIC::SetSleep(system, false);
             }
             // The pause (device sleep, the in-game menu) is not emulated time.
             system.ResetFrameTiming();

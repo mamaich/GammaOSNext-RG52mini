@@ -3528,12 +3528,15 @@ int main(int argc, char** argv) {
                 azahar_nano::gpuBusRelease();   // (the perf loop holds it again once the game runs)
                 // The menu's pause or ours: either way the core sits in its pause loop, where
                 // the sleep flag swaps the audio sink out so no stream blocks the suspend.
-                // The core's sleep swaps the AAudio sink for the null sink inside the pause,
-                // tearing the stream down while audioserver still holds its callbacks. Since
-                // ultra low power sleep parks every AudioFlinger output itself, the swap is off
-                // by default (persist.gammaos.azahar_nano.sleep_sink_swap=1 brings it back).
+                // The core's sleep swaps the AAudio sink for the null sink inside the pause and
+                // stops the real microphone a game samples: a paused core's streams still run,
+                // AudioFlinger holds its AudioMix and AudioIn wakelocks for them and keeps the
+                // speaker amplifier on, and the device does not suspend. (It was off while
+                // audioserver was stopped for the sleep; that stop is gone: the framework's own
+                // waits on audioserver restarted system_server.)
+                // persist.gammaos.azahar_nano.sleep_sink_swap=0 leaves the streams running.
                 sinkSwapped = gCore.sleep &&
-                        prop("persist.gammaos.azahar_nano.sleep_sink_swap", "0") == "1";
+                        prop("persist.gammaos.azahar_nano.sleep_sink_swap", "1") != "0";
                 if (sinkSwapped) gCore.sleep(true);
                 if (sInput) sInput->setParked(true);   // a Back held under the sleep must not exit
                 // Из Android подсветку гасит и возвращает сам Android, а уровень nano
