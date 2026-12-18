@@ -76,13 +76,18 @@ bool isPinnedTitle(uint64_t title);
 // The Async GPU mode a title starts with while its row is unset, "" for the core's default.
 // Monster Hunter XX: its hunter flickered dark with the interrupts raised at submit (mode 3),
 // and is steady with all GPU work on the thread and the interrupts in their place (mode 2).
+// Luigi's Mansion (the 2018 remake, every region): off. With the GPU work on its own thread, what
+// the game finds in memory at the end of its boot depends on how far that thread got in host time;
+// when the game's code runs fast (native CPU, or the JIT warm-up's precompiled blocks) it takes
+// another path, lays its GPU buffers out at address 0, writes through a null pointer 2356 times and
+// the screen stays black. With the GPU work on the emulation thread it plays, native CPU or not
+// (RG52 Mini, 18.12.2026).
 const char* asyncGpuTitleDefault(uint64_t title);
-// Native CPU (NCE) for a title while its row is unset: "0" for the titles it breaks, else the
-// console's default (ro.gammaos.azahar_nano.default.nce, set by a device's image), else "" (the
-// core's own: on). Luigi's Mansion (the 2018 remake, every region): under NCE it lays its GPU
-// buffers out at address 0 and writes through a null pointer 2356 times in the first seconds,
-// then the screen stays black; the recompiler runs it. Seen on RG52 Mini (GammaOS Next t50 and
-// dArkOS, 17.12.2026).
+// asyncGpuTitleDefault for the running game (setTitle): what the menu's Async GPU row names as
+// its default.
+std::string asyncGpuDefault();
+// Native CPU (NCE) for a title while its row is unset: the console's default
+// (ro.gammaos.azahar_nano.default.nce, set by a device's image), else "" (the core's own: on).
 std::string nceTitleDefault(uint64_t title);
 // nceTitleDefault for the running game (setTitle): what the menu's Native CPU row names as its
 // default.

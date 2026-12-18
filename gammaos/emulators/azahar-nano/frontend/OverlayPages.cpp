@@ -1429,17 +1429,27 @@ void Overlay::buildAdvancedPages() {
             {{"Off", "0"}, {"3 frames", "3"}, {"6 frames", "6"}, {"12 frames", "12"}},
             T("Vulkan: while draws are skipped for compiling shaders, keep the last complete frame on screen for up to this many frames"),
             nullptr, Apply::Launch));
-        // An empty value runs the core's default: all GPU work with early interrupts on every
-        // device (GPU::AsyncModeFromProps in the core).
-        pg.rows.push_back(propChoice("Async GPU", "persist.gammaos.azahar_nano.async_gpu", "",
-            {{"Default (All, Early Interrupts)", ""}, {"Off", "0"},
-             {"Command Lists", "1"}, {"All GPU Work", "2"}, {"All, Early Interrupts", "3"}},
-            T("Runs 3DS GPU work on its own thread. Change it per game only to fix glitches or hangs"),
-            nullptr, Apply::Launch));
+        // An empty value runs this title's mode when it needs one (settings::asyncGpuTitleDefault),
+        // else the core's default: all GPU work with early interrupts on every device
+        // (GPU::AsyncModeFromProps in the core). Default names which.
+        {
+            const std::string d = settings::asyncGpuDefault();
+            const char* name = d == "0"   ? "Off"
+                               : d == "1" ? "Command Lists"
+                               : d == "2" ? "All GPU Work"
+                                          : "All, Early Interrupts";
+            Row r = propChoice("Async GPU", "persist.gammaos.azahar_nano.async_gpu", "",
+                {{F("Default (%s)", T(name)), ""}, {T("Off"), "0"}, {T("Command Lists"), "1"},
+                 {T("All GPU Work"), "2"}, {T("All, Early Interrupts"), "3"}},
+                T("Runs 3DS GPU work on its own thread. Change it per game only to fix glitches or hangs"),
+                nullptr, Apply::Launch);
+            r.rawChoices = true;
+            pg.rows.push_back(r);
+        }
         // The native CPU core (the game's code run on the console's own CPU): on unless 0. The
         // clock row is its fallback for a game whose timing goes wrong with it.
-        // Default names what this game runs with when the row is unset: off for the titles NCE
-        // breaks, else the console's default (settings::nceTitleDefault), else on.
+        // Default names what this game runs with when the row is unset: the console's default
+        // (settings::nceTitleDefault), else on.
         {
             const bool off = settings::nceDefault() == "0";
             Row r = propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",

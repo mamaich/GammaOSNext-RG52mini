@@ -2514,7 +2514,7 @@ int main(int argc, char** argv) {
             if (v.empty() && strcmp(key, "async_gpu") == 0) {
                 v = azahar_nano::settings::asyncGpuTitleDefault(azahar_nano::romTitleId(rom));
             }
-            // (unset: NCE off for the titles it breaks, else the console's default)
+            // (unset: the console's default)
             if (v.empty() && strcmp(key, "nce") == 0) {
                 v = azahar_nano::settings::nceTitleDefault(azahar_nano::romTitleId(rom));
             }
