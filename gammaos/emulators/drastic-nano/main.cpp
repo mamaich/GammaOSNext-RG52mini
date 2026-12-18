@@ -5067,6 +5067,8 @@ RunLoopResult runLoopSf(drastic_nano::IDisplayBackend* backend,
     // framework-driven sleep, so wake only resumes what we paused (never undoing
     // an overlay-menu-held pause). See the screen_off handling in the loop below.
     bool sfPausedForSleep = false;
+    // and true once the AAudio sink was stopped for it (whether or not the menu held the pause)
+    bool sfAudioSlept = false;
 
     // Lightweight present-rate log: count presents and report the measured FPS
     // every ~2 seconds. SurfaceFlinger keeps no latency stats for a
@@ -5127,13 +5129,27 @@ RunLoopResult runLoopSf(drastic_nano::IDisplayBackend* backend,
                     sfPausedForSleep = true;
                     ALOGI("drastic-nano: screen off, pausing DS core");
                 }
+                // The sink stops too, as in doSleep(): a paused core's stream still runs, so
+                // AudioFlinger keeps its wakelock and the speaker amplifier on and the device
+                // cannot suspend (audioserver is no longer stopped for the sleep: the framework's
+                // own waits on it restarted system_server).
+                if (!sfAudioSlept) {
+                    dr->setAudioSleep(true);
+                    sfAudioSlept = true;
+                }
                 struct timespec ts = {0, 100L * 1000 * 1000};  // 100 ms idle
                 nanosleep(&ts, nullptr);
                 continue;
-            } else if (sfPausedForSleep) {
-                dr->pauseToggle(false);
-                sfPausedForSleep = false;
-                ALOGI("drastic-nano: screen on, resuming DS core");
+            } else {
+                if (sfAudioSlept) {
+                    dr->setAudioSleep(false);
+                    sfAudioSlept = false;
+                }
+                if (sfPausedForSleep) {
+                    dr->pauseToggle(false);
+                    sfPausedForSleep = false;
+                    ALOGI("drastic-nano: screen on, resuming DS core");
+                }
             }
         }
 
