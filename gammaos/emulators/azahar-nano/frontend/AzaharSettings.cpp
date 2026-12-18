@@ -297,14 +297,6 @@ const char* asyncGpuTitleDefault(uint64_t title) {
     };
     for (uint64_t t : kNoEarlyInterrupts)
         if (title == t) return "2";
-    static const uint64_t kNoAsyncGpu[] = {
-        0x00040000001D1900ull,   // Luigi's Mansion, America
-        0x00040000001D1A00ull,   // Luigi's Mansion, Europe (the release this was measured with)
-        0x00040000001D1800ull,   // Luigi Mansion, Japan
-        0x00040000001D4F00ull,   // Luigi's Mansion, Korea
-    };
-    for (uint64_t t : kNoAsyncGpu)
-        if (title == t) return "0";
     return "";
 }
 

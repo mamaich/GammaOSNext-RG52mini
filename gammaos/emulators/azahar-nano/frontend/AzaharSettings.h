@@ -76,12 +76,9 @@ bool isPinnedTitle(uint64_t title);
 // The Async GPU mode a title starts with while its row is unset, "" for the core's default.
 // Monster Hunter XX: its hunter flickered dark with the interrupts raised at submit (mode 3),
 // and is steady with all GPU work on the thread and the interrupts in their place (mode 2).
-// Luigi's Mansion (the 2018 remake, every region): off. With the GPU work on its own thread, what
-// the game finds in memory at the end of its boot depends on how far that thread got in host time;
-// when the game's code runs fast (native CPU, or the JIT warm-up's precompiled blocks) it takes
-// another path, lays its GPU buffers out at address 0, writes through a null pointer 2356 times and
-// the screen stays black. With the GPU work on the emulation thread it plays, native CPU or not
-// (RG52 Mini, 18.12.2026).
+// (Luigi's Mansion, the 2018 remake, ran with it off until the core held the output of queued
+// fills, transfers and copies: its boot copy into the heap ran after the game had used those bytes
+// when the game's code ran fast. With the holds it plays in mode 3, native CPU or not.)
 const char* asyncGpuTitleDefault(uint64_t title);
 // asyncGpuTitleDefault for the running game (setTitle): what the menu's Async GPU row names as
 // its default.
