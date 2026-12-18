@@ -230,6 +230,14 @@ public class WifiHalHidlImpl implements IWifiHal {
 
     private boolean registerHalCallback() {
         final String methodStr = "registerHalCallback";
+        // GammaOS: mWifi is null here when stopInternal() just before lost the HAL. The RK3562
+        // vendor HAL dies in wifi_cleanup() when it is stopped after a system_server restart,
+        // and the NullPointerException then took the new system_server down too. The HAL
+        // comes back on its own, and initWifiIfNecessaryLocked() registers the callback then.
+        if (mWifi == null) {
+            Log.e(TAG, methodStr + ": IWifi is gone, the callback waits for the HAL to return");
+            return false;
+        }
         try {
             android.hardware.wifi.V1_5.IWifi wifi15 = getWifiV1_5Mockable();
             WifiStatus status;
