@@ -92,8 +92,10 @@
 - `gammaos-nano` собирать через `m gammaos-nano` после `lunch`: прямой ninja не
   видит правок `Android.bp`.
 - Эмуляторы nano (`gammaos/emulators/azahar-nano`, `drastic-nano`, `melonds-nano`) лежат
-  в git собранными, в своих `prebuilt/`. Пересобираются они своими `build.sh` с NDK (см.
-  `BUILDING.md` в каждом), сборка образа их не трогает.
+  в git целиком (исходники эмулятора, правки, общий код; подмодулей нет) и собранными, в
+  своих `prebuilt/`. Пересобираются они с NDK своими `build.sh`, у `melonds-nano` —
+  `build-core.sh`; сборка образа их не трогает. `README.md` и `BUILDING.md` внутри — от
+  GammaOS и говорят о подмодулях, у нас их нет: см. `doc/rg52mini/09-эмуляторы-nano.md`.
 - **Пока идёт сборка, не делай операций git в этом дереве** (checkout, reset,
   cherry-pick, stash): однажды это подменило файлы прямо под сборкой.
 - Сборка идёт часы. Запускай её отвязанно от сессии агента (`nohup setsid …`),
