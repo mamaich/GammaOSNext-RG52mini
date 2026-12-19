@@ -52,10 +52,16 @@ NINJA="$NANO_NINJA"
 
 # The Azahar commit the core is built from goes into every save state (core/savestate.cpp,
 # StateLine): a state made by a core built on another Azahar has another layout and is refused.
-UPSTREAM_BASE="$(git -C "$REPO/upstream/azahar" rev-parse --short=12 HEAD 2>/dev/null || true)"
-# (a source bundle has Azahar's files without git, and the commit in upstream/azahar.pin)
-if [ -z "$UPSTREAM_BASE" ] && [ -f "$REPO/upstream/azahar.pin" ]; then
+# upstream/azahar.pin names it. upstream/azahar is a folder of this repository, not a repository
+# of its own: git there answers with this repository's commit, which changed the line with every
+# commit here and refused the states of the build before (19.12.2026). git is asked only when
+# the folder is a repository itself.
+UPSTREAM_BASE=""
+if [ -f "$REPO/upstream/azahar.pin" ]; then
     UPSTREAM_BASE="$(head -c 12 "$REPO/upstream/azahar.pin")"
+elif [ "$(git -C "$REPO/upstream/azahar" rev-parse --show-toplevel 2>/dev/null)" = \
+      "$(cd "$REPO/upstream/azahar" && pwd -P)" ]; then
+    UPSTREAM_BASE="$(git -C "$REPO/upstream/azahar" rev-parse --short=12 HEAD)"
 fi
 BASE_FLAG="${UPSTREAM_BASE:+-DGAMMAOS_UPSTREAM_BASE=$UPSTREAM_BASE}"
 

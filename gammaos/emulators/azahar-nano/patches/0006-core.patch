@@ -1312,7 +1312,19 @@
  
 --- a/src/core/cheats/cheats.cpp
 +++ b/src/core/cheats/cheats.cpp
-@@ -103,6 +103,14 @@
+@@ -30,6 +30,11 @@
+     event = system.CoreTiming().RegisterEvent(
+         "CheatCore::run_event",
+         [this](u64 thread_id, s64 cycle_late) { RunCallback(thread_id, cycle_late); });
++    // GammaOS: a loaded save state already holds the run event it was saved with (System::
++    // serialize calls this right after the queue is loaded), and every copy reschedules itself:
++    // one more copy per load, and a state carried them on (Super Mario 3D Land states with 19
++    // and 27). The copies of the state, or of an old one, go before the one this connects.
++    system.CoreTiming().UnscheduleEvent(event, 0);
+     system.CoreTiming().ScheduleEvent(run_interval_ticks, event);
+ }
+ 
+@@ -103,6 +108,14 @@
      }
  }
  
@@ -2091,7 +2103,7 @@
          system_mem_mode = Settings::values.is_new_3ds.GetValue() ? Kernel::MemoryMode::NewProd
                                                                   : Kernel::MemoryMode::Prod;
          used_default_mem_mode = true;
-@@ -554,8 +1095,219 @@
+@@ -554,8 +1095,351 @@
  }
  
  PerfStats::Results System::GetAndResetPerfStats() {
@@ -2154,6 +2166,32 @@
 +// keeps up, backing off longer each time a raise costs speed. The user's own clock setting is
 +// the ceiling, 20% the floor, nothing is written to the settings. Fast forward, the loading
 +// screen and stretches without game frames (loads, videos) are left alone.
++//
++// GammaOS deep steps: a game that draws a frame for every display frame gains nothing from a
++// step of ten (it still computes and draws every frame) and everything from the clock at which
++// its frame no longer fits one display frame: then it draws every second one, and the console
++// keeps up. Castlevania: Mirror of Fate's intro at 100% runs at 64% speed, 38 fps; the step to
++// 90% did not help, 80% neither, and the clock went back to 100. So when a step of ten did not
++// help such a game, the clock goes to 60% of where it was, and once more to 60% of that if the
++// game still draws every frame; kept when the speed comes up by ten points, otherwise back.
++// A game that counts time by its frames instead of the clock then runs at half its speed
++// instead of at the speed the console managed, and no game was found yet that gains from a deep
++// step: Castlevania's first level at 78% speed draws every frame at 60% of the clock, and at
++// 40% it leaves out a few frames for 80% (19.12.2026). So deep steps are off: the property
++// sys.gammaos.azahar_nano.clock_deep=1 turns them on for every title, kDeepTitles for the titles
++// known to keep their own time and to gain from them.
++// The clock a title kept is remembered (<user>/adaptive-clock/<title id>) and taken at its next
++// start, so the search is not made again in every session.
++namespace {
++// Titles that keep their own time when they draw fewer frames (tested on the RG52 Mini)
++constexpr std::array<u64, 0> kDeepTitles{};
++
++std::string AdaptiveClockMemoryPath(u64 title_id) {
++    return fmt::format("{}adaptive-clock/{:016X}", FileUtil::GetUserPath(FileUtil::UserPath::UserDir),
++                       title_id);
++}
++} // Anonymous namespace
++
 +void System::AdaptiveClockTick(const PerfStats::Results& results) {
 +    // Debug: persist.gammaos.azahar_nano.dbg_threads=1 logs every guest thread's status, PC
 +    // and wait objects once a second (a title that stops taking input while its services
@@ -2219,6 +2257,7 @@
 +                             settle, settle - 1, std::memory_order_relaxed)) {
 +    }
 +    if (settle > 0) {
++        ac.deep_stage = 0;
 +        ac.slow_seconds = 0;
 +        ac.ok_seconds = 0;
 +        ac.seconds_since_down = 1000;
@@ -2228,6 +2267,21 @@
 +    constexpr int kStep = 10;
 +    constexpr int kFloor = 20;
 +    constexpr double kFullSpeed = 0.97;
++    // GammaOS deep steps: how far one goes (percent of the clock it starts from), and whether
++    // this title may take one at this speed (see the comment above the function).
++    static const int kDeepPct = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.clock_deep_pct", v);
++        const int pct = std::atoi(v);
++        return pct >= 20 && pct <= 90 ? pct : 60;
++    }();
++    const auto DeepAllowed = [&]() {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.clock_deep", v);
++        if (v[0] == '0') return false;
++        if (v[0] == '1') return true;
++        return std::find(kDeepTitles.begin(), kDeepTitles.end(), title_id) != kDeepTitles.end();
++    };
 +    ac.seconds_since_raise++;
 +    ac.seconds_since_down++;
 +    if (ac.down_hold > 0) {
@@ -2235,11 +2289,70 @@
 +    }
 +    const auto apply = [&](int pct, const char* why) {
 +        ac.current = pct;
++        ac.held_seconds = 0;
 +        publish();
 +        timing->UpdateClockSpeed(static_cast<u32>(pct));
-+        LOG_INFO(Core, "adaptive clock: {}% ({}; speed {:.0f}%, game {:.1f} fps)", pct, why,
-+                 results.emulation_speed * 100.0, results.game_fps);
++        LOG_INFO(Core, "adaptive clock: {}% ({}; speed {:.0f}%, game {:.1f} fps, display {:.1f})",
++                 pct, why, results.emulation_speed * 100.0, results.game_fps, results.system_fps);
 +    };
++    if (ac.deep_hold > 0) {
++        ac.deep_hold--;
++    }
++    // The clock this title kept in an earlier session
++    if (!ac.memory_read) {
++        ac.memory_read = true;
++        std::string text;
++        if (title_id != 0 &&
++            FileUtil::ReadFileToString(true, AdaptiveClockMemoryPath(title_id), text) > 0) {
++            const int pct = std::atoi(text.c_str());
++            if (pct >= kFloor && pct < ac.base) {
++                ac.memory_clock = pct;
++                ac.raise_hold = 30;
++                ac.seconds_since_raise = 1000;
++                apply(pct / kStep * kStep, "remembered for this title");
++                return;
++            }
++        }
++    }
++    const bool fills = results.game_fps >= 0.9 * results.system_fps;
++    if (ac.deep_stage > 0) {
++        // (the first two seconds are the change itself; the next two are judged)
++        if (++ac.deep_seconds >= 3) {
++            ac.deep_sum += results.emulation_speed;
++            ac.deep_n++;
++        }
++        if (ac.deep_seconds < 4) {
++            return;
++        }
++        const double mean = ac.deep_sum / ac.deep_n;
++        if (mean >= kFullSpeed || mean >= ac.deep_speed_before + 0.10) {
++            ac.deep_stage = 0;
++            ac.ok_seconds = 0;
++            ac.slow_seconds = 0;
++            ac.seconds_since_down = 1000;
++            ac.seconds_since_raise = 1000;
++            ac.raise_hold = 30;
++            LOG_INFO(Core, "adaptive clock: {}% kept (deep step; speed {:.0f}% from {:.0f}%, game {:.1f} fps)",
++                     ac.current, mean * 100.0, ac.deep_speed_before * 100.0, results.game_fps);
++            return;
++        }
++        const int deeper = std::max(ac.current * kDeepPct / 100 / kStep * kStep, kFloor);
++        if (ac.deep_stage == 1 && fills && deeper < ac.current) {
++            ac.deep_stage = 2;
++            ac.deep_seconds = 0;
++            ac.deep_sum = 0.0;
++            ac.deep_n = 0;
++            apply(deeper, "deeper step: still every frame drawn");
++            return;
++        }
++        ac.deep_stage = 0;
++        ac.deep_hold = 300;
++        ac.down_hold = 30;
++        ac.slow_seconds = 0;
++        ac.seconds_since_down = 1000;
++        apply(ac.deep_from, "deep step did not help");
++        return;
++    }
 +    // Two seconds after a step down: did it help? Both sides are the mean of two seconds: one
 +    // second alone swings by several percent in a busy scene, and a step that helped was taken
 +    // back on a bad second (Luigi's Mansion: Dark Moon's first mission, 80 to 95%).
@@ -2262,6 +2375,19 @@
 +    ac.speed_last = results.emulation_speed;
 +    if (ac.seconds_since_down == judge_after && speed_pair < kFullSpeed &&
 +        speed_pair < ac.speed_before_down + 0.03) {
++        const int deep = std::max(ac.clock_before_down * kDeepPct / 100 / kStep * kStep, kFloor);
++        if (ac.fills_before && ac.deep_hold == 0 && deep < ac.current &&
++            DeepAllowed()) {
++            ac.deep_stage = 1;
++            ac.deep_from = std::min(ac.clock_before_down, ac.base);
++            ac.deep_speed_before = ac.speed_before_down;
++            ac.deep_seconds = 0;
++            ac.deep_sum = 0.0;
++            ac.deep_n = 0;
++            ac.slow_seconds = 0;
++            apply(deep, "deep step: every frame drawn");
++            return;
++        }
 +        ac.down_hold = clock_fast ? 8 : 30;
 +        ac.slow_seconds = 0;
 +        apply(std::min(ac.clock_before_down, ac.base), "step down did not help");
@@ -2269,6 +2395,7 @@
 +    }
 +    if (results.emulation_speed < kFullSpeed) {
 +        ac.ok_seconds = 0;
++        ac.held_seconds = 0;
 +        if (ac.seconds_since_raise <= 5) {
 +            // The last raise cost the speed: back off, and wait longer before the next try.
 +            ac.raise_hold = std::min(ac.raise_hold * 2, 120);
@@ -2298,6 +2425,7 @@
 +                                           ? results.emulation_speed
 +                                           : (results.emulation_speed + speed_last) / 2.0;
 +                ac.clock_before_down = ac.current;
++                ac.fills_before = fills;
 +                ac.seconds_since_down = 0;
 +                apply(next, "below full speed");
 +            }
@@ -2305,6 +2433,22 @@
 +        return;
 +    }
 +    ac.slow_seconds = 0;
++    if (title_id != 0) {
++        // (a minute at full speed below the user's clock is remembered; five at it forget it)
++        ac.held_seconds++;
++        if (ac.current < ac.base && ac.held_seconds >= 60 && ac.memory_clock != ac.current) {
++            const std::string path = AdaptiveClockMemoryPath(title_id);
++            FileUtil::CreateFullPath(path);
++            FileUtil::WriteStringToFile(true, path, std::to_string(ac.current));
++            ac.memory_clock = ac.current;
++            LOG_INFO(Core, "adaptive clock: {}% remembered for {:016X}", ac.current, title_id);
++        } else if (ac.current >= ac.base && ac.held_seconds >= 300 && ac.memory_clock != 0) {
++            FileUtil::Delete(AdaptiveClockMemoryPath(title_id));
++            ac.memory_clock = 0;
++            LOG_INFO(Core, "adaptive clock: the clock of {:016X} forgotten (full speed at {}%)",
++                     title_id, ac.base);
++        }
++    }
 +    if (ac.current < ac.base && ++ac.ok_seconds >= ac.raise_hold) {
 +        ac.ok_seconds = 0;
 +        ac.seconds_since_raise = 0;
@@ -2313,7 +2457,7 @@
  }
  
  PerfStats::Results System::GetLastPerfStats() {
-@@ -566,6 +1318,12 @@
+@@ -566,6 +1450,12 @@
      return perf_stats->GetStableFrameTimeScale();
  }
  
@@ -2326,7 +2470,7 @@
  void System::Reschedule() {
      if (!curr_core_reschedule_pending) {
          return;
-@@ -610,9 +1368,15 @@
+@@ -610,9 +1500,15 @@
  
      LOG_DEBUG(HW_Memory, "initialized OK");
  
@@ -2344,7 +2488,7 @@
                                        movie.GetOverrideBaseTicks());
  
      kernel = std::make_unique<Kernel::KernelSystem>(
-@@ -679,10 +1443,16 @@
+@@ -679,10 +1575,16 @@
          registered_image_interface = std::make_shared<Frontend::ImageInterface>();
      }
  
@@ -2363,7 +2507,7 @@
      gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
          gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
      });
-@@ -798,6 +1568,7 @@
+@@ -798,6 +1700,7 @@
  }
  
  void System::Shutdown(bool is_deserializing) {
@@ -2371,7 +2515,7 @@
  
  #ifdef ENABLE_SCRIPTING
      // Stop the RPC server before anything its requests may touch is torn down
-@@ -807,7 +1578,22 @@
+@@ -807,7 +1710,22 @@
      // Shutdown emulation session
      is_powered_on = false;
  
@@ -2395,7 +2539,7 @@
      if (!is_deserializing) {
          lle_modules.clear();
  #ifdef ENABLE_GDBSTUB
-@@ -816,7 +1602,9 @@
+@@ -816,7 +1734,9 @@
          perf_stats.reset();
          app_loader.reset();
      }
@@ -2406,7 +2550,7 @@
      archive_manager.reset();
      service_manager.reset();
      dsp_core.reset();
-@@ -834,7 +1622,9 @@
+@@ -834,7 +1754,9 @@
          room_member->SendGameInfo(game_info);
      }
  
@@ -2417,7 +2561,7 @@
  
      SetInfoLEDColor({});
  
-@@ -892,7 +1682,12 @@
+@@ -892,7 +1814,12 @@
      }
  
      if (IsPoweredOn()) {
@@ -2431,7 +2575,7 @@
          dsp_core->SetSink(Settings::values.output_type.GetValue(),
                            Settings::values.output_device.GetValue());
          dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
-@@ -964,6 +1759,17 @@
+@@ -964,6 +1891,17 @@
  
  template <class Archive>
  void System::serialize(Archive& ar, const unsigned int file_version) {
@@ -2449,7 +2593,7 @@
  
      if (Archive::is_loading::value) {
          save_state_status = SaveStateStatus::LOADING;
-@@ -985,23 +1791,55 @@
+@@ -985,23 +1923,55 @@
      ar & mem_mode;
  
      if (Archive::is_loading::value) {
@@ -2508,7 +2652,7 @@
  
      // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
      // serialization; this means that the DSP Settings need to match for loading to work.
-@@ -1012,10 +1850,14 @@
+@@ -1012,10 +1982,14 @@
          throw std::runtime_error("LLE audio not supported for save states");
      }
  
@@ -2523,7 +2667,7 @@
  
      // This needs to be set from somewhere - might as well be here!
      if (Archive::is_loading::value) {
-@@ -1057,9 +1899,725 @@
+@@ -1057,9 +2031,725 @@
          ar & cheats_pid;
      }
  
@@ -3343,7 +3487,7 @@
      /**
       * Gets a reference to the emulated DSP.
       * @returns A reference to the emulated DSP.
-@@ -326,6 +377,48 @@
+@@ -326,6 +377,63 @@
      }
  
      std::unique_ptr<PerfStats> perf_stats;
@@ -3363,6 +3507,21 @@
 +        double speed_last = 1.0; // the speed of the second before this one
 +        int seconds_since_down = 1000;
 +        int down_hold = 0;   // seconds before another step down is tried after one did not help
++        // Deep steps (see AdaptiveClockTick): the game drew every display frame before the
++        // last step down; the deep step being judged (0: none, 1, 2) and what it started from.
++        bool fills_before = false;
++        int deep_stage = 0;
++        int deep_from = 0;
++        double deep_speed_before = 0.0;
++        int deep_seconds = 0;
++        double deep_sum = 0.0;
++        int deep_n = 0;
++        int deep_hold = 0;   // seconds before deep steps are tried again
++        // The clock this title is remembered at: read at the first tick with game frames, written
++        // after a minute at full speed below the user's clock, removed after five at it.
++        bool memory_read = false;
++        int memory_clock = 0;
++        int held_seconds = 0;
 +    } adaptive_clock;
 +    void AdaptiveClockTick(const PerfStats::Results& results);
 +    /// GammaOS: the adaptive clock makes no decision for its next `seconds` ticks: the internal
@@ -3392,7 +3551,7 @@
      FrameLimiter frame_limiter;
  
      void SetStatus(ResultStatus new_status, const char* details = nullptr) {
-@@ -343,6 +436,11 @@
+@@ -343,6 +451,11 @@
          return *app_loader;
      }
  
@@ -3404,7 +3563,7 @@
      /// Frontend Applets
  
      void RegisterMiiSelector(std::shared_ptr<Frontend::MiiSelector> mii_selector);
-@@ -393,6 +491,9 @@
+@@ -393,6 +506,9 @@
  
      void SaveState(u32 slot) const;
  
@@ -3414,7 +3573,7 @@
      void LoadState(u32 slot);
  
      std::vector<u8> SaveStateBuffer() const;
-@@ -462,6 +563,9 @@
+@@ -462,6 +578,9 @@
      }
  
  private:
@@ -3424,7 +3583,7 @@
      /**
       * Initialize the emulated system.
       * @param emu_window Reference to the host-system window used for video output and keyboard
-@@ -491,6 +595,39 @@
+@@ -491,6 +610,39 @@
  
      /// ARM11 CPU core
      std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
@@ -3464,7 +3623,7 @@
      ARM_Interface* running_core = nullptr;
  
      /// DSP core
-@@ -542,6 +679,7 @@
+@@ -542,6 +694,7 @@
      Common::Event pending_work_event;
  
      std::atomic_bool is_powered_on{};
@@ -3472,7 +3631,7 @@
  
      SaveStateStatus save_state_status = SaveStateStatus::NONE;
      SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
-@@ -561,6 +699,11 @@
+@@ -561,6 +714,11 @@
      std::mutex signal_mutex;
      Signal current_signal;
      u32 signal_param;
@@ -8167,10 +8326,12 @@
      std::chrono::microseconds frame_limiting_delta_err{0};
 --- a/src/core/savestate.cpp
 +++ b/src/core/savestate.cpp
-@@ -2,8 +2,18 @@
+@@ -2,8 +2,21 @@
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
  
++#include <algorithm>
++#include <array>
 +#include <atomic>
  #include <chrono>
 +#include <condition_variable>
@@ -8181,12 +8342,13 @@
 +#include <thread>
  #include <sstream>
 +#include <streambuf>
++#include <string_view>
 +#include <system_error>
 +#include <zstd.h>
  #include <cryptopp/hex.h>
  #include <fmt/ranges.h>
  #include "common/archives.h"
-@@ -12,12 +22,18 @@
+@@ -12,12 +25,18 @@
  #include "common/scm_rev.h"
  #include "common/swap.h"
  #include "common/zstd_compression.h"
@@ -8205,7 +8367,7 @@
  namespace Core {
  
  #pragma pack(push, 1)
-@@ -38,6 +54,24 @@
+@@ -38,6 +57,41 @@
  
  constexpr std::array<u8, 4> header_magic_bytes{{'C', 'S', 'T', 0x1B}};
  
@@ -8219,6 +8381,7 @@
 +// anything is read.
 +#define GAMMAOS_STATE_LINE_TEXT_(x) #x
 +#define GAMMAOS_STATE_LINE_TEXT(x) GAMMAOS_STATE_LINE_TEXT_(x)
++
 +static std::string StateLine() {
 +#ifdef GAMMAOS_UPSTREAM_BASE
 +    return "az-" GAMMAOS_STATE_LINE_TEXT(GAMMAOS_UPSTREAM_BASE);
@@ -8227,17 +8390,33 @@
 +#endif
 +}
 +
++// GammaOS: until 19.12.2026 build-core.sh wrote azahar-nano's own commit into the line instead
++// of Azahar's (git in upstream/azahar answered for the repository around it), so every
++// azahar-nano commit made a new line and refused the states of the core before it. These cores
++// were all built on Azahar 6f293a24daa2, and azahar-nano's changes since then serialize nothing
++// new: their states are this core's own while it is built on that Azahar. The lines are of the
++// cores that went out (test builds, the v1.23 candidates).
++static bool SameAzaharLine(const std::string& line) {
++    if (line == StateLine()) {
++        return true;
++    }
++    static constexpr std::array<std::string_view, 4> kEarlierLines{
++        "az-81b8198e3678", "az-bae4476d7856", "az-f92f63f653eb", "az-65c70047b30b"};
++    return StateLine() == "az-6f293a24daa2" &&
++           std::find(kEarlierLines.begin(), kEarlierLines.end(), line) != kEarlierLines.end();
++}
++
  static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 slot) {
      if (movie_id) {
          return fmt::format("{}{:016X}.movie{:016X}.{:02d}.cst",
-@@ -74,9 +108,15 @@
+@@ -74,9 +128,15 @@
          info.build_name = build_name;
          info.build_version = build_version;
  
 -        info.status = Common::g_build_version == info.build_version
 +        // GammaOS: another revision built on the same Azahar is a revision mismatch
 +        // (loadable); anything else, an empty field included, is another build.
-+        info.status = StateLine() == info.build_version
++        info.status = SameAzaharLine(info.build_version)
                            ? SaveStateInfo::ValidationStatus::RevisionMismatch
                            : SaveStateInfo::ValidationStatus::BuildMismatch;
 +        if (info.status == SaveStateInfo::ValidationStatus::RevisionMismatch) {
@@ -8247,7 +8426,7 @@
      }
      return true;
  }
-@@ -145,6 +185,397 @@
+@@ -145,6 +205,397 @@
      return info;
  }
  
@@ -8645,7 +8824,7 @@
  void System::SaveState(u32 slot) const {
      if (app_loader) {
          if (!app_loader->SupportsSaveStates()) {
-@@ -152,27 +583,22 @@
+@@ -152,27 +603,22 @@
                                       "loader (Artic Base).");
          }
      }
@@ -8683,7 +8862,7 @@
      CSTHeader header{};
      header.filetype = header_magic_bytes;
      header.program_id = title_id;
-@@ -187,14 +613,89 @@
+@@ -187,14 +633,89 @@
      std::memset(header.build_name.data(), 0, sizeof(header.build_name));
      std::memcpy(header.build_name.data(), build_fullname.c_str(),
                  std::min(build_fullname.length(), sizeof(header.build_name) - 1));
@@ -8777,7 +8956,7 @@
      if (app_loader) {
          if (!app_loader->SupportsSaveStates()) {
              throw std::runtime_error("Savestates are not supported by the current application "
-@@ -209,39 +710,41 @@
+@@ -209,39 +730,41 @@
      const u64 movie_id = movie.GetCurrentMovieID();
      const auto path = GetSaveStatePath(title_id, movie_id, slot);
  
@@ -8847,7 +9026,7 @@
  }
  
  std::vector<u8> System::SaveStateBuffer() const {
-@@ -269,7 +772,7 @@
+@@ -269,7 +792,7 @@
      std::memcpy(header.build_name.data(), build_fullname.c_str(),
                  std::min(build_fullname.length(), sizeof(header.build_name) - 1));
  
