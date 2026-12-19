@@ -61,6 +61,7 @@ Flycast, DraStic, mupen64plus, Daijishō, с v1.13 — эмулятор 3DS azah
 
 | Выпуск | Дата | Коротко |
 |---|---|---|
+| [v1.23](https://github.com/mamaich/GammaOSNext-RG52mini/releases/tag/v1.23) — [подробности](release-v1.23.md) | 20.12.2026 | melonDS на одном экране; azahar-nano 1.0.9 и DraStic 1.0.1; исправлен компилятор шейдеров 3DS; параметры запуска игр и настройки для разработчиков в nano |
 | [v1.22](https://github.com/mamaich/GammaOSNext-RG52mini/releases/tag/v1.22) — [подробности](release-v1.22.md) | 26.11.2026 | новые PPSSPP, Flycast и Aurora Store и их обновление после OTA; яркость, усилитель и статистика использования в nano; темы ES-DE при отстающих часах |
 | [v1.21](https://github.com/mamaich/GammaOSNext-RG52mini/releases/tag/v1.21) — [подробности](release-v1.21.md) | 17.11.2026 | выбор кнопок режима мыши в настройках геймпада; выключенная комбинация мыши больше не срабатывает на SELECT+R1 |
 | [v1.20](https://github.com/mamaich/GammaOSNext-RG52mini/releases/tag/v1.20) — [подробности](release-v1.20.md) | 13.11.2026 | сон после двух часов без нажатий; защита от блокировки паролем; исправления мерцания, EKA2L1 и настроек после обновления из nano |

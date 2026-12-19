@@ -1,8 +1,24 @@
-# Выпуск v1.23 (заготовка)
+# Выпуск v1.23
 
 GammaOS Next (LineageOS 21 / Android 14) для карманной консоли **AISLPC RG52 Mini**
 на Rockchip RK3562. Здесь перечислено то, что изменилось после
-[v1.22](release-v1.22.md).
+[v1.22](release-v1.22.md). Новый эмулятор DS melonDS на одном экране, новые версии
+эмулятора 3DS (azahar-nano 1.0.9, по умолчанию с Vulkan-драйвером malisx2) и DraStic
+в nano (1.0.1), исправленный компилятор шейдеров 3DS и правки оболочки nano из апстрима.
+
+| | |
+|---|---|
+| Образ | `GammaOSCore-RG52Mini-20261219-2356.img.xz`, 1,71 ГиБ (1 834 944 364 байт) |
+| sha256 архива | `fa4c7eca2e0434b1110ce405bb89391ee3abb32fab80d6716ae662782e6b575a` |
+| sha256 образа | `0347b3f774af1af8c1dd61a6fb7e5c62c8a39daf38c5e3527d32c0ed4064cdad` |
+| Пакет обновления | `GammaOSCore-RG52Mini-20261219-2356-ota.zip` — для тех, кто уже на v1.3–v1.22 |
+| Ядро | Linux 5.10.226, [mamaich/kernel_rk3562_rg52mini](https://github.com/mamaich/kernel_rk3562_rg52mini); после v1.22 добавлен вызов NCE для эмулятора 3DS (`41ba25207`, `11f89008f`) |
+| Основа | GammaOS Next Core (вариант на базе Android TV), Android 14; изменения апстрима GammaOS Next по 26.10.2026 и часть более поздних правок (ниже), кроме правок под два встроенных экрана и драйвера Adreno; эмуляторы nano — из исходников GammaOS 1.5.1 |
+| Загрузчик | [mamaich/u-boot-rk3562-rg52mini](https://github.com/mamaich/u-boot-rk3562-rg52mini), тег `rg52mini-1.6`; без изменений после v1.22 |
+| Раздел vendor | от Android 13 (SyachOS), с вырезанным лишним и подменённым драйвером графики; без изменений после v1.22 |
+
+Общая карта с GammaOS Next и dArkOS обновляется тем же пакетом, см.
+[RG52mini-dualboot](https://github.com/mamaich/RG52mini-dualboot/releases).
 
 ## Что нового
 
