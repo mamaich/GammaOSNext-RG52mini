@@ -277,6 +277,86 @@ native_mutex_common:
     b native_call_entry
     .ltorg
 
+    .global native_arbitrate_entry
+    .type native_arbitrate_entry, %function
+@ From the trampoline of a patched ArbitrateAddress (0x22), lr pointing at the trampoline's
+@ fourth word, as for the routines around (same save area, same way out). A signal (r2 = 0) of
+@ an arbiter in the emulator's table (shared arbiters) on an address no thread waits on (not in
+@ shared arbiter_waits) wakes nobody and changes nothing in the kernel: answered with r0 = 0
+@ and counted. Anything else leaves the guest as every call does.
+native_arbitrate_entry:
+    str r0, [lr, #52]
+    str r1, [lr, #56]
+    str r2, [lr, #60]
+    str r3, [lr, #64]
+    str r4, [lr, #68]
+    str r5, [lr, #72]
+    str r12, [lr, #76]
+    mrs r3, apsr
+    str r3, [lr, #80]
+    cmp r2, #0
+    bne 9f
+    ldr r2, =shared
+    ldr r2, [r2]
+    ldr r3, =native_arbiter_offsets
+    ldr r4, [r3]
+    add r4, r2, r4
+    ldr r12, [r4]
+    add r5, r4, #4
+1:
+    cmp r12, #0
+    beq 9f
+    ldr r3, [r5], #4
+    cmp r3, r0
+    beq 2f
+    sub r12, r12, #1
+    b 1b
+2:
+    ldr r3, =native_arbiter_offsets
+    ldr r4, [r3, #4]
+    add r4, r2, r4
+    ldr r12, [r4]
+    add r5, r4, #4
+3:
+    cmp r12, #0
+    beq 4f
+    ldr r3, [r5], #4
+    cmp r3, r1
+    beq 9f
+    sub r12, r12, #1
+    b 3b
+4:
+    ldr r3, =native_arbiter_offsets
+    ldr r4, [r3, #8]
+    ldr r12, [r2, r4]
+    add r12, r12, #1
+    str r12, [r2, r4]
+    ldr r2, [lr, #80]
+    msr APSR_nzcvqg, r2
+    mov r0, #0
+    ldr r1, [lr, #56]
+    ldr r2, [lr, #60]
+    ldr r3, [lr, #64]
+    ldr r4, [lr, #68]
+    ldr r5, [lr, #72]
+    ldr r12, [lr, #76]
+    bx lr
+9:
+    ldr r2, [lr, #8]
+    str r2, [lr, #92]
+    ldr r2, [lr, #80]
+    msr APSR_nzcvqg, r2
+    ldr r0, [lr, #52]
+    ldr r1, [lr, #56]
+    ldr r2, [lr, #60]
+    ldr r3, [lr, #64]
+    ldr r4, [lr, #68]
+    ldr r5, [lr, #72]
+    ldr r12, [lr, #76]
+    add lr, lr, #84
+    b native_call_entry
+    .ltorg
+
     .global native_event_clear_entry
     .type native_event_clear_entry, %function
     .global native_event_signal_entry

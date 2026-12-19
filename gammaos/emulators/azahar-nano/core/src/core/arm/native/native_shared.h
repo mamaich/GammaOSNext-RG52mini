@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 /// (the number counts the layouts of this block: a helper of another one does not start)
-#define NATIVE_SHARED_MAGIC 0x344E5A41u /* "AZN4" */
+#define NATIVE_SHARED_MAGIC 0x354E5A41u /* "AZN5" */
 #define NATIVE_SHARED_BYTES 65536u
 /// Guest addresses from here on are never mapped in the helper: its own code, stacks and this
 /// block live above.
@@ -130,6 +130,8 @@ struct NativeEvent {
 };
 
 #define NATIVE_MOST_EVENTS 32u
+#define NATIVE_MOST_ARBITERS 8u
+#define NATIVE_MOST_ARBITER_WAITS 128u
 
 struct NativeShared {
     uint32_t magic;
@@ -233,4 +235,19 @@ struct NativeShared {
     volatile uint32_t vector_entries;
     volatile uint32_t vector_handed;
     volatile uint32_t vector_refused;
+    /// Set by the emulator, 0 for off: ArbitrateAddress (0x22) call sites get the arbitration
+    /// trampoline when the site is first met (see native_arbitrate_entry)
+    uint32_t arbitrate_patch;
+    /// Set by the emulator before a stretch: the address arbiters (handles) the helper may answer
+    /// a signal of, and every address a thread waits on under any of them. A signal (type 0) of
+    /// one of these arbiters on an address not in the list wakes nobody and changes nothing in
+    /// the kernel: the helper answers it (r0 = 0) and the guest goes on. No arbiters: nothing is
+    /// answered (also so when the thread that runs has a priority of 49 or lower: a signal that
+    /// wakes nobody costs such a thread 1614 ticks in the emulator).
+    uint32_t arbiter_count;
+    uint32_t arbiters[NATIVE_MOST_ARBITERS];
+    uint32_t arbiter_wait_count;
+    uint32_t arbiter_waits[NATIVE_MOST_ARBITER_WAITS];
+    /// Written by the helper: the signals it answered
+    volatile uint32_t arbiter_answers;
 };

@@ -184,7 +184,7 @@
          return static_cast<u64>(ticks <= 0 ? 0 : ticks);
      }
      std::uint64_t GetTicksForCode(bool is_thumb, VAddr, std::uint32_t instruction) override {
-@@ -196,7 +263,755 @@
+@@ -196,7 +263,758 @@
          return;
      }
  
@@ -676,6 +676,9 @@
 +        if (const u64 given = Native::ClockGiven(); given > clock_base + slept) {
 +            charge = std::max<u64>(charge, given - clock_base - slept);
 +        }
++        // (the calls answered without a stop cost the guest what they cost when the emulator
++        // serves them: the game sees the same time pass either way)
++        charge += Native::TakeAnsweredTicks();
 +        GetTimer().AddTicks(charge);
 +        if (slept != 0) {
 +            GetTimer().AddClockTicks(slept);
@@ -941,7 +944,7 @@
  }
  
  void ARM_Dynarmic::Step() {
-@@ -308,7 +1123,11 @@
+@@ -308,7 +1126,11 @@
  }
  
  void ARM_Dynarmic::PrepareReschedule() {
@@ -953,7 +956,7 @@
          jit->HaltExecution();
      }
  }
-@@ -321,6 +1140,10 @@
+@@ -321,6 +1143,10 @@
  
  void ARM_Dynarmic::InvalidateCacheRange(u32 start_address, std::size_t length) {
      jit->InvalidateCacheRange(start_address, length);
@@ -964,7 +967,7 @@
  }
  
  void ARM_Dynarmic::ClearExclusiveState() {
-@@ -332,6 +1155,12 @@
+@@ -332,6 +1158,12 @@
  }
  
  void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
@@ -977,7 +980,7 @@
      current_page_table = page_table;
      ThreadContext ctx{};
      if (jit) {
-@@ -361,16 +1190,267 @@
+@@ -361,16 +1193,267 @@
      Dynarmic::A32::UserConfig config;
      config.callbacks = cb.get();
      if (current_page_table) {
@@ -3996,6 +3999,38 @@
      class Callback;
  
  private:
+--- a/src/core/hle/kernel/config_mem.cpp
++++ b/src/core/hle/kernel/config_mem.cpp
+@@ -11,7 +11,14 @@
+ 
+ namespace ConfigMem {
+ 
+-Handler::Handler() {
++namespace {
++ConfigMemDef& PageFor(ConfigMemDef& own) {
++    u8* const page = Memory::KernelPageInGuestRam(0);
++    return page ? *reinterpret_cast<ConfigMemDef*>(page) : own;
++}
++} // Anonymous namespace
++
++Handler::Handler() : config_mem(PageFor(own_page)) {
+     std::memset(&config_mem, 0, sizeof(config_mem));
+ 
+     // Values extracted from firmware 11.17.0-50E
+--- a/src/core/hle/kernel/config_mem.h
++++ b/src/core/hle/kernel/config_mem.h
+@@ -67,7 +67,10 @@
+     }
+ 
+ private:
+-    ConfigMemDef config_mem;
++    // GammaOS: the page itself is a page of the guest memory file (Memory::KernelPageInGuestRam),
++    // own_page only without a memory system
++    ConfigMemDef own_page;
++    ConfigMemDef& config_mem;
+ 
+     friend class boost::serialization::access;
+     template <class Archive>
 --- a/src/core/hle/kernel/hle_ipc.cpp
 +++ b/src/core/hle/kernel/hle_ipc.cpp
 @@ -116,6 +116,7 @@
@@ -4122,6 +4157,39 @@
      Memory::MemorySystem& memory;
  
      Core::Timing& timing;
+--- a/src/core/hle/kernel/shared_page.cpp
++++ b/src/core/hle/kernel/shared_page.cpp
+@@ -64,7 +64,15 @@
+     }
+ }
+ 
+-Handler::Handler(Core::Timing& timing, u64 override_init_time) : timing(timing) {
++namespace {
++SharedPageDef& PageFor(SharedPageDef& own) {
++    u8* const page = Memory::KernelPageInGuestRam(1);
++    return page ? *reinterpret_cast<SharedPageDef*>(page) : own;
++}
++} // Anonymous namespace
++
++Handler::Handler(Core::Timing& timing, u64 override_init_time)
++    : timing(timing), shared_page(PageFor(own_page)) {
+     std::memset(&shared_page, 0, sizeof(shared_page));
+ 
+     shared_page.running_hw = 0x1; // product
+--- a/src/core/hle/kernel/shared_page.h
++++ b/src/core/hle/kernel/shared_page.h
+@@ -137,7 +137,10 @@
+     Core::TimingEventType* update_time_event;
+     std::chrono::seconds init_time;
+ 
+-    SharedPageDef shared_page;
++    // GammaOS: the page itself is a page of the guest memory file (Memory::KernelPageInGuestRam),
++    // own_page only without a memory system
++    SharedPageDef own_page;
++    SharedPageDef& shared_page;
+ 
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int);
 --- a/src/core/hle/kernel/svc.cpp
 +++ b/src/core/hle/kernel/svc.cpp
 @@ -1,3 +1,17 @@
@@ -4150,7 +4218,15 @@
  #include "core/arm/arm_interface.h"
  #include "core/arm/exception_handler.h"
  #include "core/core.h"
-@@ -44,6 +59,7 @@
+@@ -39,11 +54,15 @@
+ #include "core/hle/kernel/shared_page.h"
+ #include "core/hle/kernel/svc.h"
+ #include "core/hle/kernel/svc_wrapper.h"
++#include <cstdio>
++#include <unistd.h>
++#include "common/file_util.h"
+ #include "core/hle/kernel/thread.h"
+ #include "core/hle/kernel/timer.h"
  #include "core/hle/kernel/vm_manager.h"
  #include "core/hle/kernel/wait_object.h"
  #include "core/hle/result.h"
@@ -4158,7 +4234,7 @@
  #include "core/hle/service/plgldr/plgldr.h"
  
  namespace Kernel {
-@@ -666,6 +682,34 @@
+@@ -666,6 +685,34 @@
  
      LOG_TRACE(Kernel_SVC, "called handle=0x{:08X}({})", handle, session->GetName());
  
@@ -4193,7 +4269,7 @@
      system.PrepareReschedule();
  
      auto thread = SharedFrom(kernel.GetCurrentThreadManager().GetCurrentThread());
-@@ -800,12 +844,36 @@
+@@ -800,12 +847,36 @@
  
  /// Wait for a handle to synchronize, timeout after the specified nanoseconds
  Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
@@ -4231,7 +4307,7 @@
  
      if (object->ShouldWait(thread)) {
          R_UNLESS(nano_seconds != 0, ResultTimeout);
-@@ -813,6 +881,7 @@
+@@ -813,6 +884,7 @@
          thread->wait_objects = {object};
          object->AddWaitingThread(SharedFrom(thread));
          thread->status = ThreadStatus::WaitSynchAny;
@@ -4239,20 +4315,27 @@
  
          // Create an event to wake the thread up after the specified nanosecond delay has passed
          thread->WakeAfterDelay(nano_seconds);
-@@ -854,6 +923,12 @@
+@@ -853,6 +925,19 @@
+         auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
          R_UNLESS(object, ResultInvalidHandle);
          objects[i] = object;
-     }
++        // (native execution: the events and mutexes a game waits on, so a wait met already can
++        // be answered without a stop)
++        if (object->GetHandleType() == HandleType::Event) {
++            Core::Native::NoteEvent(kernel.GetCurrentProcess()->process_id, handle);
++        } else if (object->GetHandleType() == HandleType::Mutex) {
++            Core::Native::NoteMutex(kernel.GetCurrentProcess()->process_id, handle);
++        }
++    }
 +    if (GammaSvcTrace()) {
 +        std::string names;
 +        for (auto& object : objects)
 +            names += " " + object->GetTypeName() + ":" + object->GetName() + (object->ShouldWait(thread) ? "" : "(ready)");
 +        LOG_INFO(Kernel_SVC, "svc waitN all={} ns={} by thread {}:{}", wait_all, nano_seconds, thread->GetObjectId(), names);
-+    }
+     }
  
      if (wait_all) {
-         bool all_available =
-@@ -876,6 +951,7 @@
+@@ -876,6 +961,7 @@
  
          // Put the thread to sleep
          thread->status = ThreadStatus::WaitSynchAll;
@@ -4260,7 +4343,7 @@
  
          // Add the thread to each of the objects' waiting threads.
          for (auto& object : objects) {
-@@ -918,6 +994,7 @@
+@@ -918,6 +1004,7 @@
  
          // Put the thread to sleep
          thread->status = ThreadStatus::WaitSynchAny;
@@ -4268,7 +4351,7 @@
  
          // Add the thread to each of the objects' waiting threads.
          for (std::size_t i = 0; i < objects.size(); ++i) {
-@@ -1129,12 +1206,17 @@
+@@ -1129,12 +1216,17 @@
  
  /// Arbitrate address
  Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s64 nanoseconds) {
@@ -4288,7 +4371,7 @@
  
      auto res =
          arbiter->ArbitrateAddress(SharedFrom(kernel.GetCurrentThreadManager().GetCurrentThread()),
-@@ -1566,6 +1648,12 @@
+@@ -1566,6 +1658,12 @@
  
      std::shared_ptr<Event> evt = kernel.GetCurrentProcess()->handle_table.Get<Event>(handle);
      R_UNLESS(evt, ResultInvalidHandle);
@@ -4301,7 +4384,7 @@
  
      evt->Signal();
      return ResultSuccess;
-@@ -1577,6 +1665,8 @@
+@@ -1577,6 +1675,8 @@
  
      std::shared_ptr<Event> evt = kernel.GetCurrentProcess()->handle_table.Get<Event>(handle);
      R_UNLESS(evt, ResultInvalidHandle);
@@ -4310,7 +4393,7 @@
  
      evt->Clear();
      return ResultSuccess;
-@@ -1636,8 +1726,35 @@
+@@ -1636,8 +1736,35 @@
  }
  
  /// Sleep the current thread
@@ -4346,7 +4429,67 @@
  
      ThreadManager& thread_manager = kernel.GetCurrentThreadManager();
  
-@@ -2448,10 +2565,71 @@
+@@ -2436,6 +2563,59 @@
+ 
+ MICROPROFILE_DEFINE(Kernel_SVC, "Kernel", "SVC", MP_RGB(70, 200, 70));
+ 
++// GammaOS debug (sys.gammaos.azahar_nano.svc_trace=N): the first N system calls, each with the
++// calling thread, its PC and LR, r0-r4 before and r0-r3 after, into svc-trace-<pid>.txt in the
++// user dir, to compare a native run with a recompiler run call by call. At the first call the
++// program's image goes next to it (svc-image-<pid>.bin, its segments in the trace's first line).
++// The property is read once, at the first call.
++namespace {
++struct SvcTrace {
++    bool read = false;
++    std::FILE* file = nullptr;
++    u32 left = 0;
++    u64 seq = 0;
++};
++SvcTrace g_svc_trace;
++
++void SvcTraceStart(Kernel::KernelSystem& kernel) {
++    g_svc_trace.read = true;
++    char v[PROP_VALUE_MAX] = {};
++    __system_property_get("sys.gammaos.azahar_nano.svc_trace", v);
++    const u32 n = static_cast<u32>(std::strtoul(v, nullptr, 10));
++    if (n == 0) {
++        return;
++    }
++    // (GetUserPath gives "/" here on Android: the files go to the current directory, which
++    // azn_init made the user directory)
++    std::string dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir);
++    if (dir.empty() || dir == "/") {
++        // (the frontend's log folder: the current directory was "/" on the console)
++        dir = "/data/system/azahar-nano/log/";
++    }
++    const std::string name = dir + fmt::format("svc-trace-{}.txt", getpid());
++    g_svc_trace.file = std::fopen(name.c_str(), "w");
++    if (!g_svc_trace.file) {
++        LOG_ERROR(Kernel_SVC, "svc trace: cannot open {}", name);
++        return;
++    }
++    g_svc_trace.left = n;
++    const auto process = kernel.GetCurrentProcess();
++    if (process && process->codeset) {
++        const auto& cs = *process->codeset;
++        std::fprintf(g_svc_trace.file, "image code %08X+%X@%zX rodata %08X+%X@%zX data %08X+%X@%zX\n",
++                     cs.CodeSegment().addr, cs.CodeSegment().size, cs.CodeSegment().offset,
++                     cs.RODataSegment().addr, cs.RODataSegment().size, cs.RODataSegment().offset,
++                     cs.DataSegment().addr, cs.DataSegment().size, cs.DataSegment().offset);
++        const std::string image = dir + fmt::format("svc-image-{}.bin", getpid());
++        if (std::FILE* f = std::fopen(image.c_str(), "wb")) {
++            std::fwrite(cs.memory.data(), 1, cs.memory.size(), f);
++            std::fclose(f);
++        }
++    }
++    LOG_INFO(Kernel_SVC, "svc trace: the first {} calls into {}", n, name);
++}
++} // Anonymous namespace
++
+ void SVC::CallSVC(u32 immediate) {
+     MICROPROFILE_SCOPE(Kernel_SVC);
+     system.perf_stats->BeginSVCProcessing();
+@@ -2448,10 +2628,105 @@
  
      const FunctionDef* info = GetSVCInfo(immediate);
      LOG_TRACE(Kernel_SVC, "calling {}", info->name);
@@ -4404,7 +4547,41 @@
 +                plain_watch ? kernel.GetCurrentThreadManager().GetCurrentThread() : nullptr;
 +            const bool plain_ready_before =
 +                plain_watch && kernel.GetCurrentThreadManager().HaveReadyThreads();
++            if (!g_svc_trace.read) {
++                SvcTraceStart(kernel);
++            }
++            const bool traced = g_svc_trace.left != 0;
++            u32 trace_in[7] = {};
++            u32 trace_ipc = 0;
++            u64 trace_ticks = 0;
++            if (traced) {
++                const Thread* t = kernel.GetCurrentThreadManager().GetCurrentThread();
++                trace_in[0] = t ? t->thread_id : 0u;
++                trace_ticks = system.CoreTiming().GetTicks();
++                // (SendSyncRequest: the request's header, which command of the service)
++                if (t && immediate == 0x32) {
++                    trace_ipc = system.Memory().Read32(t->GetCommandBufferAddress());
++                }
++                trace_in[1] = system.GetRunningCore().GetPC();
++                trace_in[2] = GetReg(14);
++                for (std::size_t i = 0; i < 4; i++) {
++                    trace_in[3 + i] = GetReg(i);
++                }
++            }
              (this->*(info->func))();
++            if (traced) {
++                std::fprintf(g_svc_trace.file,
++                             "%llu tk %llu t%u %02X %s pc %08X lr %08X in %08X %08X %08X %08X r4 %08X ipc %08X out %08X %08X %08X %08X\n",
++                             static_cast<unsigned long long>(g_svc_trace.seq++),
++                             static_cast<unsigned long long>(trace_ticks), trace_in[0], immediate,
++                             info->name, trace_in[1], trace_in[2], trace_in[3], trace_in[4], trace_in[5],
++                             trace_in[6], GetReg(4), trace_ipc, GetReg(0), GetReg(1), GetReg(2), GetReg(3));
++                if (--g_svc_trace.left == 0) {
++                    std::fclose(g_svc_trace.file);
++                    g_svc_trace.file = nullptr;
++                    LOG_INFO(Kernel_SVC, "svc trace: done");
++                }
++            }
 +            if (plain_watch && plain_thread) {
 +                const bool blocked = plain_thread->status != ThreadStatus::Running;
 +                const bool woke =
@@ -5737,11 +5914,14 @@
      if (auto room_member = Network::GetRoomMember().lock()) {
 --- a/src/core/memory.cpp
 +++ b/src/core/memory.cpp
-@@ -2,12 +2,26 @@
+@@ -2,12 +2,29 @@
  // Licensed under GPLv2 or any later version
  // Refer to the misc/licenses/gplv2.txt file included.
  
 +#include <algorithm>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
  #include <array>
 +#include <mutex>
  #include <csignal>
@@ -5764,7 +5944,7 @@
  #include "common/archives.h"
  #include "common/assert.h"
  #include "common/atomic_ops.h"
-@@ -25,6 +39,7 @@
+@@ -25,6 +42,7 @@
  #include "core/global.h"
  #include "core/hle/kernel/process.h"
  #include "core/hle/service/plgldr/plgldr.h"
@@ -5772,7 +5952,7 @@
  #include "core/memory.h"
  #include "video_core/gpu.h"
  #include "video_core/renderer_base.h"
-@@ -42,12 +57,530 @@
+@@ -42,12 +60,539 @@
  constexpr u32 SIGSEGV = 11;
  #endif
  
@@ -5880,6 +6060,8 @@
 +    u8* base = nullptr;
 +    std::size_t size = 0;
 +};
++// (the kernel pages at the end of the file, see KernelPageInGuestRam)
++constexpr std::size_t kKernelPages = 2;
 +GuestRam g_guest_ram; // set by the (single) MemorySystem::Impl
 +u32 g_guest_ram_generation = 0; // counts the memory files made (native execution looks at it)
 +
@@ -6189,6 +6371,13 @@
 +    view->Sync(idx, write, read);
 +}
 +
++u8* KernelPageInGuestRam(std::size_t index) {
++    if (!g_guest_ram.base || index >= kKernelPages) {
++        return nullptr;
++    }
++    return g_guest_ram.base + g_guest_ram.size - (kKernelPages - index) * kHostPage;
++}
++
 +int GuestRamFd() {
 +    return g_guest_ram.fd;
 +}
@@ -6306,7 +6495,7 @@
  }
  
  class RasterizerCacheMarker {
-@@ -98,19 +631,123 @@
+@@ -98,19 +643,124 @@
      }
  };
  
@@ -6349,26 +6538,26 @@
 +        RamBlock() {
 +            const int fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-guest-ram", 0));
 +            void* p = MAP_FAILED;
-+            if (fd >= 0 && ftruncate(fd, static_cast<off_t>(kTotal)) == 0) {
-+                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (fd >= 0 && ftruncate(fd, static_cast<off_t>(kFile)) == 0) {
++                p = mmap(nullptr, kFile, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 +            }
 +            if (p == MAP_FAILED) {
 +                if (fd >= 0) {
 +                    close(fd);
 +                }
-+                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
++                p = mmap(nullptr, kFile, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
 +                         -1, 0);
 +                ASSERT_MSG(p != MAP_FAILED, "guest RAM allocation failed");
 +                LOG_WARNING(HW_Memory, "guest RAM: no memfd, fastmem off");
-+                g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kTotal};
++                g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kFile};
 +            } else {
-+                g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kTotal};
++                g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kFile};
 +                g_guest_ram_generation++;
 +            }
 +            base = static_cast<u8*>(p);
 +        }
 +        ~RamBlock() {
-+            munmap(base, kTotal);
++            munmap(base, kFile);
 +            if (g_guest_ram.base == base) {
 +                if (g_guest_ram.fd >= 0) {
 +                    close(g_guest_ram.fd);
@@ -6384,6 +6573,7 @@
 +        static constexpr std::size_t kN3ds = kVram + Memory::VRAM_SIZE;
 +        static constexpr std::size_t kDsp = kN3ds + Memory::N3DS_EXTRA_RAM_SIZE;
 +        static constexpr std::size_t kTotal = kDsp + Memory::DSP_RAM_SIZE;
++        static constexpr std::size_t kFile = kTotal + kKernelPages * kHostPage;
 +        u8* base = nullptr;
 +    };
 +    struct RamRegion {
@@ -6434,7 +6624,7 @@
  
      std::shared_ptr<BackingMem> fcram_mem;
      std::shared_ptr<BackingMem> vram_mem;
-@@ -308,6 +945,25 @@
+@@ -308,6 +958,25 @@
  
      void RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
          const VAddr end = start + size;
@@ -6460,7 +6650,7 @@
  
          auto CheckRegion = [&](VAddr region_start, VAddr region_end, PAddr paddr_region_start) {
              if (start >= region_end || end <= region_start) {
-@@ -321,7 +977,22 @@
+@@ -321,7 +990,22 @@
              PAddr physical_start = paddr_region_start + (overlap_start - region_start);
              u32 overlap_size = overlap_end - overlap_start;
  
@@ -6483,7 +6673,7 @@
              switch (mode) {
              case FlushMode::Flush:
                  rasterizer->FlushRegion(physical_start, overlap_size);
-@@ -349,12 +1020,18 @@
+@@ -349,12 +1033,18 @@
      void serialize(Archive& ar, const unsigned int file_version) {
          bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
          ar & save_n3ds_ram;
@@ -6508,7 +6698,7 @@
          ar & cache_marker;
          ar & page_table_list;
          // dsp is set from Core::System at startup
-@@ -398,7 +1075,15 @@
+@@ -398,7 +1088,15 @@
      : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
        vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
        n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
@@ -6525,7 +6715,7 @@
  
  MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
  MemorySystem::~MemorySystem() = default;
-@@ -414,6 +1099,10 @@
+@@ -414,6 +1112,10 @@
      impl->current_page_table = page_table;
  }
  
@@ -6536,7 +6726,7 @@
  std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
      return impl->current_page_table;
  }
-@@ -453,6 +1142,7 @@
+@@ -453,6 +1155,7 @@
              case PageType::RasterizerCachedMemory:
                  mem = GetPointerForRasterizerCache(page_base);
                  type = PageType::RasterizerCachedMemoryWatchpoint;
@@ -6544,7 +6734,7 @@
                  break;
              default:
                  LOG_ERROR(HW_Memory, "Cannot get pointer to register watchpoint for page 0x{:08X}",
-@@ -518,6 +1208,7 @@
+@@ -518,6 +1221,7 @@
                                       FlushMode::FlushAndInvalidate);
      }
  
@@ -6552,7 +6742,7 @@
      u32 end = base + size;
      while (base != end) {
          ASSERT_MSG(base < PAGE_TABLE_NUM_ENTRIES, "out of range mapping at {:08X}", base);
-@@ -555,10 +1246,13 @@
+@@ -555,10 +1259,13 @@
  }
  
  void MemorySystem::RegisterPageTable(std::shared_ptr<PageTable> page_table) {
@@ -6566,7 +6756,7 @@
      auto it = std::find(impl->page_table_list.begin(), impl->page_table_list.end(), page_table);
      if (it != impl->page_table_list.end()) {
          impl->page_table_list.erase(it);
-@@ -892,11 +1586,10 @@
+@@ -892,11 +1599,10 @@
  }
  
  MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
@@ -6582,7 +6772,7 @@
      constexpr std::array memory_areas = {
          std::make_pair(VRAM_PADDR, VRAM_SIZE),
          std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
-@@ -913,28 +1606,21 @@
+@@ -913,28 +1619,21 @@
      if (area == memory_areas.end()) [[unlikely]] {
          LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
                    impl->GetPC());
@@ -6617,7 +6807,7 @@
  }
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
-@@ -948,6 +1634,18 @@
+@@ -948,6 +1647,18 @@
      return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
  }
  
@@ -6636,7 +6826,7 @@
  MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
      const auto& target_mem = GetPhysMemRegionInfo(address);
  
-@@ -984,15 +1682,148 @@
+@@ -984,15 +1695,174 @@
      return {};
  }
  
@@ -6724,17 +6914,43 @@
 +    // Pokemon demo's dialogue registers and drops surfaces every frame: a quarter of the GPU
 +    // worker's time on the RG DS went to the locked adds). Readers on other threads only ever
 +    // test a count against zero.
-+    // (sys.gammaos.azahar_nano.cover_simd=1: the same counts as plain 16-bit words, a run the
-+    // compiler does eight at a time: a dropped count stops at zero as above. An aligned 16-bit
-+    // store is whole for a reader on these CPUs, vector stores included, element by element.)
++    // (The same counts as plain 16-bit words, eight at a time: a dropped count stops at zero as
++    // above. An aligned 16-bit store is whole for a reader on these CPUs, vector stores included,
++    // element by element. On unless sys.gammaos.azahar_nano.cover_simd=0: the GPU worker's
++    // hottest function in Super Mario 3D Land, 11 percent of its time, element by element. The
++    // compiler made no vector code of the loops below by itself (the inclusive bound: a trip
++    // count it cannot prove finite), hence the NEON one.)
 +    static const bool simd = [] {
 +        char v[PROP_VALUE_MAX] = {};
 +        __system_property_get("sys.gammaos.azahar_nano.cover_simd", v);
-+        return v[0] == '1';
++        return v[0] != '0';
 +    }();
 +    static_assert(sizeof(std::atomic<u16>) == sizeof(u16) && std::atomic<u16>::is_always_lock_free);
 +    if (simd) {
 +        u16* const counts = reinterpret_cast<u16*>(g_cover_counts.get());
++#if defined(__aarch64__)
++        u16* const run = counts + first;
++        const std::size_t n = last - first + 1;
++        const uint16x8_t one = vdupq_n_u16(1);
++        std::size_t i = 0;
++        if (delta > 0) {
++            for (; i + 8 <= n; i += 8) {
++                vst1q_u16(run + i, vaddq_u16(vld1q_u16(run + i), one));
++            }
++            for (; i < n; i++) {
++                run[i] = static_cast<u16>(run[i] + 1);
++            }
++        } else {
++            for (; i + 8 <= n; i += 8) {
++                vst1q_u16(run + i, vqsubq_u16(vld1q_u16(run + i), one));
++            }
++            for (; i < n; i++) {
++                const u16 now = run[i];
++                run[i] = static_cast<u16>(now - (now != 0 ? 1 : 0));
++            }
++        }
++        return;
++#endif
 +        if (delta > 0) {
 +            for (std::size_t i = first; i <= last; i++) {
 +                counts[i] = static_cast<u16>(counts[i] + 1);
@@ -6785,7 +7001,7 @@
          for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
              impl->cache_marker.Mark(vaddr, cached);
              for (auto& page_table : impl->page_table_list) {
-@@ -1011,6 +1842,13 @@
+@@ -1011,6 +1881,13 @@
                                          ? PageType::RasterizerCachedMemory
                                          : PageType::RasterizerCachedMemoryWatchpoint;
                          page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
@@ -6799,7 +7015,7 @@
                          break;
                      default:
                          UNREACHABLE();
-@@ -1043,6 +1881,422 @@
+@@ -1043,6 +1920,422 @@
      }
  }
  
@@ -7392,12 +7608,17 @@
      friend class boost::serialization::access;
  };
  
-@@ -264,6 +376,20 @@
+@@ -264,6 +376,25 @@
      FlushAndInvalidate,
  };
  
 +/// GammaOS, native execution: the file all guest memory lives in (-1: none)
 +int GuestRamFd();
++/// GammaOS: the pages of that file past the RAM, for the kernel's own memory that guest code
++/// reads all the time: 0 the configuration memory (0x1FF80000), 1 the shared page
++/// (0x1FF81000). Fastmem and native execution map them like RAM; elsewhere a read of either
++/// page left native code. nullptr while there is no memory system.
++u8* KernelPageInGuestRam(std::size_t index);
 +/// Changes whenever the emulated system got a new memory file (a reset, a save state load)
 +u32 GuestRamGeneration();
 +class MemorySystem;
@@ -7413,7 +7634,7 @@
  class MemorySystem {
  public:
      explicit MemorySystem(Core::System& system);
-@@ -285,6 +411,9 @@
+@@ -285,6 +416,9 @@
      void SetCurrentPageTable(std::shared_ptr<PageTable> page_table);
      std::shared_ptr<PageTable> GetCurrentPageTable() const;
  
@@ -7423,7 +7644,7 @@
      /**
       * Gets a pointer to the given address.
       *
-@@ -660,6 +789,61 @@
+@@ -660,6 +794,61 @@
       */
      void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
  
@@ -7485,7 +7706,7 @@
      /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
      std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
  
-@@ -669,6 +853,10 @@
+@@ -669,6 +858,10 @@
      /// Returns a reference to the memory region beginning at the specified physical address
      MemoryRef GetPhysicalRef(PAddr address);
  
@@ -7496,7 +7717,7 @@
      /// Determines if the given VAddr is valid for the specified process.
      bool IsValidVirtualAddress(const Kernel::Process& process, VAddr vaddr);
  
-@@ -753,7 +941,6 @@
+@@ -753,7 +946,6 @@
      class Impl;
      std::unique_ptr<Impl> impl;
  
@@ -7504,7 +7725,7 @@
  
      friend class boost::serialization::access;
      template <class Archive>
-@@ -770,3 +957,6 @@
+@@ -770,3 +962,6 @@
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::VRAM>)
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::DSP>)
  BOOST_CLASS_EXPORT_KEY(Memory::MemorySystem::BackingMemImpl<Memory::Region::N3DS>)

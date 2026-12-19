@@ -48,6 +48,7 @@ void native_mutex_release_entry(void);
 void native_event_clear_entry(void);
 void native_event_signal_entry(void);
 void native_sleep_entry(void);
+void native_arbitrate_entry(void);
 void native_fpscr_entry(void);
 // (offsets the assembly reads)
 _Static_assert(offsetof(struct NativeShared, mutex_enabled) % 4 == 0, "word aligned");
@@ -59,6 +60,22 @@ const uint32_t native_mutex_offsets[4] = {
 };
 _Static_assert(offsetof(struct NativeShared, event_count) % 4 == 0, "word aligned");
 _Static_assert(sizeof(struct NativeEvent) == 8, "native_event_common steps 8 bytes");
+_Static_assert(offsetof(struct NativeShared, arbiter_count) % 4 == 0 &&
+                   offsetof(struct NativeShared, arbiter_wait_count) % 4 == 0 &&
+                   offsetof(struct NativeShared, arbiter_answers) % 4 == 0,
+               "word aligned");
+_Static_assert(offsetof(struct NativeShared, arbiters) ==
+                       offsetof(struct NativeShared, arbiter_count) + 4 &&
+                   offsetof(struct NativeShared, arbiter_waits) ==
+                       offsetof(struct NativeShared, arbiter_wait_count) + 4,
+               "each list right behind its count");
+_Static_assert(sizeof(struct NativeShared) <= NATIVE_SHARED_BYTES, "the shared block fits");
+// (read by native_arbitrate_entry)
+const uint32_t native_arbiter_offsets[3] = {
+    offsetof(struct NativeShared, arbiter_count),
+    offsetof(struct NativeShared, arbiter_wait_count),
+    offsetof(struct NativeShared, arbiter_answers),
+};
 const uint32_t native_event_offsets[1] = {
     offsetof(struct NativeShared, event_count),
 };
@@ -223,7 +240,8 @@ __attribute__((no_stack_protector)) static void patch_site(uint32_t site, uint32
                (shared->event_patch &&
                 ((word & 0x00FFFFFFu) == 0x19u || (word & 0x00FFFFFFu) == 0x18u ||
                  (word & 0x00FFFFFFu) == 0x24u)) ||
-               (shared->sleep_patch && (word & 0x00FFFFFFu) == 0x0Au)) {
+               (shared->sleep_patch && (word & 0x00FFFFFFu) == 0x0Au) ||
+               (shared->arbitrate_patch && (word & 0x00FFFFFFu) == 0x22u)) {
         // (an event clear or signal takes the same trampoline with native_event_* instead)
         // A mutex take (WaitSynchronization1) or release: the same words as any call, but the
         // routine first tries it on the emulator's table (native_mutex_*), and only when it
@@ -240,6 +258,7 @@ __attribute__((no_stack_protector)) static void patch_site(uint32_t site, uint32
                : number == 0x14u ? (uint32_t)&native_mutex_release_entry
                : number == 0x19u ? (uint32_t)&native_event_clear_entry
                : number == 0x18u ? (uint32_t)&native_event_signal_entry
+               : number == 0x22u ? (uint32_t)&native_arbitrate_entry
                                  : (uint32_t)&native_sleep_entry;
         // (words 16-23: the routine's save area; 24-28: the block native_call_entry reads when
         // the call leaves the guest after all: the call's number, the guest's lr, the address

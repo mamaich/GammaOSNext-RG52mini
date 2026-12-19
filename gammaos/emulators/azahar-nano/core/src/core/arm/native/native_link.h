@@ -77,6 +77,9 @@ u32 StopsLetGo();
 void SetSleepAlone(bool alone);
 /// After a stretch: emulated ticks of the sleeps the helper answered in it
 u64 ClockSlept();
+/// After a stretch: the emulated cycles of the system calls answered between two runs of the
+/// guest (in-process), as the emulator charges the same calls; cleared by the call
+u64 TakeAnsweredTicks();
 
 /// From any thread (the GPU worker, when it has an interrupt for the guest): the stretch that
 /// is open, if any, is asked to stop, and the run of stretches for the current slice ends at
@@ -119,6 +122,14 @@ bool EventsOn();
 void NoteEvent(u32 process_id, u32 handle);
 const std::vector<u32>& EventHandles(u32 process_id);
 void PublishEvents(const std::vector<EventState>& events);
+/// Address arbiters the helper may answer a signal of that wakes nobody (ArbitrateAddress with
+/// type 0 on an address no thread waits on): on unless sys.gammaos.azahar_nano.nce_arbitrate=0,
+/// with the mutexes. `waits`: every address a thread waits on under any of `handles` (more than
+/// the helper's table holds: nothing is answered in that stretch)
+bool ArbitrateOn();
+void NoteArbiter(u32 process_id, u32 handle);
+const std::vector<u32>& ArbiterHandles(u32 process_id);
+void PublishArbiters(const std::vector<u32>& handles, const std::vector<u32>& waits);
 void SetMutexThread(u32 thread_id);
 u32 MutexesDoneCount();
 void MutexDone(u32 index, u32& call, u32& handle);

@@ -610,7 +610,7 @@ void Overlay::buildPages(bool withCheats) {
         pg.rows.push_back(pageRow("Sound", kPageSound, T("Volume, stretching, audio emulation"), MenuIcon::Sound));
         pg.rows.push_back(pageRow("Controls", kPageControls, T("Button layout, stick and d-pad"), MenuIcon::Controls));
         pg.rows.push_back(pageRow("Performance", kPagePerformance,
-            T("Performance mode and fan, speed limit, the renderer's speed-ups, the GPU driver"), MenuIcon::Performance));
+            T("Performance mode and fan, speed limit, native CPU, the renderer's speed-ups, the GPU driver"), MenuIcon::Performance));
         pg.rows.push_back(pageRow("System", kPageSystem,
             T("New 3DS mode, region, CPU clock, the console's user and language"), MenuIcon::System));
         pg.rows.push_back(pageRow("Advanced", kPageAdvanced,
@@ -1079,6 +1079,24 @@ void Overlay::buildPages(bool withCheats) {
             {{"100%", "100"}, {"50%", "50"}, {"75%", "75"}, {"125%", "125"}, {"150%", "150"},
              {"200%", "200"}, {"Unlimited", "0"}},
             T("Emulation speed limit")));
+        // The native CPU core (the game's code run on the console's own CPU instead of the
+        // recompiler): on unless 0. Here with the speed settings, where it is looked for (it was
+        // under Advanced, Renderer and Shaders). The clock row is its fallback for a game whose
+        // timing goes wrong with it. Default names what this game runs with when the row is
+        // unset: the console's default (settings::nceTitleDefault), else on.
+        {
+            const bool off = settings::nceDefault() == "0";
+            Row r = propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",
+                {{F("Default (%s)", T(off ? "Off" : "On")), ""}, {T("On"), "1"}, {T("Off"), "0"}},
+                T("Runs the game's code directly on the console's CPU instead of recompiling it. Faster in some games, slower in others: turn it off for a game that runs slowly or hangs"),
+                nullptr, Apply::Launch);
+            r.rawChoices = true;
+            pg.rows.push_back(r);
+        }
+        pg.rows.push_back(propChoice("Native Clock Reads", "persist.gammaos.azahar_nano.nce_clock", "",
+            {{"Default (On)", ""}, {"On", "1"}, {"Off", "0"}},
+            T("Answers the game's clock reads inside the native CPU core. Turn it off if a game shows few frames while the speed reads 100%"),
+            nullptr, Apply::Launch));
         pg.rows.push_back(configToggle("Skip Duplicate Frames", "Renderer", "use_skip_duplicate_frames",
             T("Do not re-present a frame the game did not change")));
         pg.rows.push_back(configChoice("Right Eye Rendering", "Renderer", "disable_right_eye_render",
@@ -1446,23 +1464,6 @@ void Overlay::buildAdvancedPages() {
             r.rawChoices = true;
             pg.rows.push_back(r);
         }
-        // The native CPU core (the game's code run on the console's own CPU): on unless 0. The
-        // clock row is its fallback for a game whose timing goes wrong with it.
-        // Default names what this game runs with when the row is unset: the console's default
-        // (settings::nceTitleDefault), else on.
-        {
-            const bool off = settings::nceDefault() == "0";
-            Row r = propChoice("Native CPU (NCE)", "persist.gammaos.azahar_nano.nce", "",
-                {{F("Default (%s)", T(off ? "Off" : "On")), ""}, {T("On"), "1"}, {T("Off"), "0"}},
-                T("Runs the game's code directly on this console's CPU, the fastest way. Turn it off for one game if it runs slowly or hangs"),
-                nullptr, Apply::Launch);
-            r.rawChoices = true;
-            pg.rows.push_back(r);
-        }
-        pg.rows.push_back(propChoice("Native Clock Reads", "persist.gammaos.azahar_nano.nce_clock", "",
-            {{"Default (On)", ""}, {"On", "1"}, {"Off", "0"}},
-            T("Answers the game's clock reads inside the native CPU core. Turn it off if a game shows few frames while the speed reads 100%"),
-            nullptr, Apply::Launch));
         // The core's frame skip (VideoCore::FrameSkip): on unless this is 0. Default names
         // what this game runs with when the row is unset (settings::frameSkipDefault: the
         // titles that need it, else the console's own default).
