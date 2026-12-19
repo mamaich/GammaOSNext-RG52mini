@@ -6507,7 +6507,7 @@
  }
  
  void RasterizerVulkan::DrawTriangles() {
-@@ -556,35 +1378,494 @@
+@@ -556,35 +1378,496 @@
      pipeline_cache.UseTrivialVertexShader();
      pipeline_cache.UseTrivialGeometryShader();
  
@@ -6812,6 +6812,8 @@
 +            }
 +        }
 +        if (eye_phase == EyePhase::Skipping && rt == eye_rt && eye_viewport) {
++            eye_skipped = true;
++            eye_skipped_frame = frame_index;
 +            GammaStats::Add(GammaStats::CmdListsBlocked);   // counted as skipped work
 +            // (a software draw's vertices go with it: left in the batch they were drawn with the
 +            // next software draw, into its target; from the dArkOS port's patch 055)
@@ -7006,7 +7008,7 @@
  
      pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
      pipeline_info.state.attachments.depth = framebuffer->Format(SurfaceType::Depth);
-@@ -601,38 +1882,237 @@
+@@ -601,38 +1884,237 @@
          fs_data.scissor_y2 = scissor_y2;
          fs_data_dirty = true;
      }
@@ -7257,7 +7259,7 @@
  
          const u32 vertex_count = static_cast<u32>(vertex_batch.size());
          const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
-@@ -641,10 +2121,19 @@
+@@ -641,10 +2123,19 @@
          std::memcpy(buffer, vertex_batch.data(), vertex_size);
          stream_buffer.Commit(vertex_size);
  
@@ -7278,7 +7280,7 @@
      }
  
      vertex_batch.clear();
-@@ -654,11 +2143,45 @@
+@@ -654,11 +2145,45 @@
  void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
      using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
  
@@ -7324,7 +7326,7 @@
  
      for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
          const auto& texture = pica_textures[texture_index];
-@@ -699,18 +2222,34 @@
+@@ -699,18 +2224,34 @@
          if (texture_index == 0) {
              switch (texture.config.type.Value()) {
              case TextureType::Shadow2D: {
@@ -7360,7 +7362,7 @@
                  BindTextureCube(texture, texture_set);
                  continue;
              }
-@@ -721,9 +2260,21 @@
+@@ -721,9 +2262,21 @@
  
          // Bind the texture provided by the rasterizer cache
          Surface& surface = res_cache.GetTextureSurface(texture);
@@ -7383,7 +7385,7 @@
          const vk::ImageView texture_view =
              is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
          update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
-@@ -749,7 +2300,29 @@
+@@ -749,7 +2302,29 @@
          shadow_reading &= shadow_texture.enabled;
      }
  
@@ -7413,7 +7415,7 @@
  
      // Reading and writing are mutually exclusive
      assert(!(shadow_writing && shadow_reading));
-@@ -759,8 +2332,16 @@
+@@ -759,8 +2334,16 @@
      } else if (shadow_reading) {
          const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
          const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
@@ -7432,7 +7434,7 @@
      } else {
          if (instance.IsNullDescriptorSupported()) {
              update_queue.AddStorageImage(utility_set, 0, vk::ImageView{});
-@@ -787,7 +2368,18 @@
+@@ -787,7 +2370,18 @@
          info.physical_address = regs.texturing.GetCubePhysicalAddress(face);
  
          const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
@@ -7451,7 +7453,7 @@
          surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
          update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
                                       sampler.Handle());
-@@ -815,35 +2407,637 @@
+@@ -815,35 +2409,707 @@
  }
  
  void RasterizerVulkan::FlushAll() {
@@ -7493,6 +7495,10 @@
 +void RasterizerVulkan::ResetForLoad() {
 +    VideoCore::AsyncGpuDrain();
 +    res_cache.ResetForLoad();
++    // The loaded game goes on from wherever it was saved: what the eye skip learned is about
++    // another frame (left in the after-left phase, the loaded game's next left eye was left out
++    // as a right eye: a blue frame in Super Mario 3D Land on dArkOS; patch 055 there).
++    ResetEyeSkip("state load");
 +}
 +
  void RasterizerVulkan::ClearAll(bool flush) {
@@ -7507,10 +7513,39 @@
 +           Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::LeftEye;
 +}
 +
++void RasterizerVulkan::ResetEyeLearning(const char* why) {
++    if (eye_learned || eye_confirmed != 0) {
++        LOG_INFO(Render_Vulkan, "right-eye skip: relearning ({}; {} pairs seen{})", why, eye_confirmed,
++                 eye_learned ? ", was skipping" : "");
++    }
++    eye_learned = false;
++    eye_confirmed = 0;
++}
++
++void RasterizerVulkan::ResetEyeSkip(const char* why) {
++    ResetEyeLearning(why);
++    eye_phase = EyePhase::Idle;
++    eye_rt = 0;
++    eye_src = 0;
++    eye_left_out = 0;
++    eye_offset = 0;
++    eye_skipped = false;
++    eye_draws_after_left = false;
++    eye_viewports.clear();
++    frame_viewports = {};
++    frame_viewport_targets = 0;
++    stereo_right_rt = 0;
++    stereo_right_size = 0;
++    stereo_right_w = stereo_right_h = 0;
++    last_left_src = 0;
++}
++
 +bool RasterizerVulkan::OnDisplayTransferEye(const Pica::DisplayTransferConfig& config) {
 +    if (!RightEyeSkipAllowed()) {
 +        eye_phase = EyePhase::Idle;
 +        eye_learned = false;
++        eye_confirmed = 0;
++        eye_skipped = false;
 +        stereo_right_rt = 0;
 +        return true;
 +    }
@@ -7608,10 +7643,7 @@
 +    const auto& fb = pica.regs.framebuffer_config[0];
 +    const s64 d1 = static_cast<s64>(fb.address_right1) - static_cast<s64>(fb.address_left1);
 +    const s64 d2 = static_cast<s64>(fb.address_right2) - static_cast<s64>(fb.address_left2);
-+    if (fb.address_right1 == 0 || d1 == 0 || d1 != d2) {
-+        eye_phase = EyePhase::Idle;
-+        return true;
-+    }
++    const bool offset_ok = fb.address_right1 != 0 && d1 != 0 && d1 == d2;
 +    const PAddr out = config.GetPhysicalOutputAddress();
 +    const PAddr in = config.GetPhysicalInputAddress();
 +    // (240 x 400, or the same with its padding, 256 x 416: Mario Kart 7 transfers its eyes at
@@ -7637,8 +7669,33 @@
 +                     eye_learned, pass_viewports.size(), eye_viewports.size());
 +        }
 +    }
-+    const bool pair_of_left = is_top && in == eye_src &&
++    const bool pair_of_left = offset_ok && is_top && in == eye_src &&
 +                              static_cast<s64>(out) == static_cast<s64>(eye_left_out) + d1;
++    // (from the dArkOS port's patch 055) Draws into this target were left out as a right eye's.
++    // The image is only fit for the right eye's framebuffer, which is never shown; anywhere else
++    // the prediction was wrong (the draws were the next frame's left eye, the frame having no
++    // right eye) and the image holds the clear colour where they were: Super Mario 3D Land's sky,
++    // a whole blue frame. The transfer is dropped: the framebuffer keeps its last image a frame.
++    if (eye_skipped && is_top && in == eye_src) {
++        eye_skipped = false;
++        if (!pair_of_left && frame_index - eye_skipped_frame <= 2) {
++            eye_phase = EyePhase::Idle;
++            ResetEyeLearning("left-out draws went to a shown screen");
++            LOG_WARNING(Render_Vulkan,
++                        "right-eye skip: transfer {:08X} -> {:08X} of left-out draws dropped", in, out);
++            GammaStats::Add(GammaStats::TransfersBlocked);
++            return false;
++        }
++    }
++    if (!offset_ok) {
++        eye_phase = EyePhase::Idle;
++        ResetEyeLearning("no right eye framebuffer");
++        return true;
++    }
++    if (d1 != eye_offset) {
++        ResetEyeLearning("the eye offset changed");
++        eye_offset = d1;
++    }
 +    if (eye_phase == EyePhase::Skipping && !is_top) {
 +        return true;   // the other screen's image (drawn, see Draw) inside a right eye: keep skipping
 +    }
@@ -7648,22 +7705,37 @@
 +            GammaStats::Add(GammaStats::TransfersBlocked);
 +            return false;   // the right-eye image is never shown
 +        }
-+        // The skipped draws were not the right eye after all: stop predicting.
-+        eye_learned = false;
++        // The skipped draws were not the right eye after all: stop predicting (their target's
++        // next transfer to a shown screen is dropped, see above).
++        ResetEyeLearning("pattern broke");
 +        LOG_WARNING(Render_Vulkan, "right-eye skip: pattern broke (transfer to {:08X}), relearning",
 +                    out);
 +        return true;
 +    }
 +    if (eye_phase == EyePhase::AfterLeft && pair_of_left) {
-+        if (eye_draws_after_left && !eye_learned) {
++        // The skip acts once the pair was seen in so many frames in a row (eye_confirm, default
++        // 8; from the dArkOS port's patch 055): a game that leaves out its right eye now and
++        // then (Super Mario 3D Land in places) breaks the row before a guess.
++        static const u32 confirm = [] {
++            char v[PROP_VALUE_MAX] = {};
++            GammaGameProp::Get("eye_confirm", v);
++            const long n = std::atol(v);
++            return static_cast<u32>(n > 0 ? n : 8);
++        }();
++        if (eye_draws_after_left && !eye_learned && ++eye_confirmed >= confirm) {
 +            eye_learned = true;
-+            LOG_INFO(Render_Vulkan, "right-eye skip: pattern learned (rt {:08X}, eye offset {:X})",
-+                     eye_rt, d1);
++            LOG_INFO(Render_Vulkan,
++                     "right-eye skip: pattern learned (rt {:08X}, eye offset {:X}, {} frames in a row)",
++                     eye_rt, d1, eye_confirmed);
 +        }
 +        eye_phase = EyePhase::Idle;
 +        return true;
 +    }
 +    if (is_top) {
++        if (eye_phase == EyePhase::AfterLeft) {
++            // (a top image again with no right eye after the left one: the row is broken)
++            ResetEyeLearning("a frame without a right eye");
++        }
 +        eye_phase = EyePhase::AfterLeft;
 +        eye_rt = pass_target;
 +        eye_src = in;
@@ -8089,7 +8161,7 @@
      return res_cache.AccelerateFill(config);
  }
  
-@@ -853,6 +3047,7 @@
+@@ -853,6 +3119,7 @@
      if (framebuffer_addr == 0) [[unlikely]] {
          return false;
      }
@@ -8097,7 +8169,7 @@
  
      VideoCore::SurfaceParams src_params;
      src_params.addr = framebuffer_addr;
-@@ -879,6 +3074,49 @@
+@@ -879,6 +3146,49 @@
          (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
  
      screen_info.image_view = src_surface.ImageView();
@@ -8147,7 +8219,7 @@
  
      return true;
  }
-@@ -932,11 +3170,47 @@
+@@ -932,11 +3242,47 @@
          u32 index = std::countr_zero(pica.lighting.lut_dirty);
          pica.lighting.lut_dirty &= ~(1 << index);
  
@@ -8196,7 +8268,7 @@
          fs_data.lighting_lut_offset[index / 4][index % 4] =
              static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
          fs_data_dirty = true;
-@@ -958,6 +3232,76 @@
+@@ -958,6 +3304,76 @@
      texture_lf_buffer.Commit(static_cast<u32>(bytes_used));
  }
  
@@ -8273,7 +8345,7 @@
  void RasterizerVulkan::SyncAndUploadLUTs() {
      const auto& proctex = pica.proctex;
      constexpr std::size_t max_size =
-@@ -1060,9 +3404,30 @@
+@@ -1060,9 +3476,30 @@
      }
  
      if (sync_vs_pica || invalidate) {
@@ -8307,7 +8379,7 @@
          pipeline_cache.UpdateRange(0, offset + used_bytes);
          pica.vs_setup.uniforms_dirty = false;
          used_bytes += uniform_size_aligned_vs_pica;
-@@ -1076,6 +3441,8 @@
+@@ -1076,6 +3513,8 @@
  }
  
  void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
@@ -8479,7 +8551,7 @@
  
      /// Setup the fixed attribute emulation in vulkan
      void SetupFixedAttribs();
-@@ -121,6 +220,142 @@
+@@ -121,6 +220,151 @@
      RenderManager& renderpass_cache;
      DescriptorUpdateQueue& update_queue;
      PipelineCache pipeline_cache;
@@ -8548,6 +8620,15 @@
 +    u32 stereo_right_w = 0, stereo_right_h = 0; // size of the right eye target        // GammaOS: last surface transferred to a left framebuffer
 +    u32 stereo_right_size = 0;      // RG52 Mini: its bytes, for the texture copies out of it
 +    bool eye_draws_after_left = false;
++    // (from the dArkOS port's patch 055) Draws into eye_rt were left out since its last transfer
++    // (its image is only fit for the right eye's framebuffer), and the frame they were; the
++    // left/right pairs seen in a row before the skip acts; the eye offset they were seen with.
++    bool eye_skipped = false;
++    u32 eye_skipped_frame = 0;
++    u32 eye_confirmed = 0;
++    s64 eye_offset = 0;
++    void ResetEyeLearning(const char* why);
++    void ResetEyeSkip(const char* why);
 +
 +public:
 +    /// GammaOS: no 3D is shown and the left eye is the one drawn: the right eye's draws and
@@ -8622,7 +8703,7 @@
      TextureRuntime runtime;
      RasterizerCache res_cache;
  
-@@ -132,12 +367,37 @@
+@@ -132,12 +376,37 @@
      PipelineInfo pipeline_info{};
  
      StreamBuffer stream_buffer;     ///< Vertex+Index buffer

@@ -2080,7 +2080,7 @@
  
  constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                          ErrorSummary::InvalidArgument,
-@@ -143,23 +2001,639 @@
+@@ -143,23 +2001,641 @@
  }
  
  void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
@@ -2205,6 +2205,8 @@
 +    // keeps between command lists starts over. The shader and pipeline caches stay.
 +    RegisterVBlank();
 +    impl->rasterizer->ResetForLoad();
++    // (the right eye disabler's pattern is the old frame's: from the dArkOS port's patch 055)
++    right_eye_disabler->ResetForLoad();
 +    impl->pica.ResetForLoad();
 +    if (impl->pica_draw) {
 +        impl->pica_draw->ResetForLoad();
@@ -2722,7 +2724,7 @@
      using Service::GSP::CommandId;
      auto& regs = impl->pica.regs;
      Result result = ResultSuccess;
-@@ -174,7 +2648,8 @@
+@@ -174,7 +2650,8 @@
  
          // TODO(Subv): These memory accesses should not go through the application's memory mapping.
          // They should go through the GSP module's memory mapping.
@@ -2732,7 +2734,7 @@
          impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                 command.dma_request.source_address, command.dma_request.size);
  
-@@ -303,6 +2778,814 @@
+@@ -303,6 +2780,814 @@
  }
  
  void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
@@ -3547,7 +3549,7 @@
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -334,6 +3617,15 @@
+@@ -334,6 +3619,15 @@
      framebuffer.stride = info.stride;
      framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
      framebuffer.active_fb = info.shown_fb & 0xFF;
@@ -3563,7 +3565,7 @@
  
      // Notify debugger about the buffer swap.
      if (impl->debug_context) {
-@@ -341,46 +3633,184 @@
+@@ -341,46 +3635,184 @@
      }
  
      if (screen_id == 0) {
@@ -3757,7 +3759,7 @@
          impl->pica.regs_lcd[index] = data;
          break;
      }
-@@ -389,8 +3819,10 @@
+@@ -389,8 +3821,10 @@
          const u32 offset = addr - VADDR_GPU;
          const u32 index = offset / sizeof(u32);
  
@@ -3770,7 +3772,7 @@
          impl->pica.regs.reg_array[index] = data;
  
          // Handle registers that trigger GPU actions
-@@ -405,10 +3837,18 @@
+@@ -405,10 +3839,18 @@
              MemoryTransfer();
              break;
          case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
@@ -3791,7 +3793,7 @@
              break;
          default:
              break;
-@@ -416,7 +3856,8 @@
+@@ -416,7 +3858,8 @@
          break;
      }
      default:
@@ -3801,7 +3803,7 @@
      }
  }
  
-@@ -443,6 +3884,7 @@
+@@ -443,6 +3886,7 @@
  #endif
  
  void GPU::ApplyPerProgramSettings(u64 program_ID) {
@@ -3809,7 +3811,7 @@
      auto hack = Common::Hacks::hack_manager.GetHack(
          Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
      bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
-@@ -459,6 +3901,20 @@
+@@ -459,6 +3903,20 @@
              break;
          }
      }
@@ -3830,7 +3832,7 @@
      impl->rasterizer->SetAccurateMul(use_accurate_mul);
  }
  
-@@ -473,21 +3929,32 @@
+@@ -473,21 +3931,32 @@
  
      // Forward command list processing to the PICA core.
      const PAddr addr = config.GetPhysicalAddress(index);
@@ -3874,7 +3876,7 @@
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,10 +3963,50 @@
+@@ -496,10 +3965,50 @@
      if (!config.trigger) {
          return;
      }
@@ -3928,7 +3930,7 @@
      }
  
      // Treat fill as texture transfer from VRAM
-@@ -516,11 +4023,6 @@
+@@ -516,11 +4025,6 @@
              impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
          }
      }
@@ -3940,7 +3942,7 @@
  }
  
  void GPU::MemoryTransfer() {
-@@ -529,7 +4031,45 @@
+@@ -529,7 +4033,45 @@
      if (!config.trigger.Value()) {
          return;
      }
@@ -3986,7 +3988,7 @@
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +4078,76 @@
+@@ -538,8 +4080,76 @@
      }
  
      u64 delay{};
@@ -4064,7 +4066,7 @@
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -548,34 +4156,232 @@
+@@ -548,34 +4158,232 @@
              config.texture_copy.size);
      } else {
          if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
@@ -4301,7 +4303,7 @@
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +4389,9 @@
+@@ -583,6 +4391,9 @@
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -4311,7 +4313,7 @@
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +4412,9 @@
+@@ -603,9 +4414,9 @@
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -4323,7 +4325,7 @@
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +4424,7 @@
+@@ -615,6 +4426,7 @@
  }
  
  void GPU::ReleaseRenderer() {
@@ -4331,7 +4333,7 @@
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +4434,11 @@
+@@ -624,7 +4436,11 @@
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {
@@ -8302,7 +8304,7 @@
      if (!enabled || !enable_for_frame)
          return true;
  
-@@ -20,14 +54,56 @@
+@@ -20,14 +54,63 @@
      }
      cmd_queue_trigger_happened = true;
  
@@ -8355,22 +8357,43 @@
          top_screen_drawn = true;
 -        if (top_screen_transfered) {
 +        // GammaOS: only block a list that renders nothing but top screen sized passes.
-+        if (top_screen_transfered &&
++        // (from the dArkOS port's patch 055) Not after the right eye was transferred: until the
++        // next left transfer the lists are the next frame's (the game ran ahead of the frame's
++        // end, at which the rule is reset; more often with the native CPU). Cut, the next frame's
++        // left eye was lost and its target, transferred after the frame's end, showed the clear
++        // colour (Super Mario 3D Land on dArkOS: a whole blue frame).
++        if (top_screen_transfered && !right_done &&
 +            gpu.impl->pica.CmdListOnlyUsesViewportHeight(addr, size, top_screen_size)) {
++            cut_buf = guess.paddr;
++            cut_frame = frame_no;
              cmd_trigger_blocked = true;
 +            GS::Add(GS::CmdListsBlocked);
              return false;
          }
      }
-@@ -35,10 +111,100 @@
+@@ -35,10 +118,142 @@
      cmd_trigger_blocked = false;
      return true;
  }
 -bool RightEyeDisabler::ShouldAllowDisplayTransfer(PAddr src_address, size_t size) {
+-    if (!enabled || !enable_for_frame)
 +bool RightEyeDisabler::RightFramebuffer(PAddr dst) const {
 +    const auto& fb = gpu.impl->pica.regs.framebuffer_config[0];
 +    return fb.address_right1 != 0 && fb.address_right1 != fb.address_left1 &&
 +           (dst == fb.address_right1 || dst == fb.address_right2);
++}
++
++bool RightEyeDisabler::RightLike(PAddr dst) const {
++    if (RightFramebuffer(dst)) {
+         return true;
++    }
++    // (Super Mario 3D Land transfers into a third framebuffer pair besides the config's two; its
++    // right one sits at the same offset from its left one.)
++    const auto& fb = gpu.impl->pica.regs.framebuffer_config[0];
++    const s64 d1 = static_cast<s64>(fb.address_right1) - static_cast<s64>(fb.address_left1);
++    const s64 d2 = static_cast<s64>(fb.address_right2) - static_cast<s64>(fb.address_left2);
++    return fb.address_right1 != 0 && d1 != 0 && d1 == d2 && last_left_dst != 0 &&
++           static_cast<s64>(dst) == static_cast<s64>(last_left_dst) + d1;
 +}
 +
 +void RightEyeDisabler::NoteRightFramebuffers() {
@@ -8397,7 +8420,7 @@
 +        slot->frame = frame_no;
 +    }
 +}
-+
+ 
 +bool RightEyeDisabler::RecentRightFramebuffer(PAddr dst) const {
 +    const auto& fb = gpu.impl->pica.regs.framebuffer_config[0];
 +    if (dst == 0 || dst == fb.address_left1 || dst == fb.address_left2) {
@@ -8421,9 +8444,8 @@
 +    namespace GS = Vulkan::GammaStats;
 +    GS::Add(GS::Transfers);
 +    EYELOG("eye f{} transfer {:08X} -> {:08X} h {} (rightfb {})", frame_no, src_address, dst_address, size, RightFramebuffer(dst_address));
-     if (!enabled || !enable_for_frame)
-         return true;
--
++    if (!enabled || !enable_for_frame)
++        return true;
 +    // GammaOS: learn which target feeds which eye, and whether the right one also feeds the
 +    // left eye (double buffered targets).
 +    if (size >= 400) {
@@ -8443,6 +8465,35 @@
 +            // cut the next frame's left eye, drawn before the frame ended, every other frame.
 +            right_rt = src_address;
 +            right_seen_frame = frame_no;
++        }
++    }
++    if (size >= 400) {
++        const bool right = RightLike(dst_address);
++        // (from the dArkOS port's patch 055) The target of a list cut as a right eye, transferred
++        // anywhere but a right framebuffer: the list was a shown image's (the next frame's left
++        // eye), and the target holds the clear colour where its draws were (Super Mario 3D Land:
++        // a whole blue frame). Dropped: the framebuffer keeps its last image for a frame, and no
++        // more lists are cut in this frame.
++        if (cut_buf != 0 && src_address == cut_buf) {
++            const bool fresh = frame_no - cut_frame <= 2;
++            cut_buf = 0;
++            if (fresh && !right) {
++                LOG_WARNING(HW_GPU,
++                            "right eye disabler: transfer {:08X} -> {:08X} of a cut list dropped",
++                            src_address, dst_address);
++                right_done = false;
++                top_screen_blocked = true;
++                if (cmd_queue_trigger_happened)
++                    display_tranfer_happened = true;
++                GS::Add(GS::TransfersBlocked);
++                return false;
++            }
++        }
++        if (right) {
++            right_done = true;
++        } else {
++            right_done = false;
++            last_left_dst = dst_address;
 +        }
 +    }
 +    // A transfer into the right framebuffer is never shown: cut it whatever the target pattern.
@@ -8465,7 +8516,7 @@
      if (size >= 400 && !top_screen_blocked) {
          if (top_screen_drawn && src_address == top_screen_buf) {
              top_screen_transfered = true;
-@@ -46,6 +212,7 @@
+@@ -46,6 +261,7 @@
  
          if (src_address == top_screen_buf && cmd_trigger_blocked) {
              top_screen_blocked = true;
@@ -8473,7 +8524,31 @@
              return false;
          }
      }
-@@ -57,8 +224,17 @@
+@@ -54,11 +270,41 @@
+         display_tranfer_happened = true;
+     return true;
+ }
++void RightEyeDisabler::ResetForLoad() {
++    enable_for_frame = false; // (until the next frame's end reads the setting again)
++    top_screen_drawn = false;
++    top_screen_transfered = false;
++    top_screen_blocked = false;
++    cmd_trigger_blocked = false;
++    top_screen_buf = 0;
++    left_rt = 0;
++    right_rt = 0;
++    right_seen_frame = 0;
++    right_as_left_frame = 0;
++    right_fbs = {};
++    cmd_queue_trigger_happened = false;
++    display_tranfer_happened = false;
++    report_end_frame_pending = false;
++    cut_buf = 0;
++    cut_frame = 0;
++    right_done = false;
++    last_left_dst = 0;
++}
++
  void RightEyeDisabler::ReportEndFrame() {
      if (!enabled)
          return;
@@ -8514,7 +8589,7 @@
  
      void ReportEndFrame();
  
-@@ -33,6 +34,43 @@
+@@ -33,10 +34,62 @@
      bool cmd_trigger_blocked = false;
      PAddr top_screen_buf = 0;
  
@@ -8558,6 +8633,26 @@
      bool cmd_queue_trigger_happened = false;
      bool display_tranfer_happened = false;
      bool report_end_frame_pending = false;
+ 
++    // (from the dArkOS port's patch 055) The target of the last list the timing rule cut and the
++    // frame it was cut in (until the target is transferred); the right eye was transferred since
++    // the last left one; where the last left one went (a third framebuffer pair besides the
++    // config's two).
++    PAddr cut_buf = 0;
++    u32 cut_frame = 0;
++    bool right_done = false;
++    PAddr last_left_dst = 0;
++    bool RightLike(PAddr dst) const;
++
++public:
++    /// Forgets what it learned (a state load: the loaded game goes on from another frame).
++    void ResetForLoad();
++
++private:
+     GPU& gpu;
+ };
+ } // namespace VideoCore
+\ No newline at end of file
 --- a/src/video_core/video_core.cpp
 +++ b/src/video_core/video_core.cpp
 @@ -24,7 +24,8 @@
