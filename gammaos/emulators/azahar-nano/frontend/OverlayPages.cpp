@@ -1464,6 +1464,13 @@ void Overlay::buildAdvancedPages() {
             r.rawChoices = true;
             pg.rows.push_back(r);
         }
+        // The GX hold of All, Early Interrupts (System::GammaDecideGpuHold in the core): Auto is
+        // on for the titles that need it and for a title once seen writing through null
+        // pointers (the core then restarts it with the hold on and remembers it).
+        pg.rows.push_back(propChoice("GPU Copy Sync", "persist.gammaos.azahar_nano.gpu_hold", "",
+            {{"Auto", ""}, {"On", "1"}, {"Off", "0"}},
+            T("All, Early Interrupts: make the game wait for GPU copies into its memory. Auto turns it on for the games known to need it and for a game seen writing through null pointers, which then restarts once. On slows light scenes in fast forward by up to a third"),
+            nullptr, Apply::Launch));
         // The core's frame skip (VideoCore::FrameSkip): on unless this is 0. Default names
         // what this game runs with when the row is unset (settings::frameSkipDefault: the
         // titles that need it, else the console's own default).

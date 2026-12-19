@@ -1353,7 +1353,7 @@
      void SaveCheatFile(u64 title_id) const;
 --- a/src/core/core.cpp
 +++ b/src/core/core.cpp
-@@ -1,14 +1,21 @@
+@@ -1,14 +1,23 @@
 +#include <cerrno>
 +#include <cstdio>
 +#include <sched.h>
@@ -1371,11 +1371,13 @@
  #include "audio_core/hle/hle.h"
  #include "audio_core/lle/lle.h"
  #include "common/arch.h"
++#include "common/file_util.h"
 +#include "common/gammaos_tweak.h"
++#include "video_core/renderer_vulkan/vk_gammaos_game_prop.h"
  #include "common/logging/log.h"
  #include "common/scope_exit.h"
  #include "common/settings.h"
-@@ -27,7 +34,14 @@
+@@ -27,7 +36,14 @@
  #include "core/arm/fastinterp/fastinterp.h"
  #endif
  #include "core/cheats/cheats.h"
@@ -1390,7 +1392,7 @@
  #include "core/core_timing.h"
  #include "core/dumping/backend.h"
  #include "core/file_sys/ncch_container.h"
-@@ -61,9 +75,20 @@
+@@ -61,9 +77,20 @@
  #include "network/network.h"
  #include "video_core/custom_textures/custom_tex_manager.h"
  #include "video_core/gpu.h"
@@ -1411,7 +1413,7 @@
  
  /*static*/ System System::s_instance;
  
-@@ -89,13 +114,53 @@
+@@ -89,13 +116,53 @@
      });
  }
  
@@ -1466,7 +1468,7 @@
  #ifdef ENABLE_GDBSTUB
      if (thread->gdb_single_step) [[unlikely]] {
          // Keep a reference to the thread in case it just exits.
-@@ -119,6 +184,55 @@
+@@ -119,6 +186,55 @@
          return ResultStatus::ErrorNotInitialized;
      }
  
@@ -1522,7 +1524,7 @@
  #ifdef ENABLE_GDBSTUB
      if (GDBStub::IsServerEnabled()) {
          // The break flag is only set if GDB is connected,
-@@ -132,15 +246,33 @@
+@@ -132,15 +248,33 @@
  
      ProcessPendingWork();
  
@@ -1557,7 +1559,7 @@
      }
      switch (signal) {
      case Signal::Reset: {
-@@ -154,6 +286,11 @@
+@@ -154,6 +288,11 @@
      case Signal::Shutdown:
          return ResultStatus::ShutdownRequested;
      case Signal::Load: {
@@ -1569,7 +1571,7 @@
          if (save_state_request_status != SaveStateStatus::NONE) {
              LOG_ERROR(Core, "A pending save state operation has not finished yet");
              status_details = "A pending save state operation has not finished yet";
-@@ -166,13 +303,19 @@
+@@ -166,13 +305,19 @@
          auto info = GetSaveStateInfo(title_id, movie.GetCurrentMovieID(), param);
          if (info.slot == std::numeric_limits<u32>::max()) {
              // Should not happen
@@ -1590,7 +1592,7 @@
          save_state_slot = param;
          save_state_request_time = std::chrono::steady_clock::now();
          save_state_request_status = SaveStateStatus::LOADING;
-@@ -198,9 +341,27 @@
+@@ -198,9 +343,27 @@
          const u32 slot = save_state_slot;
          save_state_request_status = SaveStateStatus::NONE;
          LOG_INFO(Core, "Begin load of slot {}", slot);
@@ -1618,7 +1620,7 @@
          } catch (const std::exception& e) {
              LOG_ERROR(Core, "Error loading: {}", e.what());
              status_details = e.what();
-@@ -213,7 +374,15 @@
+@@ -213,7 +376,15 @@
          save_state_request_status = SaveStateStatus::NONE;
          const u32 slot = save_state_slot;
          LOG_INFO(Core, "Begin save to slot {}", slot);
@@ -1634,7 +1636,7 @@
              System::SaveState(slot);
              LOG_INFO(Core, "Save completed");
          } catch (const std::exception& e) {
-@@ -232,6 +401,212 @@
+@@ -232,6 +403,212 @@
          return ResultStatus::ErrorSavestate;
      }
  
@@ -1847,7 +1849,7 @@
      // All cores should have executed the same amount of ticks. If this is not the case an event was
      // scheduled with a cycles_into_future smaller then the current downcount.
      // So we have to get those cores to the same global time first
-@@ -269,46 +644,196 @@
+@@ -269,46 +646,196 @@
          Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
          if (thread == nullptr) {
              LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
@@ -1919,9 +1921,7 @@
 +            for (std::size_t i = 1; i < cpu_cores.size() && all_idle; i++) {
 +                all_idle = core_is_idle(cpu_cores[i]);
 +                mask |= 1u << i;
-             }
--            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
--            Reschedule();
++            }
 +            if (all_idle && timing->ParkTimers(0, mask)) {
 +                gamma_park_thread_epoch = kernel->thread_list_epoch;
 +                parked_now = true;
@@ -1978,7 +1978,9 @@
 +                    }
 +                }
 +                __system_property_set("sys.gammaos.azahar_nano.memdump", "");
-+            }
+             }
+-            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+-            Reschedule();
 +        }
 +        const auto now = enabled ? std::chrono::steady_clock::now() : last;
 +        if (enabled && now - last > std::chrono::seconds(2)) {
@@ -2073,7 +2075,7 @@
          }
      }
  
-@@ -352,6 +877,7 @@
+@@ -352,6 +879,7 @@
      }
      current_signal = signal;
      signal_param = param;
@@ -2081,7 +2083,7 @@
      return true;
  }
  
-@@ -396,6 +922,21 @@
+@@ -396,6 +924,21 @@
          m_mem_mode = {};
      } else {
          // Use default memory mode based on the n3ds setting
@@ -2103,7 +2105,15 @@
          system_mem_mode = Settings::values.is_new_3ds.GetValue() ? Kernel::MemoryMode::NewProd
                                                                   : Kernel::MemoryMode::Prod;
          used_default_mem_mode = true;
-@@ -554,8 +1095,351 @@
+@@ -529,6 +1072,7 @@
+     cheat_engine.Connect(process->process_id);
+ 
+     perf_stats = std::make_unique<PerfStats>(title_id);
++    GammaDecideGpuHold();
+ 
+     if (Settings::values.dump_textures) {
+         custom_tex_manager->PrepareDumping(title_id);
+@@ -554,8 +1098,436 @@
  }
  
  PerfStats::Results System::GetAndResetPerfStats() {
@@ -2191,6 +2201,91 @@
 +                       title_id);
 +}
 +} // Anonymous namespace
++
++// GammaOS: the GX hold (video_core/gpu.cpp) makes the CPU wait for the GPU worker whenever it
++// touches FCRAM that a queued fill, transfer or copy writes. Luigi's Mansion (2018) needs it: its
++// boot copy reached the heap after the game had used those bytes, and the game wrote some 2350
++// words through null pointers within a second, then stayed black. Other games never write
++// there (a real console would stop them), but the hold costs light scenes in fast forward a
++// third of their speed: the Super Mario 3D Land title runs at 160 fps with it and 242 without
++// (RG52 Mini, 19.12.2026). So it is on only for the titles that need it, in this order:
++//   - sys.gammaos.azahar_nano.gpu_hold (then persist.) 1 or 0, for every title;
++//   - the title defaults (kTitleDefaults: the Luigi's Mansion remake);
++//   - a title marked by an earlier session (<user>/gpu-hold/<title id>);
++//   - otherwise off, and a title that writes kNullWritesForHold times into the null page is
++//     marked and restarted (once: with the hold on, more such writes are only logged).
++// sys.gammaos.azahar_nano.gpu_hold_list=0 leaves the title defaults out (to test the marking).
++namespace {
++constexpr u32 kNullWritesForHold = 64;
++std::string GpuHoldMemoryPath(u64 title_id) {
++    return fmt::format("{}gpu-hold/{:016X}", FileUtil::GetUserPath(FileUtil::UserPath::UserDir),
++                       title_id);
++}
++// Titles marked in this process (when the mark could not be written)
++std::unordered_set<u64> s_gpu_hold_marked;
++} // Anonymous namespace
++
++void System::GammaDecideGpuHold() {
++    gammaos_null_writes.store(0, std::memory_order_relaxed);
++    gammaos_hold_restart.store(false, std::memory_order_relaxed);
++    char v[PROP_VALUE_MAX] = {};
++    GammaGameProp::Get("gpu_hold", v);
++    bool on = false;
++    bool watch = false;
++    const char* why = "";
++    if (v[0] != '\0') {
++        on = v[0] != '0';
++        why = "set by its property";
++    } else {
++        char list[PROP_VALUE_MAX] = {};
++        GammaGameProp::Get("gpu_hold_list", list);
++        if (list[0] != '0') {
++            GammaGameProp::GetOrTitleDefault("gpu_hold", v);
++        }
++        if (v[0] == '1') {
++            on = true;
++            why = "a title that needs it";
++        } else if (title_id != 0 && (s_gpu_hold_marked.count(title_id) != 0 ||
++                                     FileUtil::Exists(GpuHoldMemoryPath(title_id)))) {
++            on = true;
++            why = "marked by an earlier session";
++        } else {
++            watch = title_id != 0;
++            why = "watching for writes into the null page";
++        }
++    }
++    gammaos_gpu_hold.store(on, std::memory_order_relaxed);
++    gammaos_hold_watch.store(watch, std::memory_order_relaxed);
++    LOG_INFO(Core, "GX hold for {:016X}: {} ({})", title_id, on ? "on" : "off", why);
++}
++
++void System::GammaNullWrite() {
++    const u32 n = gammaos_null_writes.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n != kNullWritesForHold) {
++        return;
++    }
++    if (!gammaos_hold_watch.exchange(false, std::memory_order_relaxed)) {
++        LOG_WARNING(Core, "{} writes into the null page with the GX hold {}: not the hold's to fix",
++                    n, GammaGpuHold() ? "on" : "set off");
++        return;
++    }
++    gammaos_hold_restart.store(true, std::memory_order_release);
++}
++
++bool System::TakeGammaHoldRestart() {
++    if (!gammaos_hold_restart.exchange(false, std::memory_order_acquire)) {
++        return false;
++    }
++    s_gpu_hold_marked.insert(title_id);
++    const std::string path = GpuHoldMemoryPath(title_id);
++    const bool written = FileUtil::CreateFullPath(path) &&
++                         FileUtil::WriteStringToFile(true, path, "1\n") > 0;
++    LOG_WARNING(Core,
++                "{} writes into the null page with the GX hold off: title {:016X} marked for it "
++                "({}), restarting it",
++                kNullWritesForHold, title_id, written ? path : "not written: this process only");
++    return true;
++}
 +
 +void System::AdaptiveClockTick(const PerfStats::Results& results) {
 +    // Debug: persist.gammaos.azahar_nano.dbg_threads=1 logs every guest thread's status, PC
@@ -2457,7 +2552,7 @@
  }
  
  PerfStats::Results System::GetLastPerfStats() {
-@@ -566,6 +1450,12 @@
+@@ -566,6 +1538,12 @@
      return perf_stats->GetStableFrameTimeScale();
  }
  
@@ -2470,7 +2565,7 @@
  void System::Reschedule() {
      if (!curr_core_reschedule_pending) {
          return;
-@@ -610,9 +1500,15 @@
+@@ -610,9 +1588,15 @@
  
      LOG_DEBUG(HW_Memory, "initialized OK");
  
@@ -2488,7 +2583,7 @@
                                        movie.GetOverrideBaseTicks());
  
      kernel = std::make_unique<Kernel::KernelSystem>(
-@@ -679,10 +1575,16 @@
+@@ -679,10 +1663,16 @@
          registered_image_interface = std::make_shared<Frontend::ImageInterface>();
      }
  
@@ -2507,7 +2602,7 @@
      gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
          gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
      });
-@@ -798,6 +1700,7 @@
+@@ -798,6 +1788,7 @@
  }
  
  void System::Shutdown(bool is_deserializing) {
@@ -2515,7 +2610,7 @@
  
  #ifdef ENABLE_SCRIPTING
      // Stop the RPC server before anything its requests may touch is torn down
-@@ -807,7 +1710,22 @@
+@@ -807,7 +1798,22 @@
      // Shutdown emulation session
      is_powered_on = false;
  
@@ -2539,7 +2634,7 @@
      if (!is_deserializing) {
          lle_modules.clear();
  #ifdef ENABLE_GDBSTUB
-@@ -816,7 +1734,9 @@
+@@ -816,7 +1822,9 @@
          perf_stats.reset();
          app_loader.reset();
      }
@@ -2550,7 +2645,7 @@
      archive_manager.reset();
      service_manager.reset();
      dsp_core.reset();
-@@ -834,7 +1754,9 @@
+@@ -834,7 +1842,9 @@
          room_member->SendGameInfo(game_info);
      }
  
@@ -2561,7 +2656,7 @@
  
      SetInfoLEDColor({});
  
-@@ -892,7 +1814,12 @@
+@@ -892,7 +1902,12 @@
      }
  
      if (IsPoweredOn()) {
@@ -2575,7 +2670,7 @@
          dsp_core->SetSink(Settings::values.output_type.GetValue(),
                            Settings::values.output_device.GetValue());
          dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
-@@ -964,6 +1891,17 @@
+@@ -964,6 +1979,17 @@
  
  template <class Archive>
  void System::serialize(Archive& ar, const unsigned int file_version) {
@@ -2593,7 +2688,7 @@
  
      if (Archive::is_loading::value) {
          save_state_status = SaveStateStatus::LOADING;
-@@ -985,23 +1923,55 @@
+@@ -985,23 +2011,55 @@
      ar & mem_mode;
  
      if (Archive::is_loading::value) {
@@ -2652,7 +2747,7 @@
  
      // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
      // serialization; this means that the DSP Settings need to match for loading to work.
-@@ -1012,10 +1982,14 @@
+@@ -1012,10 +2070,14 @@
          throw std::runtime_error("LLE audio not supported for save states");
      }
  
@@ -2667,7 +2762,7 @@
  
      // This needs to be set from somewhere - might as well be here!
      if (Archive::is_loading::value) {
-@@ -1057,9 +2031,725 @@
+@@ -1057,9 +2119,725 @@
          ar & cheats_pid;
      }
  
@@ -3487,7 +3582,7 @@
      /**
       * Gets a reference to the emulated DSP.
       * @returns A reference to the emulated DSP.
-@@ -326,6 +377,63 @@
+@@ -326,6 +377,79 @@
      }
  
      std::unique_ptr<PerfStats> perf_stats;
@@ -3537,6 +3632,22 @@
 +    /// load), so neither puts the timers on another clock than the one the adaptive clock
 +    /// steps from.
 +    std::atomic<u64> adaptive_clock_running{0};
++    /// GammaOS: the GX hold of async GPU mode 3 (video_core/gpu.cpp) for the running title,
++    /// decided at every load by GammaDecideGpuHold.
++    bool GammaGpuHold() const {
++        return gammaos_gpu_hold.load(std::memory_order_relaxed);
++    }
++    /// GammaOS: a guest write into the null page (MemorySystem::UnmappedAccess).
++    void GammaNullWrite();
++    /// GammaOS: once after GammaNullWrite found a title that needs the GX hold: marks the title
++    /// (<user>/gpu-hold/<title id>) and returns true; the frontend's loop then restarts it.
++    /// The emulation thread.
++    bool TakeGammaHoldRestart();
++    void GammaDecideGpuHold();
++    std::atomic<bool> gammaos_gpu_hold{false};
++    std::atomic<bool> gammaos_hold_watch{false};
++    std::atomic<u32> gammaos_null_writes{0};
++    std::atomic<bool> gammaos_hold_restart{false};
 +    /// GammaOS: persist.gammaos.azahar_nano.dbg_adaptive_clock=1 runs the adaptive clock
 +    /// without the setting (read once).
 +    static bool AdaptiveClockDebugOn();
@@ -3551,7 +3662,7 @@
      FrameLimiter frame_limiter;
  
      void SetStatus(ResultStatus new_status, const char* details = nullptr) {
-@@ -343,6 +451,11 @@
+@@ -343,6 +467,11 @@
          return *app_loader;
      }
  
@@ -3563,7 +3674,7 @@
      /// Frontend Applets
  
      void RegisterMiiSelector(std::shared_ptr<Frontend::MiiSelector> mii_selector);
-@@ -393,6 +506,9 @@
+@@ -393,6 +522,9 @@
  
      void SaveState(u32 slot) const;
  
@@ -3573,7 +3684,7 @@
      void LoadState(u32 slot);
  
      std::vector<u8> SaveStateBuffer() const;
-@@ -462,6 +578,9 @@
+@@ -462,6 +594,9 @@
      }
  
  private:
@@ -3583,7 +3694,7 @@
      /**
       * Initialize the emulated system.
       * @param emu_window Reference to the host-system window used for video output and keyboard
-@@ -491,6 +610,39 @@
+@@ -491,6 +626,39 @@
  
      /// ARM11 CPU core
      std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
@@ -3623,7 +3734,7 @@
      ARM_Interface* running_core = nullptr;
  
      /// DSP core
-@@ -542,6 +694,7 @@
+@@ -542,6 +710,7 @@
      Common::Event pending_work_event;
  
      std::atomic_bool is_powered_on{};
@@ -3631,7 +3742,7 @@
  
      SaveStateStatus save_state_status = SaveStateStatus::NONE;
      SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
-@@ -561,6 +714,11 @@
+@@ -561,6 +730,11 @@
      std::mutex signal_mutex;
      Signal current_signal;
      u32 signal_param;
@@ -6915,7 +7026,18 @@
      auto it = std::find(impl->page_table_list.begin(), impl->page_table_list.end(), page_table);
      if (it != impl->page_table_list.end()) {
          impl->page_table_list.erase(it);
-@@ -892,11 +1599,10 @@
+@@ -577,6 +1284,10 @@
+     }
+ #endif
+     LOG_ERROR(HW_Memory, "{}", message);
++    // GammaOS: writes into the null page tell a title that needs the GX hold (System::GammaNullWrite)
++    if (!read && vaddr < CITRA_PAGE_SIZE) {
++        impl->system.GammaNullWrite();
++    }
+     if (Settings::values.enable_exception_handler) {
+         Core::LogException(impl->system, read ? Core::ExceptionType::UnmappedRead
+                                               : Core::ExceptionType::UnmappedWrite);
+@@ -892,11 +1603,10 @@
  }
  
  MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
@@ -6931,7 +7053,7 @@
      constexpr std::array memory_areas = {
          std::make_pair(VRAM_PADDR, VRAM_SIZE),
          std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
-@@ -913,28 +1619,21 @@
+@@ -913,28 +1623,21 @@
      if (area == memory_areas.end()) [[unlikely]] {
          LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
                    impl->GetPC());
@@ -6966,7 +7088,7 @@
  }
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
-@@ -948,6 +1647,18 @@
+@@ -948,6 +1651,18 @@
      return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
  }
  
@@ -6985,7 +7107,7 @@
  MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
      const auto& target_mem = GetPhysMemRegionInfo(address);
  
-@@ -984,15 +1695,174 @@
+@@ -984,15 +1699,174 @@
      return {};
  }
  
@@ -7160,7 +7282,7 @@
          for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
              impl->cache_marker.Mark(vaddr, cached);
              for (auto& page_table : impl->page_table_list) {
-@@ -1011,6 +1881,13 @@
+@@ -1011,6 +1885,13 @@
                                          ? PageType::RasterizerCachedMemory
                                          : PageType::RasterizerCachedMemoryWatchpoint;
                          page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
@@ -7174,7 +7296,7 @@
                          break;
                      default:
                          UNREACHABLE();
-@@ -1043,6 +1920,422 @@
+@@ -1043,6 +1924,422 @@
      }
  }
  

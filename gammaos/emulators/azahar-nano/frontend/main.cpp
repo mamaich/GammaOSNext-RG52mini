@@ -1752,6 +1752,10 @@ bool onCoreError(void*, int result, const char* details) {
                                                                               : 0);
         gStateFailSinceNs.store(monoNs());
     }
+    if (result == AZN_NOTICE_GPU_HOLD) {
+        gStateFailWhy.store(20);
+        gStateFailSinceNs.store(monoNs());
+    }
     // Keep running for recoverable errors; the user can exit from the menu.
     return result != AZN_ERROR_SYSTEM_FILES;
 }
@@ -2503,7 +2507,9 @@ int main(int argc, char** argv) {
             {"hybrid", "1"},    {"pipe_workers", "2"},  {"hold_incomplete", "6"},
             {"frameskip", ""},  {"frameskip_blend", ""}, {"nce", ""}, {"nce_clock", ""},
             // RG52 Mini: the stereo switches (empty: the core's defaults by title ID)
-            {"stereo_skip", ""}, {"async_gpu_flush_lag", ""}};
+            {"stereo_skip", ""}, {"async_gpu_flush_lag", ""},
+            // the GX hold (empty: the core decides by title, see System::GammaDecideGpuHold)
+            {"gpu_hold", ""}};
         std::string published;
         for (const auto& [key, def] : kCoreProps) {
             const std::string name = std::string("persist.gammaos.azahar_nano.") + key;
@@ -3728,7 +3734,8 @@ int main(int argc, char** argv) {
                 // sys.gammaos.azahar_nano.save_at="FRAME:SLOT[,FRAME:SLOT...]": save state SLOT once
                 // the emulated frame number (the counter's FRAME row) reaches FRAME, for states
                 // made just before a moment seen in a screen recording. Read when it changes;
-                // checked every pass (100 ms, about 6 frames).
+                // checked every pass (100 ms, about 6 frames). SLOT 0 saves nothing and only logs
+                // the moment (tests that measure between two points of emulated time).
                 {
                     static std::string sSaveAtText;
                     static std::vector<std::pair<uint64_t, int>> sSaveAt;
@@ -3744,7 +3751,7 @@ int main(int argc, char** argv) {
                             if (colon != std::string::npos) {
                                 const uint64_t frame = strtoull(one.substr(0, colon).c_str(), nullptr, 10);
                                 const int slot = atoi(one.substr(colon + 1).c_str());
-                                if (frame > 0 && slot > 0) sSaveAt.push_back({frame, slot});
+                                if (frame > 0 && slot >= 0) sSaveAt.push_back({frame, slot});
                             }
                             if (comma == std::string::npos) break;
                             p0 = comma + 1;
@@ -3755,6 +3762,12 @@ int main(int argc, char** argv) {
                         const uint64_t now = gCore.vblank_count();
                         for (auto it = sSaveAt.begin(); it != sSaveAt.end();) {
                             if (now < it->first) { ++it; continue; }
+                            if (it->second == 0) {
+                                ALOGI("hook: frame %llu reached (%llu) at %.3f s", (unsigned long long)it->first,
+                                      (unsigned long long)now, monoNs() * 1e-9);
+                                it = sSaveAt.erase(it);
+                                continue;
+                            }
                             ALOGI("hook: frame %llu reached (%llu): save state %d", (unsigned long long)it->first,
                                   (unsigned long long)now, it->second);
                             if (sOa.saveState) sOa.saveState(it->second);

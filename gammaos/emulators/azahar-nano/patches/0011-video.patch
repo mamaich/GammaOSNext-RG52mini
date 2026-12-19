@@ -2080,7 +2080,7 @@
  
  constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                          ErrorSummary::InvalidArgument,
-@@ -143,23 +2001,641 @@
+@@ -143,23 +2001,637 @@
  }
  
  void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
@@ -2512,12 +2512,8 @@
 +    // the copy after the game had used those bytes: null command buffers, a black screen. The
 +    // output pages in FCRAM are held until the worker ran the job (an access waits for it);
 +    // GPU memory is left alone (the CPU seldom touches it, and every frame copies into it).
-+    // sys.gammaos.azahar_nano.gpu_hold=0: no holds, as before.
-+    static const bool hold_on = [] {
-+        char v[PROP_VALUE_MAX] = {};
-+        __system_property_get("sys.gammaos.azahar_nano.gpu_hold", v);
-+        return v[0] != '0';
-+    }();
++    // Only for the titles that need it: System::GammaDecideGpuHold, at every load.
++    const bool hold_on = impl->system.GammaGpuHold();
 +    std::array<std::pair<PAddr, u32>, 2> outputs{};
 +    bool run_here = false;
 +    if (hold_on && AsyncQueued() && async->eager) {
@@ -2724,7 +2720,7 @@
      using Service::GSP::CommandId;
      auto& regs = impl->pica.regs;
      Result result = ResultSuccess;
-@@ -174,7 +2650,8 @@
+@@ -174,7 +2646,8 @@
  
          // TODO(Subv): These memory accesses should not go through the application's memory mapping.
          // They should go through the GSP module's memory mapping.
@@ -2734,7 +2730,7 @@
          impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                 command.dma_request.source_address, command.dma_request.size);
  
-@@ -303,6 +2780,814 @@
+@@ -303,6 +2776,814 @@
  }
  
  void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
@@ -3549,7 +3545,7 @@
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -334,6 +3619,15 @@
+@@ -334,6 +3615,15 @@
      framebuffer.stride = info.stride;
      framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
      framebuffer.active_fb = info.shown_fb & 0xFF;
@@ -3565,7 +3561,7 @@
  
      // Notify debugger about the buffer swap.
      if (impl->debug_context) {
-@@ -341,46 +3635,184 @@
+@@ -341,46 +3631,184 @@
      }
  
      if (screen_id == 0) {
@@ -3759,7 +3755,7 @@
          impl->pica.regs_lcd[index] = data;
          break;
      }
-@@ -389,8 +3821,10 @@
+@@ -389,8 +3817,10 @@
          const u32 offset = addr - VADDR_GPU;
          const u32 index = offset / sizeof(u32);
  
@@ -3772,7 +3768,7 @@
          impl->pica.regs.reg_array[index] = data;
  
          // Handle registers that trigger GPU actions
-@@ -405,10 +3839,18 @@
+@@ -405,10 +3835,18 @@
              MemoryTransfer();
              break;
          case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
@@ -3793,7 +3789,7 @@
              break;
          default:
              break;
-@@ -416,7 +3858,8 @@
+@@ -416,7 +3854,8 @@
          break;
      }
      default:
@@ -3803,7 +3799,7 @@
      }
  }
  
-@@ -443,6 +3886,7 @@
+@@ -443,6 +3882,7 @@
  #endif
  
  void GPU::ApplyPerProgramSettings(u64 program_ID) {
@@ -3811,7 +3807,7 @@
      auto hack = Common::Hacks::hack_manager.GetHack(
          Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
      bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
-@@ -459,6 +3903,20 @@
+@@ -459,6 +3899,20 @@
              break;
          }
      }
@@ -3832,7 +3828,7 @@
      impl->rasterizer->SetAccurateMul(use_accurate_mul);
  }
  
-@@ -473,21 +3931,32 @@
+@@ -473,21 +3927,32 @@
  
      // Forward command list processing to the PICA core.
      const PAddr addr = config.GetPhysicalAddress(index);
@@ -3876,7 +3872,7 @@
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,10 +3965,50 @@
+@@ -496,10 +3961,50 @@
      if (!config.trigger) {
          return;
      }
@@ -3930,7 +3926,7 @@
      }
  
      // Treat fill as texture transfer from VRAM
-@@ -516,11 +4025,6 @@
+@@ -516,11 +4021,6 @@
              impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
          }
      }
@@ -3942,7 +3938,7 @@
  }
  
  void GPU::MemoryTransfer() {
-@@ -529,7 +4033,45 @@
+@@ -529,7 +4029,45 @@
      if (!config.trigger.Value()) {
          return;
      }
@@ -3988,7 +3984,7 @@
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +4080,76 @@
+@@ -538,8 +4076,76 @@
      }
  
      u64 delay{};
@@ -4066,7 +4062,7 @@
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -548,34 +4158,232 @@
+@@ -548,34 +4154,232 @@
              config.texture_copy.size);
      } else {
          if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
@@ -4303,7 +4299,7 @@
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +4391,9 @@
+@@ -583,6 +4387,9 @@
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -4313,7 +4309,7 @@
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +4414,9 @@
+@@ -603,9 +4410,9 @@
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -4325,7 +4321,7 @@
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +4426,7 @@
+@@ -615,6 +4422,7 @@
  }
  
  void GPU::ReleaseRenderer() {
@@ -4333,7 +4329,7 @@
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +4436,11 @@
+@@ -624,7 +4432,11 @@
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {

@@ -223,6 +223,7 @@ uint32_t Hud::render(const Frame& f) {
                                   : f.stateFailWhy == 13 ? "Not during netplay"
                                   : f.stateFailWhy == 14 ? "You joined the session"
                                   : f.stateFailWhy == 15 ? "The other console could not be reached."
+                                  : f.stateFailWhy == 20 ? "Restarting: this game needs GPU Copy Sync"
                                                         : "State not loaded";
                 drawToast(L, std::min(f.stateFailAlpha, 1.0f), 0.0f, why, accent, false);
             }

@@ -32,6 +32,12 @@ inline constexpr TitleDefault kTitleDefaults[] = {
     // The upstream target rule renders its right eye (7.5 fps against 18 on the RG52 Mini,
     // 31.10.2026) with no difference on screen in its intro: keep the timing rule here.
     {0x000400000009E500, "eye_rule", "timing"},
+    // Luigi's Mansion (2018) needs the GX hold of async GPU mode 3 (core/core.cpp,
+    // System::GammaDecideGpuHold): its releases (EU, US, JP, KR).
+    {0x00040000001D1900, "gpu_hold", "1"},
+    {0x00040000001D1A00, "gpu_hold", "1"},
+    {0x00040000001D1800, "gpu_hold", "1"},
+    {0x00040000001D4F00, "gpu_hold", "1"},
 };
 
 /// Get, then the game's default from kTitleDefaults when nothing is set.

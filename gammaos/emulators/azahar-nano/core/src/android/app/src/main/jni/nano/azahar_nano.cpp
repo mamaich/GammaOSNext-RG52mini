@@ -566,6 +566,15 @@ Core::System::ResultStatus RunCore(const std::string& filepath) {
             ReloadSettingsNow(true);
         }
         if (!pause_emulation) {
+            // GammaOS: a title that needs the GX hold was marked: the frontend says so, and the
+            // title starts again with the hold on.
+            if (system.TakeGammaHoldRestart()) {
+                if (g_cb.on_core_error) {
+                    g_cb.on_core_error(g_cb.user, AZN_NOTICE_GPU_HOLD,
+                                       "the title needs the GX hold: restarting it");
+                }
+                reset_requested = true;
+            }
             if (reset_requested.exchange(false)) {
                 LOG_INFO(Frontend, "restart: reloading the title");
                 system.GammaJitSave(true);

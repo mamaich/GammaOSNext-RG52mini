@@ -28,6 +28,8 @@ enum azn_result {
     AZN_ERROR_SYSTEM_FILES = 2,
     AZN_ERROR_SAVESTATE = 3,
     AZN_SHUTDOWN_REQUESTED = 4,
+    // Not an error: the title needs the GX hold and is restarted with it (on_core_error).
+    AZN_NOTICE_GPU_HOLD = 5,
     AZN_ERROR_OTHER = 100,
 };
 
