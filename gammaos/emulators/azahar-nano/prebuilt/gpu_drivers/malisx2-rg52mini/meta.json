@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "name": "malisx2-rg52mini 28600a5 LTO",
-  "description": "malisx2 Vulkan driver for Mali (mamaich/malisx2-rg52mini 28600a5)",
+  "name": "malisx2-rg52mini 867b5fd LTO",
+  "description": "malisx2 Vulkan driver for Mali (mamaich/malisx2-rg52mini 867b5fd)",
   "author": "bmdhacks, mamaich",
   "packageVersion": "2",
   "vendor": "ARM",
-  "driverVersion": "0.7.1-28600a5",
+  "driverVersion": "0.7.1-867b5fd",
   "minApi": 29,
   "libraryName": "libvulkan_malisx2.so"
 }
