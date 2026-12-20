@@ -393,6 +393,23 @@ if [ -f "$MALIDIR/lib64/libGLES_mali.so" ] && [ -f "$VK13" ]; then
     echo "   Vulkan: признак android.hardware.vulkan.version 1.3 в /vendor/etc/permissions"
 fi
 
+# --- кривая громкости динамика ---
+# ЦАП кодека в Android стоит около -1 дБ (в dArkOS -20 дБ), и первый шаг громкости
+# по кривой vendor (-45 дБ) был примерно на 20 дБ громче самого тихого шага dArkOS
+# (замечание владельца 20.12.2026). Своя кривая MUSIC для динамика: шаг 1 из 25 =
+# -65 дБ, ровно по 3,5 дБ до шага 16, выше - как у vendor. Файл целиком из vendor
+# Android 13 с одной правкой, см. комментарий в нём. audio_policy_configuration.xml
+# подключает его через xi:include, audioserver читает его при старте.
+VOLXML=$TREE/device/rg52mini/audio_policy_volumes_drc.xml
+if [ -f "$VOLXML" ] && [ -f /mnt/imgven/etc/audio_policy_volumes_drc.xml ]; then
+    sudo cp -f "$VOLXML" /mnt/imgven/etc/audio_policy_volumes_drc.xml
+    sudo chmod 644 /mnt/imgven/etc/audio_policy_volumes_drc.xml
+    sudo chcon u:object_r:vendor_configs_file:s0 /mnt/imgven/etc/audio_policy_volumes_drc.xml 2>/dev/null || true
+    echo "   громкость: своя кривая динамика в /vendor/etc/audio_policy_volumes_drc.xml"
+else
+    echo "   !! кривая громкости динамика не подложена (нет $VOLXML или файла в vendor)"
+fi
+
 # --- выбор драйвера Wi-Fi из своей сборки ---
 # Скрипт приехал в vendor от Android 13 и ждал появления интерфейса вслепую -
 # до четырёх секунд. На ревизии B, то есть у большинства, эти секунды чистая
