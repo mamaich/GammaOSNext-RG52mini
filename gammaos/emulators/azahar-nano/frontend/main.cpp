@@ -2934,6 +2934,11 @@ int main(int argc, char** argv) {
             gCore.stop();
         };
         oa.setConfig = [](const char* sec, const char* key, const char* val) {
+            // Every write from the menu goes to the log: on 20.12.2026 the owner's region had
+            // become Japan (a European game then hung on a black screen), and nothing showed
+            // when or from which row.
+            ALOGI("menu: [%s] %s = \"%s\"%s", sec, key, val,
+                  azahar_nano::settings::overrideActive() ? " (game override)" : "");
             // With an override active the value goes to the override file, never to
             // config.ini; the core sees it at the reload that follows.
             if (azahar_nano::settings::setConfig(sec, key, val)) pushConfigOverrides();
