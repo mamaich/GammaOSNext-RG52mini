@@ -490,16 +490,9 @@ bool DeadWork::OnFill(const MemoryFillConfig& config, PAddr& start_out, PAddr& e
 }
 
 bool DeadWork::WrittenRecently(const Range& r) const {
-    for (const std::vector<Op>* ops : {&current, &previous}) {
-        for (const Op& op : *ops) {
-            for (const auto& w : op.writes) {
-                if (boost::icl::intersects(w, r)) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    // (the same answer as a walk over every written range of both frames' operations)
+    return boost::icl::intersects(current_writes, r) ||
+           boost::icl::intersects(previous_writes, r);
 }
 
 void DeadWork::OnCpuRead(PAddr addr, u32 size) {
@@ -851,6 +844,9 @@ bool DeadWork::Process(Op&& op) {
                  Normalize(static_cast<PAddr>(to)) >> 40, dead ? "LEFT OUT" : "done",
                  restrict_pending ? " CUT" : "", diverged ? " diverged" : "", cursor,
                  static_cast<int>(mode));
+    }
+    for (const auto& w : op.writes) {
+        current_writes += w;
     }
     current.push_back(std::move(op));
     return dead;
@@ -1423,6 +1419,8 @@ void DeadWork::OnVBlank(const FramebufferConfig& top, const FramebufferConfig& b
         stale.clear();
         current.clear();
         previous.clear();
+        current_writes.clear();
+        previous_writes.clear();
         current_sigs.clear();
         frame_transfers = 0;
         frame_has_ops = false;
@@ -1564,6 +1562,7 @@ void DeadWork::OnVBlank(const FramebufferConfig& top, const FramebufferConfig& b
             dormant_frames = 0;
             stale.clear();
             previous.clear();
+            previous_writes.clear();
             // (rules by place too little worth to keep: dropped, never applied while resting)
             rules.clear();
             pending_rules.clear();
@@ -1574,6 +1573,8 @@ void DeadWork::OnVBlank(const FramebufferConfig& top, const FramebufferConfig& b
     }
     std::swap(previous, current);
     current.clear();
+    std::swap(previous_writes, current_writes);
+    current_writes.clear();
     current_sigs.clear();
     cursor = 0;
     frame_transfers = 0;

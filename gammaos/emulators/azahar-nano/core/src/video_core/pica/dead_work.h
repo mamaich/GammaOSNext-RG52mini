@@ -146,6 +146,13 @@ private:
 
     std::vector<Op> current;          ///< this frame's operations
     std::vector<Op> previous;         ///< the previous frame's operations
+    // What the operations of each of the two lists write, as one set each, kept in step with
+    // the lists: WrittenRecently() is asked on every CPU read of cached memory, and walking
+    // both lists there took a third of the emulation thread while the tracker learned (the
+    // Luigi's Mansion remake in the dArkOS port: 40 fps for the 300 frames after a state
+    // load; their patch 067).
+    RangeSet current_writes;
+    RangeSet previous_writes;
     u32 learn_frames = 0;             ///< frames spent learning since the last success
     u32 dormant_frames = 0;
     std::vector<u64> current_sigs;    ///< this frame's signatures
