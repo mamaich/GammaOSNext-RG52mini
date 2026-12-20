@@ -8,10 +8,10 @@ GammaOS Next (LineageOS 21 / Android 14) для карманной консол�
 
 | | |
 |---|---|
-| Образ | `GammaOSCore-RG52Mini-20261219-2356.img.xz`, 1,71 ГиБ (1 834 944 364 байт) |
-| sha256 архива | `fa4c7eca2e0434b1110ce405bb89391ee3abb32fab80d6716ae662782e6b575a` |
-| sha256 образа | `0347b3f774af1af8c1dd61a6fb7e5c62c8a39daf38c5e3527d32c0ed4064cdad` |
-| Пакет обновления | `GammaOSCore-RG52Mini-20261219-2356-ota.zip` — для тех, кто уже на v1.3–v1.22 |
+| Образ | `GammaOSCore-RG52Mini-20261220-1232.img.xz`, 1,71 ГиБ (1 834 968 500 байт) |
+| sha256 архива | `efc20672e013c5bb8ea02af133f3e194ebeac21dbc7dfbcd45d0ded4dba83591` |
+| sha256 образа | `f361de32d031fd18e460fc5af86a2f5297eef3181cc02930925fcd8779d70893` |
+| Пакет обновления | `GammaOSCore-RG52Mini-20261220-1232-ota.zip` — для тех, кто уже на v1.3–v1.22 |
 | Ядро | Linux 5.10.226, [mamaich/kernel_rk3562_rg52mini](https://github.com/mamaich/kernel_rk3562_rg52mini); после v1.22 добавлен вызов NCE для эмулятора 3DS (`41ba25207`, `11f89008f`) |
 | Основа | GammaOS Next Core (вариант на базе Android TV), Android 14; изменения апстрима GammaOS Next по 26.10.2026 и часть более поздних правок (ниже), кроме правок под два встроенных экрана и драйвера Adreno; эмуляторы nano — из исходников GammaOS 1.5.1 |
 | Загрузчик | [mamaich/u-boot-rk3562-rg52mini](https://github.com/mamaich/u-boot-rk3562-rg52mini), тег `rg52mini-1.6`; без изменений после v1.22 |
