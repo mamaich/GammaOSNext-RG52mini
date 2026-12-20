@@ -1,12 +1,12 @@
 {
     "response": [
         {
-            "datetime": 1795705914,
-            "filename": "GammaOSCore-RG52Mini-20261126-1941-ota.zip",
-            "id": "4dac8ace78af83a806152dc1c70652aff821b611105f2b73484c50e019fe8339",
+            "datetime": 1797771356,
+            "filename": "GammaOSCore-RG52Mini-20261220-1618-ota.zip",
+            "id": "a6623ebce1024cbfed9c58ed2cfc46694f1f7d44a4b381e843d10a2960b716c7",
             "romtype": "UNOFFICIAL",
-            "size": 1879497606,
-            "url": "https://github.com/mamaich/GammaOSNext-RG52mini/releases/download/v1.22/GammaOSCore-RG52Mini-20261126-1941-ota.zip",
+            "size": 1887817010,
+            "url": "https://github.com/mamaich/GammaOSNext-RG52mini/releases/download/v1.23/GammaOSCore-RG52Mini-20261220-1618-ota.zip",
             "version": "14"
         }
     ]
