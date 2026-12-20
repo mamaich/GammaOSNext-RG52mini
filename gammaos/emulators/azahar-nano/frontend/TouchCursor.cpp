@@ -41,6 +41,7 @@ constexpr const char* kDefault = "_ZN6Layout18DefaultFrameLayoutEjjbb";
 constexpr const char* kHybrid = "_ZN6Layout18HybridScreenLayoutEjjbb";
 constexpr const char* kCustom = "_ZN6Layout17CustomFrameLayoutEjjbb";
 constexpr uint32_t kMiddleRight = 1;   // Settings::SmallScreenPosition::MiddleRight
+constexpr uint32_t kBottomRight = 2;   // Settings::SmallScreenPosition::BottomRight
 
 constexpr int kTickMs = 16;                       // as gammapad's mouse mode
 constexpr int64_t kHideNs = 3000LL * 1000000LL;   // the cursor hides after 3 s at rest
@@ -175,14 +176,20 @@ TouchCursor::Rect TouchCursor::bottomRect(uint32_t w, uint32_t h) {
     auto cfg = [this](const char* key) { return mH.config("Layout", key); };
     const bool upright = mH.upright ? mH.upright() : cfg("upright_screen") == "true";
     const bool swap = cfg("swap_screen") == "true";
-    // The Android config reader's defaults: Large Screen, proportion 2.25, top right.
+    // The keys come as the running game sees them (the config, else the core's own default:
+    // Hooks::config). Where neither says, the 1.0.9 core's defaults (common/settings.h): Large
+    // Screen, proportion 4, small screen bottom right. (The cursor used to read the config file
+    // alone and fall back to the older Android reader's 2.25 and top right, so with the
+    // defaults it sat at the top right, larger than the bottom screen the game showed in the
+    // bottom right corner: Castlevania: Mirror of Fate, 20.12.2026.)
     std::string v = cfg("layout_option");
     int option = v.empty() ? 2 : atoi(v.c_str());
     if (option < 0 || option > 5) option = 2;
     v = cfg("large_screen_proportion");
-    const float proportion = v.empty() ? 2.25f : strtof(v.c_str(), nullptr);
+    float proportion = v.empty() ? 4.0f : strtof(v.c_str(), nullptr);
+    if (!(proportion >= 1.0f && proportion <= 16.0f)) proportion = 4.0f;   // the core's range
     v = cfg("small_screen_position");
-    const uint32_t position = v.empty() ? 0u : (uint32_t)atoi(v.c_str());
+    const uint32_t position = v.empty() ? kBottomRight : (uint32_t)atoi(v.c_str());
     RawLayout L;
     switch (option) {
     case 1: L = ((Fn4)mSingle)(w, h, swap, upright); break;

@@ -3459,7 +3459,8 @@ int main(int argc, char** argv) {
                 *ww = (uint32_t)std::lround(sPanelW[0] * k);
                 *wh = (uint32_t)std::lround(sPanelH[0] * k);
             };
-            h.config = [](const char* s, const char* k) { return configGet(s, k); };
+            // (as the game sees them: the config, else the core's default)
+            h.config = [](const char* s, const char* k) { return configEffective(s, k); };
             h.upright = [] {
                 return sCoreUpright >= 0 ? sCoreUpright == 1
                                          : configGet("Layout", "upright_screen") == "true";
