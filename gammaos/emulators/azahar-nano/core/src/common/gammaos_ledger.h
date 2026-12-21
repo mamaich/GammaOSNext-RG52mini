@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include "common/common_types.h"
 
@@ -70,6 +71,9 @@ inline u32 short_turns_asked = 0;
 /// call: computing, or spinning on something another core is to deliver.
 inline s64 whole_turn_at = 0;
 inline bool on = false;
+/// (diagnostic, sys.gammaos.azahar_nano.retry_log=1: set around the flush of a page made current
+/// for a native fault, so the rasterizer cache logs which dirty regions and surfaces it writes back)
+inline std::atomic<bool> flush_log{false};
 
 inline u64 Now() {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(

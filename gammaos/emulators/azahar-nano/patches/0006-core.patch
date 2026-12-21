@@ -62,7 +62,7 @@
 +endif()
 --- a/src/core/arm/dynarmic/arm_dynarmic.cpp
 +++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
-@@ -1,20 +1,37 @@
+@@ -1,20 +1,38 @@
 +#include <cstdio>
  // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
  // Licensed under GPLv2 or any later version
@@ -70,6 +70,7 @@
  
 +#include "common/arch.h"
  #include <csignal>
++#include <cstdlib>
  #include <cstring>
 +#include <algorithm>
 +#include <array>
@@ -100,7 +101,7 @@
  #ifdef ENABLE_GDBSTUB
  #include "core/gdbstub/gdbstub.h"
  #endif
-@@ -30,6 +47,14 @@
+@@ -30,6 +48,14 @@
  #endif
  
  namespace Core {
@@ -115,7 +116,7 @@
  
  class DynarmicUserCallbacks final : public Dynarmic::A32::UserCallbacks {
  public:
-@@ -38,7 +63,39 @@
+@@ -38,7 +64,39 @@
      ~DynarmicUserCallbacks() = default;
  
      std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
@@ -156,7 +157,7 @@
      }
  
      std::uint8_t MemoryRead8(VAddr vaddr) override {
-@@ -48,6 +105,7 @@
+@@ -48,6 +106,7 @@
          return memory.Read16(vaddr);
      }
      std::uint32_t MemoryRead32(VAddr vaddr) override {
@@ -164,7 +165,7 @@
          return memory.Read32(vaddr);
      }
      std::uint64_t MemoryRead64(VAddr vaddr) override {
-@@ -161,10 +219,19 @@
+@@ -161,10 +220,19 @@
      }
  
      void AddTicks(std::uint64_t ticks) override {
@@ -184,7 +185,7 @@
          return static_cast<u64>(ticks <= 0 ? 0 : ticks);
      }
      std::uint64_t GetTicksForCode(bool is_thumb, VAddr, std::uint32_t instruction) override {
-@@ -196,7 +263,758 @@
+@@ -196,7 +264,788 @@
          return;
      }
  
@@ -896,16 +897,46 @@
 +                          stop.reason, stop.value, from, words);
 +            }
 +        }
-+        if (stop.reason == NATIVE_STOP_FAULT && memory.OpenCachedPageForWrite(stop.value)) {
++        if (stop.reason == NATIVE_STOP_FAULT) {
++            // (diagnostic, sys.gammaos.azahar_nano.fault_log=N: the first N faults of native
++            // execution and every 64th after them: the access, the code, the page before and
++            // what became of the fault, with the host time its handling took here)
++            static const u32 fault_log = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.fault_log", v);
++                return static_cast<u32>(std::strtoul(v, nullptr, 10));
++            }();
++            static u32 faults_seen = 0;
++            const bool log_this =
++                fault_log != 0 && (faults_seen < fault_log || faults_seen % 64 == 0);
++            faults_seen++;
++            const std::string before = log_this ? memory.DescribePage(stop.value) : std::string{};
++            const u64 f0 = log_this ? GammaLedger::Now() : 0;
 +            // A page the renderer's cache has marked and holds nothing newer of: opened for
 +            // direct writes, the access is simply made again.
-+            continue;
-+        }
-+        if (stop.reason == NATIVE_STOP_FAULT && memory.MakeCachedPageCurrent(stop.value)) {
++            int outcome = memory.OpenCachedPageForWrite(stop.value) ? 1 : 0;
 +            // The renderer's cache held newer data of the page: written back, the page is
 +            // readable again and the access is made again natively (a write then faults once
 +            // more and opens the page, see above).
-+            continue;
++            if (outcome == 0 && memory.MakeCachedPageCurrent(stop.value)) {
++                outcome = 2;
++            }
++            if (log_this) {
++                const u32 pc = ctx.r[15] & ~1u;
++                const bool thumb = (ctx.cpsr & 0x20) != 0;
++                LOG_INFO(Core_ARM11,
++                         "fault {}: access {:08X} at {:08X} ({} {:08X}, lr {:08X}, r0-r3 {:08X} {:08X} "
++                         "{:08X} {:08X}), {}; {} in {:.1f} us; after: {}",
++                         faults_seen, stop.value, ctx.r[15], thumb ? "Thumb" : "ARM",
++                         Native::CodeWord(pc & ~3u, memory.Read32(pc & ~3u)), ctx.r[14], ctx.r[0],
++                         ctx.r[1], ctx.r[2], ctx.r[3], before,
++                         outcome == 1 ? "opened for writes"
++                                      : outcome == 2 ? "made current" : "to the recompiler",
++                         (GammaLedger::Now() - f0) / 1e3, memory.DescribePage(stop.value));
++            }
++            if (outcome != 0) {
++                continue;
++            }
 +        }
 +        if (stop.reason == NATIVE_STOP_FAULT) {
 +            // (measuring: which memory the view leaves out that the guest keeps touching, and
@@ -944,7 +975,7 @@
  }
  
  void ARM_Dynarmic::Step() {
-@@ -308,7 +1126,11 @@
+@@ -308,7 +1157,11 @@
  }
  
  void ARM_Dynarmic::PrepareReschedule() {
@@ -956,7 +987,7 @@
          jit->HaltExecution();
      }
  }
-@@ -321,6 +1143,10 @@
+@@ -321,6 +1174,10 @@
  
  void ARM_Dynarmic::InvalidateCacheRange(u32 start_address, std::size_t length) {
      jit->InvalidateCacheRange(start_address, length);
@@ -967,7 +998,7 @@
  }
  
  void ARM_Dynarmic::ClearExclusiveState() {
-@@ -332,6 +1158,12 @@
+@@ -332,6 +1189,12 @@
  }
  
  void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
@@ -980,7 +1011,7 @@
      current_page_table = page_table;
      ThreadContext ctx{};
      if (jit) {
-@@ -361,16 +1193,267 @@
+@@ -361,16 +1224,267 @@
      Dynarmic::A32::UserConfig config;
      config.callbacks = cb.get();
      if (current_page_table) {
@@ -6214,15 +6245,16 @@
  #include "common/archives.h"
  #include "common/assert.h"
  #include "common/atomic_ops.h"
-@@ -25,6 +42,7 @@
+@@ -25,6 +42,8 @@
  #include "core/global.h"
  #include "core/hle/kernel/process.h"
  #include "core/hle/service/plgldr/plgldr.h"
 +#include "core/arm/native/native_link.h"
++#include "common/gammaos_ledger.h"
  #include "core/memory.h"
  #include "video_core/gpu.h"
  #include "video_core/renderer_base.h"
-@@ -42,12 +60,539 @@
+@@ -42,12 +61,539 @@
  constexpr u32 SIGSEGV = 11;
  #endif
  
@@ -6765,12 +6797,13 @@
  }
  
  class RasterizerCacheMarker {
-@@ -98,19 +643,124 @@
+@@ -98,19 +644,125 @@
      }
  };
  
 +namespace {
 +bool WriteMeetsSurface(PAddr paddr, u32 size);
++bool ReadMeetsSurface(PAddr paddr, u32 size);
 +
 +// GammaOS async GPU: the FCRAM pages held for queued GPU writes (RasterizerHoldRegion), one bit
 +// each, so that any thread can test a page without the lock; set and cleared under it.
@@ -6894,7 +6927,7 @@
  
      std::shared_ptr<BackingMem> fcram_mem;
      std::shared_ptr<BackingMem> vram_mem;
-@@ -308,6 +958,25 @@
+@@ -308,6 +960,25 @@
  
      void RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
          const VAddr end = start + size;
@@ -6920,7 +6953,7 @@
  
          auto CheckRegion = [&](VAddr region_start, VAddr region_end, PAddr paddr_region_start) {
              if (start >= region_end || end <= region_start) {
-@@ -321,7 +990,22 @@
+@@ -321,7 +992,29 @@
              PAddr physical_start = paddr_region_start + (overlap_start - region_start);
              u32 overlap_size = overlap_end - overlap_start;
  
@@ -6937,13 +6970,20 @@
 +                !WriteMeetsSurface(physical_start, overlap_size)) {
 +                return;
 +            }
++            // The same for a read: a word of the game's own data on the page a framebuffer starts
++            // or ends on (Super Mario 3D Land keeps some right before the top screen's and right
++            // after the bottom screen's) has nothing to be written back, and each such read waited
++            // for all the GPU worker's queued work.
++            if (mode == FlushMode::Flush && !held && !ReadMeetsSurface(physical_start, overlap_size)) {
++                return;
++            }
              auto* rasterizer = renderer.Rasterizer();
 +            system.GPU().CpuAccess(physical_start, overlap_size, mode != FlushMode::Invalidate,
 +                                   mode != FlushMode::Flush);
              switch (mode) {
              case FlushMode::Flush:
                  rasterizer->FlushRegion(physical_start, overlap_size);
-@@ -349,12 +1033,18 @@
+@@ -349,12 +1042,18 @@
      void serialize(Archive& ar, const unsigned int file_version) {
          bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
          ar & save_n3ds_ram;
@@ -6968,7 +7008,7 @@
          ar & cache_marker;
          ar & page_table_list;
          // dsp is set from Core::System at startup
-@@ -398,7 +1088,15 @@
+@@ -398,7 +1097,15 @@
      : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
        vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
        n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
@@ -6985,7 +7025,7 @@
  
  MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
  MemorySystem::~MemorySystem() = default;
-@@ -414,6 +1112,10 @@
+@@ -414,6 +1121,10 @@
      impl->current_page_table = page_table;
  }
  
@@ -6996,7 +7036,7 @@
  std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
      return impl->current_page_table;
  }
-@@ -453,6 +1155,7 @@
+@@ -453,6 +1164,7 @@
              case PageType::RasterizerCachedMemory:
                  mem = GetPointerForRasterizerCache(page_base);
                  type = PageType::RasterizerCachedMemoryWatchpoint;
@@ -7004,7 +7044,7 @@
                  break;
              default:
                  LOG_ERROR(HW_Memory, "Cannot get pointer to register watchpoint for page 0x{:08X}",
-@@ -518,6 +1221,7 @@
+@@ -518,6 +1230,7 @@
                                       FlushMode::FlushAndInvalidate);
      }
  
@@ -7012,7 +7052,7 @@
      u32 end = base + size;
      while (base != end) {
          ASSERT_MSG(base < PAGE_TABLE_NUM_ENTRIES, "out of range mapping at {:08X}", base);
-@@ -555,10 +1259,13 @@
+@@ -555,10 +1268,13 @@
  }
  
  void MemorySystem::RegisterPageTable(std::shared_ptr<PageTable> page_table) {
@@ -7026,7 +7066,7 @@
      auto it = std::find(impl->page_table_list.begin(), impl->page_table_list.end(), page_table);
      if (it != impl->page_table_list.end()) {
          impl->page_table_list.erase(it);
-@@ -577,6 +1284,10 @@
+@@ -577,6 +1293,10 @@
      }
  #endif
      LOG_ERROR(HW_Memory, "{}", message);
@@ -7037,7 +7077,7 @@
      if (Settings::values.enable_exception_handler) {
          Core::LogException(impl->system, read ? Core::ExceptionType::UnmappedRead
                                                : Core::ExceptionType::UnmappedWrite);
-@@ -892,11 +1603,10 @@
+@@ -892,11 +1612,10 @@
  }
  
  MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
@@ -7053,7 +7093,7 @@
      constexpr std::array memory_areas = {
          std::make_pair(VRAM_PADDR, VRAM_SIZE),
          std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
-@@ -913,28 +1623,21 @@
+@@ -913,28 +1632,21 @@
      if (area == memory_areas.end()) [[unlikely]] {
          LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
                    impl->GetPC());
@@ -7088,7 +7128,7 @@
  }
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
-@@ -948,6 +1651,18 @@
+@@ -948,6 +1660,18 @@
      return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
  }
  
@@ -7107,7 +7147,7 @@
  MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
      const auto& target_mem = GetPhysMemRegionInfo(address);
  
-@@ -984,15 +1699,174 @@
+@@ -984,15 +1708,207 @@
      return {};
  }
  
@@ -7121,6 +7161,7 @@
 +std::unique_ptr<std::atomic<u16>[]> g_cover_counts;
 +std::atomic<bool> g_cover_ready{false};
 +std::atomic<u64> g_writes_beside_surfaces{0}, g_writes_into_surfaces{0};
++std::atomic<u64> g_reads_beside_surfaces{0}, g_reads_into_surfaces{0};
 +// Per page of main and video memory (64 cells each): raised whenever the cover of one of its
 +// cells changes, so a page open for direct writes looks again at which of its cells are covered
 +// only when something on that very page changed (a global counter changed with every surface
@@ -7163,6 +7204,38 @@
 +    if ((g_writes_beside_surfaces.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0x3FFF) {
 +        LOG_INFO(HW_Memory, "writes to cached pages so far: {} beside every surface, {} into one",
 +                 g_writes_beside_surfaces.load(), g_writes_into_surfaces.load());
++    }
++    return false;
++}
++
++/// Whether a CPU read of these bytes can concern a cached surface, as WriteMeetsSurface for a
++/// write: no surface covers the cells they lie in, so none holds newer data of them and the read
++/// has nothing to wait for. Only for a single access (up to 64 bytes): a service reading a
++/// buffer still waits as before. (sys.gammaos.azahar_nano.read_cells=0: off, every read of a
++/// cached page waits for the GPU worker, as before 21.12.2026.)
++bool ReadMeetsSurface(PAddr paddr, u32 size) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.read_cells", v);
++        return v[0] != '0';
++    }();
++    if (!on || size == 0 || size > 64 || !g_cover_ready.load(std::memory_order_acquire)) {
++        return true;
++    }
++    std::size_t first = 0, last = 0;
++    if (!CellIndex(paddr, first) || !CellIndex(paddr + size - 1, last) || last < first) {
++        return true;
++    }
++    for (std::size_t i = first; i <= last; i++) {
++        if (g_cover_counts[i].load(std::memory_order_relaxed) != 0) {
++            g_reads_into_surfaces.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
++    }
++    // (a line per 2^20 of them: the Luigi's Mansion remake makes some 30 000 a second)
++    if ((g_reads_beside_surfaces.fetch_add(1, std::memory_order_relaxed) & 0xFFFFF) == 0xFFFFF) {
++        LOG_INFO(HW_Memory, "reads of cached pages so far: {} beside every surface, {} into one",
++                 g_reads_beside_surfaces.load(), g_reads_into_surfaces.load());
 +    }
 +    return false;
 +}
@@ -7282,7 +7355,7 @@
          for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
              impl->cache_marker.Mark(vaddr, cached);
              for (auto& page_table : impl->page_table_list) {
-@@ -1011,6 +1885,13 @@
+@@ -1011,6 +1927,13 @@
                                          ? PageType::RasterizerCachedMemory
                                          : PageType::RasterizerCachedMemoryWatchpoint;
                          page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
@@ -7296,7 +7369,7 @@
                          break;
                      default:
                          UNREACHABLE();
-@@ -1043,6 +1924,422 @@
+@@ -1043,6 +1966,460 @@
      }
  }
  
@@ -7377,7 +7450,45 @@
 +        table->GetReadPointerArray()[index] != nullptr) {
 +        return false;
 +    }
++    // An access beside every surface on a page one of them shares: the recompiler carries it
++    // over, and its access of these bytes alone waits for nothing (CheckRegion), where the flush
++    // of the whole page below waited for all the GPU worker's queued work: in Super Mario 3D Land
++    // 4.7 ms a time, some 43 times a second, a fifth of the emulation thread whenever its data
++    // beside the framebuffers met a frame the GPU still held (8 bytes: the widest single access;
++    // the recompiler handles a wider one whatever it meets).
++    {
++        PAddr paddr = 0;
++        bool known = true;
++        if (vaddr >= LINEAR_HEAP_VADDR && vaddr < LINEAR_HEAP_VADDR_END - 8) {
++            paddr = FCRAM_PADDR + (vaddr - LINEAR_HEAP_VADDR);
++        } else if (vaddr >= NEW_LINEAR_HEAP_VADDR && vaddr < NEW_LINEAR_HEAP_VADDR_END - 8) {
++            paddr = FCRAM_PADDR + (vaddr - NEW_LINEAR_HEAP_VADDR);
++        } else if (vaddr >= VRAM_VADDR && vaddr < VRAM_VADDR_END - 8) {
++            paddr = VRAM_PADDR + (vaddr - VRAM_VADDR);
++        } else {
++            known = false;
++        }
++        if (known && !GpuHeld(paddr, 8) && !ReadMeetsSurface(paddr, 8)) {
++            return false;
++        }
++    }
++    // (diagnostic: with retry_log=1 the first 400 such flushes log what they write back)
++    static const bool flush_log_on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.retry_log", v);
++        return v[0] == '1';
++    }();
++    static u32 flushes_logged = 0;
++    const bool log_flush = flush_log_on && flushes_logged++ < 400;
++    if (log_flush) {
++        LOG_INFO(HW_Memory, "retry: flushing page {:08X} for the access {:08X}", vaddr & ~CITRA_PAGE_MASK,
++                 vaddr);
++        GammaLedger::flush_log.store(true, std::memory_order_relaxed);
++    }
 +    impl->RasterizerFlushVirtualRegion(vaddr & ~CITRA_PAGE_MASK, CITRA_PAGE_SIZE, FlushMode::Flush);
++    if (log_flush) {
++        GammaLedger::flush_log.store(false, std::memory_order_relaxed);
++    }
 +    // (a page held for a queued GPU job is plain memory again once the flush has waited for it)
 +    const bool readable = (table->attributes[index] == PageType::RasterizerCachedMemory &&
 +                           table->GetReadPointerArray()[index] != nullptr) ||

@@ -318,7 +318,7 @@
  } // namespace VideoCore
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
-@@ -5,14 +5,20 @@
+@@ -5,14 +5,21 @@
  #pragma once
  
  #include <type_traits>
@@ -328,6 +328,7 @@
  #include <boost/container/small_vector.hpp>
  #include <boost/range/iterator_range.hpp>
  #include "common/alignment.h"
++#include "common/gammaos_ledger.h"
 +#include "common/gammaos_tweak.h"
  #include "common/logging/log.h"
  #include "common/microprofile.h"
@@ -339,7 +340,7 @@
  #include "video_core/custom_textures/custom_tex_manager.h"
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
-@@ -37,12 +43,41 @@
+@@ -37,12 +44,41 @@
                                      CustomTexManager& custom_tex_manager_, Runtime& runtime_,
                                      Pica::RegsInternal& regs_, RendererBase& renderer_)
      : memory{memory_}, custom_tex_manager{custom_tex_manager_}, runtime{runtime_}, regs{regs_},
@@ -383,7 +384,7 @@
      // Create null handles for all cached resources
      void(slot_surfaces.insert(runtime, SurfaceParams{
                                             .width = 1,
-@@ -97,57 +132,240 @@
+@@ -97,57 +133,240 @@
  
  template <class T>
  RasterizerCache<T>::~RasterizerCache() {
@@ -482,7 +483,7 @@
          }
          UnregisterAll();
 +        unregistered = true;
-+    }
+     }
 +    if (unregistered) {
 +        attr.Configure(frame_scales);
 +    } else if (attr.Active()) {
@@ -516,7 +517,7 @@
 +bool RasterizerCache<T>::ScaleLogLine(ScaleLogKind kind) {
 +    if (!GammaScaleProps::ScaleLog()) {
 +        return false;
-     }
++    }
 +    u32& lines = scale_log_lines[static_cast<std::size_t>(kind)];
 +    if (lines >= 300) {
 +        return false;
@@ -642,7 +643,7 @@
  template <class T>
  void RasterizerCache<T>::RemoveFramebuffers(SurfaceId surface_id) {
      for (auto it = framebuffers.begin(); it != framebuffers.end();) {
-@@ -184,41 +402,64 @@
+@@ -184,41 +403,64 @@
      }
  }
  
@@ -712,7 +713,7 @@
      }
  
      SurfaceParams src_params;
-@@ -229,62 +470,201 @@
+@@ -229,62 +471,201 @@
      src_params.size = ((src_params.height - 1) * src_params.stride) + src_params.width;
      src_params.end = src_params.addr + src_params.size;
  
@@ -937,7 +938,7 @@
      return true;
  }
  
-@@ -292,6 +672,10 @@
+@@ -292,6 +673,10 @@
  bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
      const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
                             "RasterizerCache::AccelerateDisplayTransfer ({})", config.DebugName()};
@@ -948,7 +949,7 @@
  
      SurfaceParams src_params;
      src_params.addr = config.GetPhysicalInputAddress();
-@@ -325,17 +709,17 @@
+@@ -325,17 +710,17 @@
          return false;
      }
  
@@ -969,7 +970,7 @@
  
      if (src_surface.is_tiled != dst_surface.is_tiled) {
          std::swap(src_rect.top, src_rect.bottom);
-@@ -354,7 +738,34 @@
+@@ -354,7 +739,34 @@
          .src_rect = src_rect,
          .dst_rect = dst_rect,
      };
@@ -1004,7 +1005,7 @@
  
      InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
      return true;
-@@ -370,7 +781,7 @@
+@@ -370,7 +782,7 @@
      params.end = config.GetEndAddress();
      params.size = params.end - params.addr;
      params.type = SurfaceType::Fill;
@@ -1013,7 +1014,7 @@
  
      SurfaceId fill_surface_id = slot_surfaces.insert(runtime, params);
      Surface& fill_surface = slot_surfaces[fill_surface_id];
-@@ -384,12 +795,188 @@
+@@ -384,12 +796,188 @@
          fill_surface.fill_size = 2;
      }
  
@@ -1202,7 +1203,7 @@
  typename T::Surface& RasterizerCache<T>::GetSurface(SurfaceId surface_id) {
      return slot_surfaces[surface_id];
  }
-@@ -407,10 +994,15 @@
+@@ -407,10 +995,15 @@
      const auto get_filter = [](TextureFilter filter) {
          switch (Settings::values.texture_sampling.GetValue()) {
          case Settings::TextureSampling::GameControlled:
@@ -1218,7 +1219,7 @@
              return TextureFilter::Linear;
          default:
              return filter;
-@@ -438,9 +1030,10 @@
+@@ -438,9 +1031,10 @@
  }
  
  template <class T>
@@ -1230,7 +1231,7 @@
      const PAddr copy_addr = copy_interval.lower();
      const SurfaceParams subrect_params = dst_surface.FromInterval(copy_interval);
      ASSERT(subrect_params.GetInterval() == copy_interval);
-@@ -455,33 +1048,249 @@
+@@ -455,33 +1049,249 @@
          return;
      }
  
@@ -1498,7 +1499,7 @@
      }
  }
  
-@@ -565,12 +1374,34 @@
+@@ -565,12 +1375,34 @@
      const auto info = Pica::Texture::TextureInfo::FromPicaRegister(config.config, config.format);
      const u32 max_level = MipLevels(info.width, info.height, config.config.lod.max_level) - 1;
      const SurfaceId surface_id = GetTextureSurface(info, max_level);
@@ -1533,7 +1534,7 @@
      if (info.physical_address == 0) [[unlikely]] {
          // Can occur when texture addr is null or its memory is unmapped/invalid
          // HACK: In this case, the correct behaviour for the PICA is to use the last
-@@ -589,13 +1420,37 @@
+@@ -589,13 +1421,37 @@
      params.levels = max_level + 1;
      params.is_tiled = true;
      params.pixel_format = PixelFormatFromTextureFormat(info.format);
@@ -1572,7 +1573,7 @@
      const u32 min_width = info.width >> max_level;
      const u32 min_height = info.height >> max_level;
      if (min_width % 8 != 0 || min_height % 8 != 0) {
-@@ -621,6 +1476,9 @@
+@@ -621,6 +1477,9 @@
              .dst_rect = tmp_surface.GetScaledRect(),
          };
          runtime.BlitTextures(src_surface, tmp_surface, blit);
@@ -1582,7 +1583,7 @@
          return tmp_surface_id;
      }
      if (info.width != (min_width << max_level) || info.height != (min_height << max_level)) {
-@@ -630,9 +1488,23 @@
+@@ -630,9 +1489,23 @@
      }
  
      SurfaceId surface_id = GetSurface(params, ScaleMatch::Ignore, true, initial_flags);
@@ -1606,7 +1607,7 @@
  template <class T>
  typename T::Surface& RasterizerCache<T>::GetTextureCube(const TextureCubeConfig& config) {
      if (config.width == 0) [[unlikely]] {
-@@ -652,7 +1524,7 @@
+@@ -652,7 +1525,7 @@
          };
          info.SetDefaultStride();
  
@@ -1615,7 +1616,7 @@
          for (u32 i = 0; i < addresses.size(); i++) {
              if (!addresses[i]) {
                  continue;
-@@ -685,6 +1557,22 @@
+@@ -685,6 +1558,22 @@
          };
          cube_params.UpdateParams();
          cube.surface_id = CreateSurface(cube_params);
@@ -1638,7 +1639,7 @@
      }
  
      Surface& cube_surface = slot_surfaces[cube.surface_id];
-@@ -698,6 +1586,26 @@
+@@ -698,6 +1587,26 @@
              continue;
          }
          cube.ticks[i] = surface.modification_tick;
@@ -1665,7 +1666,7 @@
          boost::container::small_vector<TextureCopy, 8> upload_copies;
          for (u32 level = 0; level < config.levels; level++) {
              const u32 width_lod = surface.GetScaledWidth() >> level;
-@@ -721,6 +1629,15 @@
+@@ -721,6 +1630,15 @@
  FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color_fb,
                                                                  bool using_depth_fb) {
      const auto& config = regs.framebuffer.framebuffer;
@@ -1681,7 +1682,7 @@
  
      const s32 framebuffer_width = config.GetWidth();
      const s32 framebuffer_height = config.GetHeight();
-@@ -732,9 +1649,27 @@
+@@ -732,9 +1650,27 @@
          static_cast<u32>(std::clamp(viewport_rect.bottom, 0, framebuffer_height)),
      };
  
@@ -1710,7 +1711,7 @@
      color_params.sample_count = sample_count;
      color_params.width = config.GetWidth();
      color_params.height = config.GetHeight();
-@@ -748,60 +1683,90 @@
+@@ -748,60 +1684,90 @@
      depth_params.pixel_format = PixelFormatFromDepthFormat(config.depth_format);
      depth_params.UpdateParams();
  
@@ -1821,7 +1822,7 @@
      };
  
      auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);
-@@ -811,17 +1776,36 @@
+@@ -811,17 +1777,36 @@
          Surface* depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
          it->second = slot_framebuffers.insert(runtime, fb_params, color_surface, depth_surface);
      }
@@ -1861,7 +1862,7 @@
  
      if (match_id) {
          ValidateSurface(match_id, params.addr, params.size);
-@@ -839,10 +1823,12 @@
+@@ -839,10 +1824,12 @@
              ASSERT(match_subrect.GetInterval() == params.GetInterval());
          }
  
@@ -1876,7 +1877,7 @@
  }
  
  template <class T>
-@@ -894,7 +1880,7 @@
+@@ -894,7 +1881,7 @@
                                          std::optional<SurfaceInterval> validate_interval) {
      SurfaceId match_id{};
      bool match_valid = false;
@@ -1885,7 +1886,7 @@
      u8 match_sample_count = 0;
      SurfaceInterval match_interval{};
  
-@@ -932,15 +1918,15 @@
+@@ -932,15 +1919,15 @@
              auto UpdateMatch = [&] {
                  match_id = surface_id;
                  match_valid = is_valid;
@@ -1904,7 +1905,7 @@
                  return;
              }
  
-@@ -1017,6 +2003,7 @@
+@@ -1017,6 +2004,7 @@
          level = surface.LevelOf(addr);
          level_interval = surface.LevelInterval(level);
      }
@@ -1912,7 +1913,7 @@
  
      auto notify_validated = [&](SurfaceInterval interval) {
          slot_surfaces[surface_id].MarkValid(interval);
-@@ -1047,14 +2034,14 @@
+@@ -1047,14 +2035,14 @@
          if (copy_surface_id && copy_surface_id != surface_id) {
              Surface& copy_surface = slot_surfaces[copy_surface_id];
              const SurfaceInterval copy_interval = copy_surface.GetCopyableInterval(params);
@@ -1929,7 +1930,7 @@
              notify_validated(interval);
              continue;
          }
-@@ -1069,13 +2056,14 @@
+@@ -1069,13 +2057,14 @@
      // Filtered mipmaps often look really bad. We can achieve better quality by
      // generating them from the base level.
      Surface& surface = slot_surfaces[surface_id];
@@ -1945,7 +1946,7 @@
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
  
      const SurfaceParams load_info = surface.FromInterval(interval);
-@@ -1090,6 +2078,26 @@
+@@ -1090,6 +2079,26 @@
      }
  
      const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
@@ -1972,7 +1973,7 @@
      DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                    runtime.NeedsConversion(surface));
  
-@@ -1241,6 +2249,8 @@
+@@ -1241,6 +2250,8 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -1981,7 +1982,7 @@
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1271,6 +2281,7 @@
+@@ -1271,6 +2282,7 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval interval) {
@@ -1989,7 +1990,7 @@
      const u32 flush_start = boost::icl::first(interval);
      const u32 flush_end = boost::icl::last_next(interval);
      ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
-@@ -1302,7 +2313,8 @@
+@@ -1302,7 +2314,8 @@
  }
  
  template <class T>
@@ -1999,7 +2000,7 @@
                                                      const SurfaceInterval& interval) {
      SurfaceId reinterpret_id =
          FindMatch<MatchFlags::Reinterpret>(params, ScaleMatch::Ignore, interval);
-@@ -1312,15 +2324,57 @@
+@@ -1312,15 +2325,57 @@
          if (boost::icl::is_empty(copy_interval & interval)) {
              return false;
          }
@@ -2061,7 +2062,7 @@
          const TextureCopy reinterpret = {
              .src_level = src_surface.LevelOf(addr),
              .dst_level = surface.LevelOf(addr),
-@@ -1328,7 +2382,29 @@
+@@ -1328,7 +2383,29 @@
              .dst_offset = {dst_rect.left, dst_rect.bottom},
              .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
          };
@@ -2092,7 +2093,7 @@
      }
  
      bool has_invalid = false;
-@@ -1359,13 +2435,29 @@
+@@ -1359,13 +2436,29 @@
      return slot_surfaces[it->second].stride != surface.stride;
  }
  
@@ -2124,7 +2125,7 @@
      // Unmark all of the marked pages
      for (auto& pair : RangeFromInterval(cached_pages, flush_interval)) {
          const auto interval = pair.first & flush_interval;
-@@ -1380,6 +2472,7 @@
+@@ -1380,6 +2473,7 @@
      // Remove the whole cache without really looking at it.
      cached_pages -= flush_interval;
      dirty_regions.clear();
@@ -2132,12 +2133,28 @@
      page_table.clear();
  }
  
-@@ -1390,6 +2483,38 @@
+@@ -1390,6 +2484,54 @@
      }
  
      const SurfaceInterval flush_interval(addr, addr + size);
 +    // GammaOS: most calls (CPU and service memory access checks) touch memory with no dirty
 +    // surface: leave before building the interval sets.
++    if (GammaLedger::flush_log.load(std::memory_order_relaxed)) [[unlikely]] {
++        // (diagnostic, see GammaLedger::flush_log: what a native fault's page flush writes back)
++        if (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end()) {
++            LOG_INFO(HW_GPU, "flush log: {:08X}-{:08X}: no dirty region", addr, addr + size);
++        }
++        for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
++            const Surface& owner = slot_surfaces[surface_id];
++            LOG_INFO(HW_GPU,
++                     "flush log: {:08X}-{:08X}: dirty {:08X}-{:08X} of surface {:08X}-{:08X} {}x{} "
++                     "stride {} {} type {} tiled {}",
++                     addr, addr + size, region.lower(), region.upper(), owner.addr, owner.end,
++                     owner.width, owner.height, owner.stride,
++                     VideoCore::PixelFormatAsString(owner.pixel_format),
++                     static_cast<int>(owner.type), owner.is_tiled);
++        }
++    }
 +    if (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end()) {
 +        return;
 +    }
@@ -2171,7 +2188,7 @@
      SurfaceRegions flushed_intervals;
  
      for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
-@@ -1427,7 +2552,40 @@
+@@ -1427,7 +2569,40 @@
      }
  
      // Reset dirty regions
@@ -2213,7 +2230,7 @@
  }
  
  template <class T>
-@@ -1440,6 +2598,29 @@
+@@ -1440,6 +2615,29 @@
      if (size == 0) [[unlikely]] {
          return;
      }
@@ -2243,7 +2260,7 @@
  
      const SurfaceInterval invalid_interval(addr, addr + size);
  
-@@ -1464,7 +2645,18 @@
+@@ -1464,7 +2662,18 @@
              return;
          }
          const auto interval = surface.GetInterval() & invalid_interval;
@@ -2263,7 +2280,7 @@
          if (!surface.IsFullyInvalid()) {
              return;
          }
-@@ -1473,13 +2665,37 @@
+@@ -1473,13 +2682,37 @@
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -2302,7 +2319,7 @@
  }
  
  template <class T>
-@@ -1504,15 +2720,26 @@
+@@ -1504,15 +2737,26 @@
          if (it != sentenced.end()) {
              const SurfaceId surface_id = it->first;
              sentenced.erase(it);
@@ -2334,7 +2351,7 @@
      }
      surface.MarkInvalid(surface.GetInterval());
      return surface_id;
-@@ -1520,11 +2747,13 @@
+@@ -1520,11 +2764,13 @@
  
  template <class T>
  void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
@@ -2348,7 +2365,7 @@
      UpdatePagesCachedCount(surface.addr, surface.size, 1);
      ForEachPage(surface.addr, surface.size,
                  [this, surface_id](u64 page) { page_table[page].push_back(surface_id); });
-@@ -1532,11 +2761,13 @@
+@@ -1532,11 +2778,13 @@
  
  template <class T>
  void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
@@ -2362,7 +2379,7 @@
      UpdatePagesCachedCount(surface.addr, surface.size, -1);
      ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
          const auto page_it = page_table.find(page);
-@@ -1564,6 +2795,143 @@
+@@ -1564,6 +2812,143 @@
  }
  
  template <class T>
@@ -2506,7 +2523,7 @@
  void RasterizerCache<T>::UnregisterAll() {
      FlushAll();
      for (auto& [page, surfaces] : page_table) {
-@@ -1599,6 +2967,13 @@
+@@ -1599,6 +2984,13 @@
  
          if (delta > 0 && count == delta) {
              memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, true);
