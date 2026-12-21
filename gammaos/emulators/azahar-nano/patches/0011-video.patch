@@ -221,7 +221,7 @@
  #include "video_core/renderer_software/sw_blitter.h"
  #include "video_core/right_eye_disabler.h"
  #include "video_core/video_core.h"
-@@ -83,6 +111,1451 @@
+@@ -83,6 +111,1470 @@
      }
  };
  
@@ -504,6 +504,25 @@
 +double ledger_last_drain = 0, ledger_last_swap = 0;
 +// (each refresh's wait for the worker added up, in microseconds: the frame skip's ratio rule)
 +std::atomic<u64> s_worker_wait_us{0};
++// The top screen's buffer swaps the game asked for (emulation thread) and those applied to the
++// framebuffer registers (wherever SetBufferSwapNow runs): a present that finds them unequal shows
++// the buffer of the refresh before (test aid sys.gammaos.azahar_nano.swap_log=1, VBlankCallback).
++std::atomic<u64> s_top_swaps_asked{0}, s_top_swaps_applied{0};
++
++// From the dArkOS port's patch 071: a swap asked for with nothing queued or running on the
++// worker is applied at once, and the refresh drains the worker once more before its present.
++// Queued, the swap raced the present of the same refresh, which then showed this refresh's
++// buffer or the one before as the worker happened to wake (Luigi's Mansion: Dark Moon on
++// dArkOS: the order changed every 0.4 s, a picture shown twice and the next one left out each
++// time). sys.gammaos.azahar_nano.swap_before_present=0: queued as before.
++static bool SwapBeforePresent() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.swap_before_present", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
 +// When the next refresh comes, on the emulated clock (set as each one is scheduled).
 +s64 s_next_refresh_ticks = 0;
 +
@@ -1673,7 +1692,7 @@
  MICROPROFILE_DEFINE(GPU_DisplayTransfer, "GPU", "DisplayTransfer", MP_RGB(100, 100, 255));
  MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(100, 255, 100));
  
-@@ -90,16 +1563,401 @@
+@@ -90,16 +1582,401 @@
           Frontend::EmuWindow* secondary_window)
      : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
        impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
@@ -1726,9 +1745,8 @@
 +            LOG_INFO(HW_GPU, "GPU worker split: draws on a second thread");
 +        }
 +    }
- }
- 
--GPU::~GPU() = default;
++}
++
 +// GammaOS GPU worker split: the per-draw state handed from the walker to the draw stage.
 +struct GPU::DrawJob {
 +    Pica::RegsInternal regs;
@@ -2055,8 +2073,9 @@
 +        return v[0] == '1';
 +    }();
 +    return on && AsyncModeFromProps() >= 1;
-+}
-+
+ }
+ 
+-GPU::~GPU() = default;
 +GPU::~GPU() {
 +    if (async) {
 +        GPU* expected = this;
@@ -2080,7 +2099,7 @@
  
  constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                          ErrorSummary::InvalidArgument,
-@@ -143,23 +2001,637 @@
+@@ -143,23 +2020,637 @@
  }
  
  void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
@@ -2720,7 +2739,7 @@
      using Service::GSP::CommandId;
      auto& regs = impl->pica.regs;
      Result result = ResultSuccess;
-@@ -174,7 +2646,8 @@
+@@ -174,7 +2665,8 @@
  
          // TODO(Subv): These memory accesses should not go through the application's memory mapping.
          // They should go through the GSP module's memory mapping.
@@ -2730,10 +2749,13 @@
          impl->memory.CopyBlock(*process, command.dma_request.dest_address,
                                 command.dma_request.source_address, command.dma_request.size);
  
-@@ -303,6 +2776,814 @@
+@@ -303,11 +2795,831 @@
  }
  
  void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info) {
++    if (screen_id == 0) {
++        s_top_swaps_asked.fetch_add(1, std::memory_order_relaxed);
++    }
 +    if (AsyncQueued()) {
 +        // The framebuffer registers change in queue order with the transfers that fill them;
 +        // the frame counter stays on the emulation thread.
@@ -2751,6 +2773,12 @@
 +                }
 +                async->top_bytes = info.stride * 400; // (the top screen's 400 lines)
 +            }
++        }
++        // (nothing queued or running: no order to keep, nothing else touches the registers; the
++        // present of this refresh then shows this swap, see SwapBeforePresent)
++        if (SwapBeforePresent() && !draw && async->pending.load(std::memory_order_acquire) == 0) {
++            SetBufferSwapNow(screen_id, info, false);
++            return;
 +        }
 +        async->Enqueue([this, screen_id, info] { SetBufferSwapNow(screen_id, info, false); });
 +        return;
@@ -3545,7 +3573,15 @@
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -334,6 +3615,15 @@
+     const auto phys_address_left = VirtualToPhysicalAddress(info.address_left, info.stride);
+     if (!phys_address_left) {
++        if (screen_id == 0) {
++            s_top_swaps_applied.fetch_add(1, std::memory_order_release);
++        }
+         return;
+     }
+ 
+@@ -334,6 +3646,15 @@
      framebuffer.stride = info.stride;
      framebuffer.format = (framebuffer.format & 0xFFFF0000) | (info.format & 0xFFFF);
      framebuffer.active_fb = info.shown_fb & 0xFF;
@@ -3561,7 +3597,7 @@
  
      // Notify debugger about the buffer swap.
      if (impl->debug_context) {
-@@ -341,46 +3631,184 @@
+@@ -341,46 +3662,187 @@
      }
  
      if (screen_id == 0) {
@@ -3573,6 +3609,9 @@
 +        }
          right_eye_disabler->ReportEndFrame();
      }
++    if (screen_id == 0) {
++        s_top_swaps_applied.fetch_add(1, std::memory_order_release);
++    }
  }
  
  void GPU::SetColorFill(const Pica::ColorFill& fill) {
@@ -3755,7 +3794,7 @@
          impl->pica.regs_lcd[index] = data;
          break;
      }
-@@ -389,8 +3817,10 @@
+@@ -389,8 +3851,10 @@
          const u32 offset = addr - VADDR_GPU;
          const u32 index = offset / sizeof(u32);
  
@@ -3768,7 +3807,7 @@
          impl->pica.regs.reg_array[index] = data;
  
          // Handle registers that trigger GPU actions
-@@ -405,10 +3835,18 @@
+@@ -405,10 +3869,18 @@
              MemoryTransfer();
              break;
          case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
@@ -3789,7 +3828,7 @@
              break;
          default:
              break;
-@@ -416,7 +3854,8 @@
+@@ -416,7 +3888,8 @@
          break;
      }
      default:
@@ -3799,7 +3838,7 @@
      }
  }
  
-@@ -443,6 +3882,7 @@
+@@ -443,6 +3916,7 @@
  #endif
  
  void GPU::ApplyPerProgramSettings(u64 program_ID) {
@@ -3807,7 +3846,7 @@
      auto hack = Common::Hacks::hack_manager.GetHack(
          Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
      bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
-@@ -459,6 +3899,20 @@
+@@ -459,6 +3933,20 @@
              break;
          }
      }
@@ -3828,7 +3867,7 @@
      impl->rasterizer->SetAccurateMul(use_accurate_mul);
  }
  
-@@ -473,21 +3927,32 @@
+@@ -473,21 +3961,32 @@
  
      // Forward command list processing to the PICA core.
      const PAddr addr = config.GetPhysicalAddress(index);
@@ -3872,7 +3911,7 @@
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,10 +3961,50 @@
+@@ -496,10 +3995,50 @@
      if (!config.trigger) {
          return;
      }
@@ -3926,7 +3965,7 @@
      }
  
      // Treat fill as texture transfer from VRAM
-@@ -516,11 +4021,6 @@
+@@ -516,11 +4055,6 @@
              impl->signal_interrupt(Service::GSP::InterruptId::PSC1, delay);
          }
      }
@@ -3938,7 +3977,7 @@
  }
  
  void GPU::MemoryTransfer() {
-@@ -529,7 +4029,45 @@
+@@ -529,7 +4063,45 @@
      if (!config.trigger.Value()) {
          return;
      }
@@ -3952,7 +3991,7 @@
 +    ExecuteTransfer(config);
 +    config.trigger.Assign(0);
 +}
-+
+ 
 +uint64_t VideoCore::FrameSkip::RingFrame() {
 +    return VideoCore::HostGpuLag::vblanks.load(std::memory_order_relaxed);
 +}
@@ -3975,7 +4014,7 @@
 +    }
 +    std::fclose(f);
 +}
- 
++
 +void VideoCore::FrameSkip::TraceLine(const char* text) {
 +    __android_log_print(ANDROID_LOG_INFO, "azahar-fs", "%s", text);
 +}
@@ -3984,7 +4023,7 @@
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +4076,76 @@
+@@ -538,8 +4110,76 @@
      }
  
      u64 delay{};
@@ -4062,7 +4101,7 @@
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -548,34 +4154,232 @@
+@@ -548,34 +4188,266 @@
              config.texture_copy.size);
      } else {
          if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
@@ -4224,6 +4263,40 @@
 +            present_cv.notify_all();
 +        });
 +    } else {
++        // (a swap the PDC handlers above queued is in the registers before the present reads
++        // them; nothing queued: one atomic load. See SwapBeforePresent)
++        if (SwapBeforePresent()) {
++            AsyncDrain();
++        }
++        {
++            // (test aid sys.gammaos.azahar_nano.swap_log=1: whether each present shows the swap
++            // asked for at its refresh, and how often that order changes, every 600 refreshes)
++            static const bool swap_log = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.swap_log", v);
++                return v[0] == '1';
++            }();
++            if (swap_log) {
++                static u64 asked_before = 0, refreshes = 0, same = 0, older = 0, changes = 0;
++                static int last = -1;
++                const u64 asked = s_top_swaps_asked.load(std::memory_order_relaxed);
++                const u64 applied = s_top_swaps_applied.load(std::memory_order_acquire);
++                if (asked != asked_before) {
++                    const int now = applied >= asked ? 1 : 0;
++                    (now ? same : older)++;
++                    changes += (last >= 0 && last != now) ? 1 : 0;
++                    last = now;
++                    asked_before = asked;
++                }
++                if (++refreshes % 600 == 0) {
++                    LOG_INFO(HW_GPU,
++                             "swap order: {} presents showed the swap of their refresh, {} an older "
++                             "buffer, {} changes of order (swap_before_present {})",
++                             same, older, changes, SwapBeforePresent() ? 1 : 0);
++                    same = older = changes = 0;
++                }
++            }
++        }
 +        Dead().OnVBlank(impl->pica.regs.framebuffer_config[0],
 +                                      impl->pica.regs.framebuffer_config[1]);
 +        // Present renderered frame.
@@ -4299,7 +4372,7 @@
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +4387,9 @@
+@@ -583,6 +4455,9 @@
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -4309,7 +4382,7 @@
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +4410,9 @@
+@@ -603,9 +4478,9 @@
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -4321,7 +4394,7 @@
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +4422,7 @@
+@@ -615,6 +4490,7 @@
  }
  
  void GPU::ReleaseRenderer() {
@@ -4329,7 +4402,7 @@
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +4432,11 @@
+@@ -624,7 +4500,11 @@
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {

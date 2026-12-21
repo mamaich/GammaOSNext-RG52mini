@@ -6507,7 +6507,7 @@
  }
  
  void RasterizerVulkan::DrawTriangles() {
-@@ -556,35 +1378,496 @@
+@@ -556,35 +1378,573 @@
      pipeline_cache.UseTrivialVertexShader();
      pipeline_cache.UseTrivialGeometryShader();
  
@@ -6764,6 +6764,83 @@
 +    const auto& rr = regs.rasterizer;
 +    const u64 vp_key = (u64(rr.viewport_size_x.Value()) << 40) ^ (u64(rr.viewport_size_y.Value()) << 16) ^
 +                       (u64(rr.viewport_corner.x.Value()) << 10) ^ u64(rr.viewport_corner.y.Value());
++    {
++        // (test aid sys.gammaos.azahar_nano.eye_halves_log=1: the draws into a target at least
++        // 480 wide and 400 high, as the Luigi's Mansion remake keeps both eyes side by side in a
++        // 512x400 one, by viewport: in its left half, its right half or across both; a line per
++        // 600 top screen swaps with the 3D setting, the targets and their viewports)
++        static const bool halves_log = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.eye_halves_log", v);
++            return v[0] == '1';
++        }();
++        if (halves_log && fb_w >= 480 && fb_h >= 400) {
++            struct HalfCount {
++                PAddr rt = 0;
++                u32 w = 0, h = 0, left = 0, right = 0, across = 0;
++                std::array<std::pair<u32, u32>, 8> vps{}; // (x << 16 | width, draws)
++            };
++            static std::array<HalfCount, 4> counts{};
++            static u64 frame_logged = 0;
++            const PAddr rt = sfb.GetColorBufferPhysicalAddress();
++            HalfCount* c = nullptr;
++            for (auto& e : counts) {
++                if (e.rt == rt && e.w == fb_w && e.h == fb_h) {
++                    c = &e;
++                    break;
++                }
++            }
++            for (auto& e : counts) {
++                if (!c && e.rt == 0) {
++                    c = &e;
++                    c->rt = rt;
++                    c->w = fb_w;
++                    c->h = fb_h;
++                }
++            }
++            if (c) {
++                const auto vr = rr.GetViewportRect();
++                const u32 half = fb_w / 2;
++                if (vr.right <= static_cast<s32>(half)) {
++                    c->left++;
++                } else if (vr.left >= static_cast<s32>(half)) {
++                    c->right++;
++                } else {
++                    c->across++;
++                }
++                const u32 key = (static_cast<u32>(vr.left) << 16) | static_cast<u32>(vr.GetWidth() & 0xFFFF);
++                for (auto& v : c->vps) {
++                    if (v.second == 0 || v.first == key) {
++                        v.first = key;
++                        v.second++;
++                        break;
++                    }
++                }
++            }
++            const u64 frame = VideoCore::HostGpuLag::vblanks.load(std::memory_order_relaxed);
++            if (frame >= frame_logged + 600) {
++                frame_logged = frame;
++                for (auto& e : counts) {
++                    if (e.rt == 0) {
++                        continue;
++                    }
++                    std::string vps;
++                    for (const auto& v : e.vps) {
++                        if (v.second != 0) {
++                            vps += fmt::format(" x{}+{}:{}", v.first >> 16, v.first & 0xFFFF, v.second);
++                        }
++                    }
++                    LOG_INFO(Render_Vulkan,
++                             "eye halves: 3D {} factor {}; target {:08X} {}x{}: {} draws left, {} "
++                             "right, {} across; viewports{}",
++                             static_cast<int>(Settings::values.render_3d.GetValue()),
++                             Settings::values.factor_3d.GetValue(), e.rt, e.w, e.h, e.left, e.right,
++                             e.across, vps);
++                    e = HalfCount{};
++                }
++            }
++        }
++    }
 +    if (RightEyeSkipAllowed()) {
 +        const PAddr rt = regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
 +        const u32 serial = ++frame_viewport_draws;
@@ -7008,7 +7085,7 @@
  
      pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
      pipeline_info.state.attachments.depth = framebuffer->Format(SurfaceType::Depth);
-@@ -601,38 +1884,237 @@
+@@ -601,38 +1961,237 @@
          fs_data.scissor_y2 = scissor_y2;
          fs_data_dirty = true;
      }
@@ -7259,7 +7336,7 @@
  
          const u32 vertex_count = static_cast<u32>(vertex_batch.size());
          const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
-@@ -641,10 +2123,19 @@
+@@ -641,10 +2200,19 @@
          std::memcpy(buffer, vertex_batch.data(), vertex_size);
          stream_buffer.Commit(vertex_size);
  
@@ -7280,7 +7357,7 @@
      }
  
      vertex_batch.clear();
-@@ -654,11 +2145,45 @@
+@@ -654,11 +2222,45 @@
  void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
      using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
  
@@ -7326,7 +7403,7 @@
  
      for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
          const auto& texture = pica_textures[texture_index];
-@@ -699,18 +2224,34 @@
+@@ -699,18 +2301,34 @@
          if (texture_index == 0) {
              switch (texture.config.type.Value()) {
              case TextureType::Shadow2D: {
@@ -7362,7 +7439,7 @@
                  BindTextureCube(texture, texture_set);
                  continue;
              }
-@@ -721,9 +2262,21 @@
+@@ -721,9 +2339,21 @@
  
          // Bind the texture provided by the rasterizer cache
          Surface& surface = res_cache.GetTextureSurface(texture);
@@ -7385,7 +7462,7 @@
          const vk::ImageView texture_view =
              is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
          update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
-@@ -749,7 +2302,29 @@
+@@ -749,7 +2379,29 @@
          shadow_reading &= shadow_texture.enabled;
      }
  
@@ -7415,7 +7492,7 @@
  
      // Reading and writing are mutually exclusive
      assert(!(shadow_writing && shadow_reading));
-@@ -759,8 +2334,16 @@
+@@ -759,8 +2411,16 @@
      } else if (shadow_reading) {
          const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
          const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
@@ -7434,7 +7511,7 @@
      } else {
          if (instance.IsNullDescriptorSupported()) {
              update_queue.AddStorageImage(utility_set, 0, vk::ImageView{});
-@@ -787,7 +2370,18 @@
+@@ -787,7 +2447,18 @@
          info.physical_address = regs.texturing.GetCubePhysicalAddress(face);
  
          const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
@@ -7453,7 +7530,7 @@
          surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
          update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
                                       sampler.Handle());
-@@ -815,35 +2409,707 @@
+@@ -815,35 +2486,707 @@
  }
  
  void RasterizerVulkan::FlushAll() {
@@ -8161,7 +8238,7 @@
      return res_cache.AccelerateFill(config);
  }
  
-@@ -853,6 +3119,7 @@
+@@ -853,6 +3196,7 @@
      if (framebuffer_addr == 0) [[unlikely]] {
          return false;
      }
@@ -8169,7 +8246,7 @@
  
      VideoCore::SurfaceParams src_params;
      src_params.addr = framebuffer_addr;
-@@ -879,6 +3146,49 @@
+@@ -879,6 +3223,49 @@
          (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
  
      screen_info.image_view = src_surface.ImageView();
@@ -8219,7 +8296,7 @@
  
      return true;
  }
-@@ -932,11 +3242,47 @@
+@@ -932,11 +3319,47 @@
          u32 index = std::countr_zero(pica.lighting.lut_dirty);
          pica.lighting.lut_dirty &= ~(1 << index);
  
@@ -8268,7 +8345,7 @@
          fs_data.lighting_lut_offset[index / 4][index % 4] =
              static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
          fs_data_dirty = true;
-@@ -958,6 +3304,76 @@
+@@ -958,6 +3381,76 @@
      texture_lf_buffer.Commit(static_cast<u32>(bytes_used));
  }
  
@@ -8345,7 +8422,7 @@
  void RasterizerVulkan::SyncAndUploadLUTs() {
      const auto& proctex = pica.proctex;
      constexpr std::size_t max_size =
-@@ -1060,9 +3476,30 @@
+@@ -1060,9 +3553,30 @@
      }
  
      if (sync_vs_pica || invalidate) {
@@ -8379,7 +8456,7 @@
          pipeline_cache.UpdateRange(0, offset + used_bytes);
          pica.vs_setup.uniforms_dirty = false;
          used_bytes += uniform_size_aligned_vs_pica;
-@@ -1076,6 +3513,8 @@
+@@ -1076,6 +3590,8 @@
  }
  
  void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
